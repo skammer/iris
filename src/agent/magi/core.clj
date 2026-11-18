@@ -6,6 +6,8 @@
    [agent.llm.service :as llm-service]
    [agent.magi.file-review :as file-review]
    [agent.runtime.cancel :as cancel]
+   [agent.runtime.workflow :as workflow]
+   [agent.security :as security]
    [agent.util :as util]
    [cheshire.core :as json]
    [clojure.java.io :as io]
@@ -104,12 +106,13 @@
   [{:role "system" :content system-prompt}
    {:role "user" :content (json/generate-string payload)}])
 
-(defn- invoke-json [provider role system-prompt payload schema timeout-ms]
+(defn- invoke-json [provider role system-prompt payload schema timeout-ms cancellation-token]
   (parse-json-content
    (llm/invoke provider
                {:messages (request-messages system-prompt payload)
                 :structured-output (structured-output (str "magi_" (name role)) schema)
                 :timeout-ms timeout-ms
+                :cancellation-token cancellation-token
                 :stream? false})))
 
 (defn- ensure-one-of! [value allowed label]
@@ -192,7 +195,7 @@
 
 (defn create-service
   ([cfg] (create-service cfg {}))
-  ([cfg {:keys [default-provider providers prompt-overrides tool-registry-fn]}]
+  ([cfg {:keys [default-provider providers prompt-overrides tool-registry-fn store]}]
    (let [magi-cfg (default-magi-config cfg)
          roles (conj participant-order :filter :judge)
          providers* (into {}
@@ -204,6 +207,8 @@
                           (map (fn [role] [role (provider-selection cfg magi-cfg role)]))
                           roles)]
      {:config magi-cfg
+      :store store
+      :file-scope (select-keys cfg [:tools :memory])
       :providers providers*
       :provider-selections selections
       :tool-registry-fn tool-registry-fn
@@ -239,6 +244,11 @@
 (defn provider-summary [service]
   (:provider-selections service))
 
+(defn revision [service]
+  (security/sha256-hex
+   (security/canonical-json
+    (select-keys service [:config :prompts :provider-selections :file-scope]))))
+
 (defn- timeout-ms [service]
   (long (or (get-in service [:config :timeout-ms]) 30000)))
 
@@ -266,7 +276,8 @@
                          (get-in service [:prompts :filter])
                          payload
                          filter-schema
-                         (timeout-ms service))
+                         (timeout-ms service)
+                         (get-in request [:execution-context :cancellation-token]))
         normalized (normalize-filter-output raw)]
     (with-meta (-> normalized
                    (update :context #(merge (:context payload) (or % {})))
@@ -303,7 +314,8 @@
                     (get-in service [:prompts role])
                     (agent-payload filter-result)
                     agent-schema
-                    (timeout-ms service))))
+                    (timeout-ms service)
+                    (-> filter-result meta ::execution-context :cancellation-token))))
     (catch Exception e
       {:response :error
        :comment (.getMessage e)})))
@@ -338,6 +350,14 @@
                         [role (await-participant task (max 0 (quot (- deadline (System/nanoTime)) 1000000)))]))
               tasks))
       (into {} (map run-one participant-order)))))
+
+(defn- durable-triumvirate [service filter-result evaluation]
+  (let [vote (fn [role]
+               (workflow/run-phase! evaluation role #(timed-agent service role filter-result)))]
+    (if (= :parallel (normalize-keyword (get-in service [:config :execution])))
+      (let [tasks (mapv (fn [role] (future (vote role))) participant-order)]
+        (zipmap participant-order (mapv deref tasks)))
+      (zipmap participant-order (mapv vote participant-order)))))
 
 (defn- comments-for [agents response]
   (->> participant-order
@@ -374,8 +394,10 @@
       {:decision :error
        :reason "invalid agent response set"})))
 
-(defn judge [service agents]
-  (let [expected (judge-responses agents)
+(defn judge
+  ([service agents] (judge service agents nil))
+  ([service agents cancellation-token]
+   (let [expected (judge-responses agents)
         payload {:agents (into {}
                                (map (fn [role]
                                       [(name role)
@@ -388,7 +410,8 @@
                          (get-in service [:prompts :judge])
                          payload
                          judge-schema
-                         (timeout-ms service))
+                         (timeout-ms service)
+                         cancellation-token)
         actual (normalize-judge-output raw)]
     (if (= (:decision expected) (:decision actual))
       (assoc expected :reason (:reason actual))
@@ -396,7 +419,7 @@
        :reason (str "judge output mismatch: expected "
                     (name (:decision expected))
                     ", got "
-                    (name (:decision actual)))})))
+                    (name (:decision actual)))}))))
 
 (defn- info-result [service filter-result reason]
   {:decision :info
@@ -405,17 +428,21 @@
    :agents {}
    :providers (provider-summary service)})
 
-(defn decide [service request]
-  (let [filter-result (try
-                        (classify service request)
-                        (catch Exception e
-                          {:kind :unsupported
-                           :domain :other
-                           :risk :high
-                           :question (:question request)
-                           :expected-response :permit
-                           :context {}
-                           :error (.getMessage e)}))]
+(defn- evaluate [service request evaluation]
+  (let [filter-result (with-meta
+                        (workflow/run-phase!
+                         evaluation :filter
+                         #(try
+                            (classify service request)
+                            (catch Exception e
+                              {:kind :unsupported
+                               :domain :other
+                               :risk :high
+                               :question (:question request)
+                               :expected-response :permit
+                               :context {}
+                               :error (.getMessage e)})))
+                        {::execution-context (:execution-context request)})]
     (cond
       (:error filter-result)
       {:decision :error
@@ -438,16 +465,25 @@
       (info-result service filter-result "question is not yes-no")
 
       :else
-      (let [agents (ask-triumvirate service filter-result)
-            judge-result (try
-                           (judge service agents)
-                           (catch Exception e
-                             {:decision :error
-                              :reason (.getMessage e)}))]
+      (let [agents (if evaluation
+                     (durable-triumvirate service filter-result evaluation)
+                     (ask-triumvirate service filter-result))
+            judge-result (workflow/run-phase!
+                          evaluation :judge
+                          #(try
+                             (judge service agents (get-in request [:execution-context :cancellation-token]))
+                             (catch Exception e
+                               {:decision :error
+                                :reason (.getMessage e)})))]
         (merge judge-result
                {:filter filter-result
                 :agents agents
                 :providers (provider-summary service)})))))
+
+(defn decide
+  ([service request] (decide service request nil))
+  ([service request evaluation]
+   (workflow/run-phase! evaluation :result #(evaluate service request evaluation))))
 
 (defn- tool-family [tool-name]
   (case tool-name

@@ -58,6 +58,23 @@ question but cannot approve or deny an existing approval row. Setting
 `file-review` allows the three reviewers a bounded read-only evidence-gathering
 loop; Filter and Judge never receive tools.
 
+## Recover a chat workflow
+
+Session-backed `magi` calls checkpoint Filter, the three votes, and Judge.
+Foreground `subagent` calls checkpoint the child session and join result.
+
+1. List checkpoints with
+   `GET /v1/sessions/{session-id}/requests/{request-id}/workflows`.
+2. Resume or fetch the saved result with
+   `POST /v1/sessions/{session-id}/requests/{request-id}/workflows/{workflow-id}/resume`.
+
+Resuming an unfinished workflow requires its original branch to be selected
+and current permissions to allow the operation. MAGI also verifies the
+review configuration. A joined child can return `unknown` if Iris stopped
+before committing its outcome. The effects recorded for that child remain
+available in its original session. The recovery response carries the workflow
+result independently of the interrupted parent request.
+
 ## Audit and troubleshooting
 
 - Web UI: open **MAGI** for recent evaluations and participant votes.
