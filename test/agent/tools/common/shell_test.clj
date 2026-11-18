@@ -190,20 +190,24 @@
 (deftest bash-tail-and-durable-output
   (let [root (temp-dir)
         root-path (.getPath root)
-        reg (tools/register-tool (tools/create-registry {:approval-check (constantly {:allow true})})
-                                 (shell-tool/create-bash-tool {:roots [root-path]
-                                                               :working-dir root-path
-                                                               :max-output-bytes 8}))
-        receipt (fn [input]
+        registry (fn [limit]
+                   (tools/register-tool (tools/create-registry {:approval-check (constantly {:allow true})})
+                                        (shell-tool/create-bash-tool {:roots [root-path]
+                                                                      :working-dir root-path
+                                                                      :max-output-bytes limit})))
+        receipt (fn [reg input]
                   (first (:results
                           (runtime-tools/execute-batch!
                            reg [{:tool-name :bash :input input}]
                            {:permissions #{:shell-exec}}
                            {:save-tool-output! (fn [_ write!] (results/save! root-path "session" write!))}))))]
     (try
-      (let [output (receipt {:command "printf HEAD1234REALTAIL"})
-            failed (receipt {:command "exit 3"})
-            timed-out (receipt {:command "printf partial; sleep 4" :timeout 0.2})
+      (let [reg (registry 8)
+            output (receipt reg {:command "printf HEAD1234REALTAIL"})
+            failed (receipt reg {:command "exit 3"})
+            timed-out (receipt reg {:command "printf partial; sleep 4" :timeout 0.2})
+            line-capped (receipt (registry 8192)
+                                 {:command "printf 'first\n'; for ((i=0; i<2000; i++)); do printf 'x\n'; done"})
             read-ref #(results/read-result root-path "session" {:result_id (:output-ref %)})]
         (is (= :ok (:status output)))
         (is (= "REALTAIL" (get-in output [:result :stdout])))
@@ -212,6 +216,9 @@
         (is (= :process-exit (:error-type failed)))
         (is (= 3 (get-in failed [:result :exit])))
         (is (= :timeout (:error-type timed-out)))
-        (is (= "partial" (get-in timed-out [:result :stdout]))))
+        (is (= "partial" (get-in timed-out [:result :stdout])))
+        (is (true? (get-in line-capped [:result :capture-complete?])))
+        (is (= 2000 (count (str/split-lines (get-in line-capped [:result :stdout])))))
+        (is (str/starts-with? (:content (read-ref line-capped)) "first\n")))
       (finally
         (doseq [file (reverse (file-seq root))] (io/delete-file file true))))))

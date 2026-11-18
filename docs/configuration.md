@@ -137,6 +137,28 @@ Use exactly one top-level form. `argv` performs no shell parsing; `command`
 runs with `/bin/bash -lc` and is appropriate for pipes, redirects, variables,
 globs, and `&&`. Never wrap input in `arguments` or JSON-encode it yourself.
 
+### Workspace tool bundles
+
+Set `:tool-bundle` on a chat profile to select `:coding` (`read`, `bash`,
+`edit`, `write`) or `:read-only` (`read`, `grep`, `find`, `ls`). The
+profile still requires its normal filesystem and shell permissions. Set
+`:workspace-root` to a directory under the configured tool roots. A session
+can use `tool_result_read` to recover its own large results.
+
+Set `:tool-discovery? true` to enable bounded discovery. Coding profiles can
+name optional integrations in `:optional-tools`. Review and exploration
+profiles expose only their workspace bundle and result recovery. Use
+`:subagents? true` together with the `:agent-delegate` permission to enable
+foreground delegation from a workspace profile. A child inherits the workspace,
+uses its own transcript, and executes only the permissions delegated by its
+parent and the host. MAGI file review uses the Read-only workspace tools.
+
+Delegated shell commands and `bash` in an assigned workspace use an OS sandbox
+with a clean environment, workspace writes, and network access denied. Darwin
+uses `/usr/bin/sandbox-exec`. Hosts without an available backend return
+`workspace-isolation-unavailable` for those commands. The filesystem tools
+remain available under their own workspace checks.
+
 ## Cron-specific configuration
 
 Global cron defaults select scheduler behavior and the default model/profile:
