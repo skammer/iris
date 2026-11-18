@@ -3,27 +3,25 @@
   (:refer-clojure :exclude [run!])
   (:require
    [agent.llm.core :as llm]
+   [agent.planner :as planner]
+   [agent.runtime.cancel :as cancel]
+   [agent.runtime.messages :as messages]
+   [agent.runtime.tools :as runtime-tools]
+   [agent.tools.bundles :as bundles]
    [agent.tools.core :as tools]
    [agent.util :as util]
    [cheshire.core :as json]))
 
-(def allowed-tools #{:fs_read :fs_list :fs_search})
+(def allowed-tools bundles/read-only-tools)
 
 (def ^:private verdict-nudge
   (str "File-review budget exhausted. Do not call more tools. "
        "Return the required verdict JSON now. If evidence is insufficient, "
        "use conditional or no and name the missing evidence."))
 
-(defn- tool-definition [{:keys [name description input-schema]}]
-  {:type "function"
-   :function {:name (clojure.core/name name)
-              :description description
-              :parameters input-schema}})
-
 (defn- tool-definitions [registry]
-  (->> (when registry (tools/list-tools registry))
-       (filter #(contains? allowed-tools (:name %)))
-       (mapv tool-definition)))
+  (planner/native-tool-definitions
+   (filter #(contains? allowed-tools (:name %)) (when registry (tools/list-tools registry)))))
 
 (defn- parse-output [response]
   (let [content (:content response)]
@@ -34,13 +32,14 @@
                             {:type :magi-invalid-json
                              :content content})))))
 
-(defn- invoke! [provider role messages schema timeout-ms tool-defs]
+(defn- invoke! [provider role messages schema timeout-ms tool-defs cancellation-token]
   (llm/invoke
    provider
    (cond-> {:messages messages
             :structured-output {:name (str "magi_" (name role))
                                 :schema schema}
             :timeout-ms timeout-ms
+            :cancellation-token cancellation-token
             :stream? false}
      (seq tool-defs) (assoc :tools tool-defs))))
 
@@ -102,43 +101,28 @@
                                        :status "budget-exhausted"
                                        :duration-ms (util/duration-ms start-ns)))
             (update :evidence-chars + (:chars bounded))))
-      (try
-        (when-not (contains? allowed-tools (:tool-name call))
-          (throw (tools/tool-error :tool-blocked
-                                   "Tool is not allowed in MAGI file review"
-                                   {:tool-name (:tool-name call)})))
-        (when-not registry
-          (throw (tools/tool-error :tool-unavailable
-                                   "MAGI file-review tool registry is unavailable"
-                                   {})))
-        (let [result (tools/execute-tool
-                      registry
-                      (:tool-name call)
-                      (:input call)
-                      {:permissions #{:filesystem-read}
-                       :allowed-tools allowed-tools
-                       :user (str "magi:" (name role))
-                       :request-id request-id})
-              bounded (bounded-content result available max-tool-result-chars)]
-          (-> state
-              (update :messages conj (tool-result-message call (:content bounded)))
-              (update :trace conj (assoc base-trace
-                                         :status "succeeded"
-                                         :duration-ms (util/duration-ms start-ns)
-                                         :truncated? (:truncated? bounded)))
-              (update :evidence-chars + (:chars bounded))))
-        (catch Exception e
-          (let [details (select-keys (ex-data e) [:type :path :tool-name])
-                bounded (bounded-content (error-value (.getMessage e) details)
-                                         available
-                                         max-tool-result-chars)]
-            (-> state
-                (update :messages conj (tool-result-message call (:content bounded)))
-                (update :trace conj (assoc base-trace
-                                           :status "failed"
-                                           :duration-ms (util/duration-ms start-ns)
-                                           :error (.getMessage e)))
-                (update :evidence-chars + (:chars bounded)))))))))
+      (let [receipt (when registry
+                      (first (:results
+                              (runtime-tools/execute-batch!
+                               registry [call]
+                               {:permissions #{:filesystem-read}
+                                :allowed-tools allowed-tools
+                                :workspace-root (:workspace-root config)
+                                :user (str "magi:" (name role))
+                                :request-id request-id}
+                               {:cancellation-token (:cancellation-token config)}))))
+            bounded (bounded-content (if receipt
+                                       (messages/full-tool-output-content receipt)
+                                       (error-value "File review tool registry unavailable" {:type "tool-unavailable"}))
+                                     available max-tool-result-chars)]
+        (-> state
+            (update :messages conj (tool-result-message call (:content bounded)))
+            (update :trace conj (cond-> (assoc base-trace
+                                               :status (if (= :ok (:status receipt)) "succeeded" "failed")
+                                               :duration-ms (util/duration-ms start-ns)
+                                               :truncated? (:truncated? bounded))
+                                  (:reason receipt) (assoc :error (:reason receipt))))
+            (update :evidence-chars + (:chars bounded)))))))
 
 (defn- execute-batch [registry role request-id calls state config]
   (let [remaining (- (:max-tool-calls config) (:call-count state))]
@@ -164,7 +148,8 @@
                   :requested-call-count 0
                   :round-count 0
                   :evidence-chars 0}]
-      (let [response (invoke! provider role (:messages state) schema timeout-ms tool-defs)
+      (let [_ (cancel/throw-if-cancelled! (:cancellation-token config))
+            response (invoke! provider role (:messages state) schema timeout-ms tool-defs (:cancellation-token config))
             raw-calls (vec (:tool-calls response))]
         (if (empty? raw-calls)
           {:output (parse-output response)
@@ -191,7 +176,8 @@
                                    {:role "user" :content verdict-nudge})
                              schema
                              timeout-ms
-                             [])]
+                             []
+                             (:cancellation-token config))]
                 (when (seq (:tool-calls final-response))
                   (throw (ex-info "MAGI returned tool calls after file-review budget exhaustion"
                                   {:type :magi-file-review-verdict-required})))

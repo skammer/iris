@@ -5,6 +5,7 @@
    [agent.magi.core :as magi]
    [agent.magi.file-review :as file-review]
    [agent.tools.common.fs :as fs-tool]
+   [agent.tools.common.pi-fs :as pi-fs]
    [agent.tools.core :as tools]
    [cheshire.core :as json]
    [clojure.java.io :as io]
@@ -185,7 +186,7 @@
         _ (spit file "(defn unsafe [] :fixed)\n")
         registry (reduce tools/register-tool
                          (tools/create-registry)
-                         (fs-tool/create-fs-tools {:roots [(.getAbsolutePath root)]}))
+                         (pi-fs/create-pi-tools {:roots [(.getAbsolutePath root)]}))
         filter-provider (provider {:kind "yes-no"
                                    :domain "policy"
                                    :risk "low"
@@ -193,10 +194,10 @@
                                    :expected_response "opine"})
         melchior (scripted-provider
                   [{:tool-calls [{:id "read-1"
-                                  :function {:name "fs_search"
+                                  :function {:name "grep"
                                              :arguments (json/generate-string
                                                          {:path (.getAbsolutePath root)
-                                                          :query "unsafe"})}}]}
+                                                          :pattern "unsafe"})}}]}
                    {:response "yes" :comment "review.clj:1 is fixed"}])
         balthasar (scripted-provider [{:response "yes" :comment "safe"}])
         casper (scripted-provider [{:response "yes" :comment "useful"}])
@@ -224,7 +225,7 @@
       (is (= "succeeded" (get-in melchior-review [:trace 0 :status])))
       (is (= 1 (get-in melchior-review [:budget :calls])))
       (is (true? (get-in melchior-review [:budget :exhausted?])))
-      (is (= #{"fs_list" "fs_read" "fs_search"}
+      (is (= #{"ls" "read" "grep" "find"}
              (->> (first @(:requests melchior))
                   :tools
                   (map #(get-in % [:function :name]))
