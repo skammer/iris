@@ -10,7 +10,7 @@
    [agent.runtime.messages :as runtime-messages])
   (:import
    (java.util UUID)
-   (java.util.concurrent Callable Executors LinkedBlockingQueue ThreadPoolExecutor ThreadFactory TimeUnit RejectedExecutionException)
+   (java.util.concurrent Callable Executors Future LinkedBlockingQueue ThreadPoolExecutor ThreadFactory TimeUnit RejectedExecutionException)
    (java.util.concurrent.atomic AtomicLong)))
 
 (def stopped-content runtime-messages/stopped-content)
@@ -29,28 +29,37 @@
   {:max-concurrent-turns 16 :max-active-sessions 64
    :max-queued-per-session 32 :max-pending-turns 256})
 
-(defn- bounded-executor [threads capacity prefix]
-  (ThreadPoolExecutor. threads threads 0 TimeUnit/MILLISECONDS
-                       (LinkedBlockingQueue. capacity) (daemon-thread-factory prefix)))
+(defn- bounded-executor [threads capacity prefix manager-lock pending-workers]
+  (proxy [ThreadPoolExecutor] [threads threads 0 TimeUnit/MILLISECONDS
+                              (LinkedBlockingQueue. capacity) (daemon-thread-factory prefix)]
+    (afterExecute [_ _]
+      (locking manager-lock
+        (swap! pending-workers dec)
+        (.notifyAll manager-lock)))))
 
 (defn create-service
   ([] (create-service {}))
   ([opts]
-   (let [limits (merge default-limits (select-keys opts (keys default-limits)))]
+   (let [limits (merge default-limits (select-keys opts (keys default-limits)))
+         manager-lock (Object.)
+         pending-workers (atom 0)]
      (doseq [[k v] limits]
        (when-not (and (integer? v) (pos? v))
          (throw (ex-info "Chat limits must be positive integers" {:type :validation-failed :key k :value v}))))
      {:stream-flush-scheduler (Executors/newSingleThreadScheduledExecutor
                                (daemon-thread-factory "iris-chat-stream-flush"))
-      :turn-executor (bounded-executor (:max-concurrent-turns limits) (:max-pending-turns limits) "iris-chat-turn")
-      :loop-executor (bounded-executor 4 16 "iris-chat-loop")
+      :turn-executor (bounded-executor (:max-concurrent-turns limits) (:max-pending-turns limits)
+                                      "iris-chat-turn" manager-lock pending-workers)
+      :loop-executor (bounded-executor 4 16 "iris-chat-loop" manager-lock pending-workers)
       :limits limits
       :loop-state (loop-support/create-service)
       :streaming-state (atom {})
       :session-runtimes (atom {})
       :loop-workers (atom {})
       :stopping? (atom false)
-      :manager-lock (Object.)})))
+      :accepting? (atom true)
+      :pending-workers pending-workers
+      :manager-lock manager-lock})))
 
 (defn require-service [system]
   (or (:chat-service system)
@@ -65,6 +74,32 @@
     (throw (ex-info "chat-service stopped" {:type :chat-service-stopped})))
   service)
 
+(defn with-admission! [service f]
+  (locking (:manager-lock service)
+    (ensure-running! service)
+    (when-not @(:accepting? service)
+      (throw (ex-info "Chat is draining for a runtime reload" {:type :chat-draining})))
+    (f)))
+
+(defn set-admission! [service accepting?]
+  (when-let [lock (:manager-lock service)]
+    (locking lock
+      (reset! (:accepting? service) accepting?))))
+
+(defn await-drained! [service timeout-ms]
+  (if-let [lock (:manager-lock service)]
+    (let [deadline (+ (System/nanoTime) (* 1000000 timeout-ms))]
+      (locking lock
+        (loop []
+          (cond
+            (stopping? service) false
+            (and (empty? @(:session-runtimes service)) (zero? @(:pending-workers service))) true
+            :else (let [remaining-ms (quot (- deadline (System/nanoTime)) 1000000)]
+                    (if (pos? remaining-ms)
+                      (do (.wait lock remaining-ms) (recur))
+                      false))))))
+    true))
+
 (defn stopped-result
   ([]
    (stopped-result nil))
@@ -74,27 +109,48 @@
             :cancelled? true}
      request-id (assoc :request-id request-id))))
 
-(defn deliver-stopped! [{:keys [result request-id]}]
-  (when result
-    (deliver result {:result (stopped-result request-id)})))
+(defn settle-item! [{:keys [opts result]} outcome]
+  (let [settled (try
+                  (when-let [settle! (:settle! opts)] (settle! outcome))
+                  outcome
+                  (catch Throwable error {:error error}))]
+    (when result (deliver result settled))
+    settled))
+
+(defn deliver-stopped! [{:keys [request-id] :as item}]
+  (settle-item! item {:result (stopped-result request-id)}))
 
 (defn submit! [service f]
-  (ensure-running! service)
-  (let [task (bound-fn [] (f))]
-    (try
-      (.submit (:turn-executor service)
-               ^Callable (reify Callable (call [_] (task))))
-      (catch RejectedExecutionException e
-        (throw (ex-info "Chat executor is full or stopped" {:type :chat-overloaded} e))))))
+  (locking (:manager-lock service)
+    (ensure-running! service)
+    (let [task (bound-fn [] (f))]
+      (swap! (:pending-workers service) inc)
+      (try
+        (.submit (:turn-executor service)
+                 ^Callable (reify Callable (call [_] (task))))
+        (catch RejectedExecutionException e
+          (swap! (:pending-workers service) dec)
+          (throw (ex-info "Chat executor is full or stopped" {:type :chat-overloaded} e)))))))
 
 (defn submit-loop! [service f]
-  (submit! (assoc service :turn-executor (:loop-executor service)) f))
+  (with-admission! service #(submit! (assoc service :turn-executor (:loop-executor service)) f)))
+
+(defn- interrupt-pending! [executor]
+  (let [pending (.shutdownNow executor)]
+    (doseq [^Future task pending]
+      (.cancel task true))
+    pending))
+
+(defn await-termination! [service]
+  (doseq [executor [(:turn-executor service) (:loop-executor service) (:stream-flush-scheduler service)]]
+    (while (not (.awaitTermination executor 1 TimeUnit/SECONDS)))))
 
 (defn stop!
   [service]
   (if service
     (let [{:keys [active queued workers]} (locking (:manager-lock service)
                                             (reset! (:stopping? service) true)
+                                            (.notifyAll (:manager-lock service))
                                             (reset! (get-in service [:loop-state :states]) {})
                                             (let [runtimes @(:session-runtimes service)
                                                   workers (vals @(:loop-workers service))]
@@ -106,22 +162,28 @@
                                                :workers workers}))]
       (doseq [{:keys [cancelled? future] :as item} active]
         (when cancelled? (reset! cancelled? true))
-        (when future (.cancel future true))
-        (deliver-stopped! item))
+        (when-not future (deliver-stopped! item)))
       (doseq [item queued]
         (deliver-stopped! item))
       (doseq [worker workers]
         (.cancel worker true))
-      (.shutdownNow (:loop-executor service))
+      (interrupt-pending! (:loop-executor service))
       (when-let [scheduler (:stream-flush-scheduler service)]
         (.shutdown scheduler)
         (when-not (.awaitTermination scheduler 1 TimeUnit/SECONDS)
-          (.shutdownNow scheduler)))
+          (interrupt-pending! scheduler)))
       (when-let [executor (:turn-executor service)]
         (.shutdown executor)
         (when-not (.awaitTermination executor 1 TimeUnit/SECONDS)
-          (.shutdownNow executor)))
-      {:stopped true})
+          (let [discarded (set (interrupt-pending! executor))]
+            (doseq [item active :when (contains? discarded (:future item))]
+              (deliver-stopped! item)))
+          (.awaitTermination executor 1 TimeUnit/SECONDS)))
+      (.awaitTermination (:loop-executor service) 1 TimeUnit/SECONDS)
+      (cond-> {:stopped true}
+        (not-every? #(.isTerminated %) [(:turn-executor service) (:loop-executor service)
+                                      (:stream-flush-scheduler service)])
+        (assoc :settled? false)))
     {:stopped false}))
 
 (defn health-check
@@ -179,36 +241,39 @@
       (catch Exception e
         (logging/log-error! :agent.chat/session-notification-failed e {:session-id session-id})))))
 
+(defn- cancel-items!
+  [system session-id request-id cancel-queued!]
+  (let [result {:session-id session-id :cancelled-active? false :cleared-queued-count 0}]
+    (if-let [service (:chat-service system)]
+      (locking (:manager-lock service)
+        (let [runtimes @(:session-runtimes service)
+              {:keys [active queued runtimes]} (if request-id
+                                                (queue-state/cancel-request runtimes session-id request-id)
+                                                (queue-state/cancel runtimes session-id))]
+          (when-let [token (:cancelled? active)] (reset! token true))
+          (reset! (:session-runtimes service) runtimes)
+          (when (or active (nil? request-id))
+            (swap! (:streaming-state service) dissoc session-id))
+          (when-not request-id
+            (when-let [worker (get @(:loop-workers service) session-id)]
+              (.cancel worker true)
+              (swap! (:loop-workers service) dissoc session-id)))
+          (doseq [item queued]
+            (cancel-queued! item))
+          (when (or active (seq queued))
+            (emit-session-state! system session-id (if active :cancel-requested :cancel)))
+          (.notifyAll (:manager-lock service))
+          (assoc result :cancelled-active? (boolean active) :cleared-queued-count (count queued))))
+      result)))
+
 (defn cancel-session!
-  [system session-id]
-  (if-let [service (:chat-service system)]
-    (let [{:keys [active queued loop-worker]} (locking (:manager-lock service)
-                                                (let [{:keys [active queued runtimes]}
-                                                      (queue-state/cancel @(:session-runtimes service) session-id)
-                                                      loop-worker (get @(:loop-workers service) session-id)]
-                                                  (when-let [token (:cancelled? active)] (reset! token true))
-                                                  (reset! (:session-runtimes service) runtimes)
-                                                  (swap! (:streaming-state service) dissoc session-id)
-                                                  (swap! (:loop-workers service) dissoc session-id)
-                                                  {:active active
-                                                   :queued queued
-                                                   :loop-worker loop-worker}))]
-      (when-let [{:keys [cancelled?]} active]
-        (reset! cancelled? true))
-      (when loop-worker
-        (.cancel loop-worker true))
-      (doseq [item queued]
-        (deliver-stopped! item))
-      (let [result {:session-id session-id
-                    :cancelled-active? (boolean active)
-                    :cleared-queued-count (count queued)
-                    :queued-items queued}]
-        (when (or active (seq queued))
-          (emit-session-state! system session-id :cancel))
-        result))
-    {:session-id session-id
-     :cancelled-active? false
-     :cleared-queued-count 0}))
+  ([system session-id]
+   (cancel-session! system session-id deliver-stopped!))
+  ([system session-id cancel-queued!]
+   (cancel-items! system session-id nil cancel-queued!)))
+
+(defn cancel-request! [system session-id request-id cancel-queued!]
+  (cancel-items! system session-id request-id cancel-queued!))
 
 (defn streaming-state
   "Returns in-progress assistant text/thinking accumulated for `session-id`."

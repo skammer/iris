@@ -125,6 +125,52 @@
         (api/stop-server! server)
         (io/delete-file path true)))))
 
+(deftest a2a-cancel-is-scoped-to-one-request-across-shared-context
+  (let [path (temp-db-path)
+        port (free-port)
+        base-url (str "http://127.0.0.1:" port)
+        started (promise) response (promise) calls (atom 0)
+        provider (->BlockingProvider started response calls (atom nil))
+        {:keys [server]} (started-test-system path port
+                                              #(assoc-in % [:memory :notes :extractor :enabled] false)
+                                              provider)
+        task (fn [response] (-> response :body (json/parse-string true) :task))
+        submit (fn [message-id context-id]
+                 (task (http-post (str base-url "/message:send")
+                                  {:message (cond-> {:messageId message-id
+                                                     :role "ROLE_USER"
+                                                     :parts [{:text message-id}]}
+                                              context-id (assoc :contextId context-id))})))
+        read-task (fn [id] (task (http-get (str base-url "/tasks/" id "?historyLength=5"))))
+        cancel (fn [id] (task (http-post (str base-url "/tasks/" id ":cancel") {})))
+        state #(get-in % [:status :state])]
+    (try
+      (let [first-task (submit "active" nil)
+            active (:id first-task)
+            context (:contextId first-task)]
+        (is (true? (deref started 3000 false)))
+        (let [queued (:id (submit "queued" context))
+              sibling (:id (submit "sibling" context))]
+          (is (= "TASK_STATE_CANCELED" (state (cancel queued))))
+          (is (= "TASK_STATE_WORKING" (state (read-task active))))
+          (is (= "TASK_STATE_SUBMITTED" (state (read-task sibling))))
+          (let [canceled (cancel active)]
+            (is (= "TASK_STATE_CANCELED" (state canceled)))
+            (is (= canceled (cancel active))))
+          (deliver response "surviving answer")
+          (is (eventually #(= "TASK_STATE_COMPLETED" (state (read-task sibling)))))
+          (let [completed (read-task sibling)]
+            (is (= "surviving answer" (get-in completed [:artifacts 0 :parts 0 :text])))
+            (is (= (dissoc completed :history) (cancel sibling))))
+          (let [canceled (read-task queued)]
+            (is (= "TASK_STATE_CANCELED" (state canceled)))
+            (is (= ["ROLE_USER"] (mapv :role (:history canceled)))))
+          (is (= "TASK_STATE_CANCELED" (state (read-task active))))))
+      (finally
+        (deliver response "unblock")
+        (api/stop-server! server)
+        (io/delete-file path true)))))
+
 (deftest a2a-rejects-non-text-parts-test
   (let [path (temp-db-path)
         port (free-port)

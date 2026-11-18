@@ -56,11 +56,11 @@
         (throw e)))))
 
 (defn loop-command!
-  [system session-id text run-fn]
+  [system session-id text run-fn cancel-fn]
   (when-let [{:keys [content started? stopped?] :as result}
              (loop-support/handle-control! (get-in system [:chat-service :loop-state]) session-id (:config system) text)]
     (when stopped?
-      (service/cancel-session! system session-id))
+      (cancel-fn system session-id))
     (let [response (history/append-control-turn! system
                                                  session-id
                                                  text

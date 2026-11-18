@@ -2,6 +2,7 @@
   (:require [agent.api :as api]
             [agent.channels.core :as channels]
             [agent.chat :as chat]
+            [agent.chat.turn :as turn]
             [agent.config :as config]
             [agent.cron.service :as cron]
             [agent.health :as health]
@@ -39,7 +40,9 @@
 
 (deftest startup-and-soft-reload-keep-the-same-dependency-contract
   (let [observer-events (atom [])
+        database (java.io.File/createTempFile "iris-lifecycle" ".db")
         cfg (-> (config/load-config nil)
+                (assoc-in [:storage :sqlite :path] (.getPath database))
                 (assoc-in [:tools :wasm-bundles]
                           {:enabled? true :dev-roots ["export/homeassistant-wasm-skill"]
                            :enabled [] :settings {}}))]
@@ -65,7 +68,9 @@
                 (is (= [(:observer current)] @observer-events))
                 (is (= [(:trace current)] @observed)))))
           (is (identical? (:chat-service initial) (:chat-service (system/current-system initial))))
-          (finally (system/close-system! (system/current-system initial))))))))
+          (finally
+            (system/close-system! (system/current-system initial))
+            (.delete database)))))))
 
 (deftest component-construction-closes-acquired-resources
   (doseq [fail-at [:telemetry :tools]]
@@ -141,3 +146,92 @@
       (is (identical? old @ref))
       (is (= :failed (:status @(:reload-state old))))
       (is (= [[:stop ::old-cron] [:start ::new-cron] [:stop ::new-cron] [:start ::old-cron]] @calls)))))
+
+(deftest full-reload-waits-for-request-settlement-and-closes-live-generation
+  (let [old (assoc (base-system) :store ::old-store :chat-service (chat/create-service))
+        ref (:system-ref old)
+        scheduled (promise) settling (promise) release (promise) reloaded (promise)
+        closed (atom [])]
+    (reset! ref old)
+    (with-redefs [config/validate-effective-config (constantly {:status :valid})
+                  components/create-system-components
+                  (fn [& _]
+                    (assoc old :store ::new-store :chat-service (chat/create-service)
+                           :event-sink #(deliver reloaded %)))
+                  sqlite/close-store! #(swap! closed conj %)
+                  turn/run-turn! (fn [sys _]
+                                   (deliver scheduled (system/reload! sys {:mode :full}))
+                                   {:content "reload accepted"})]
+      (try
+        (let [request (chat/submit-turn! old {:session-id "session"
+                                              :settle! (fn [_] (deliver settling true) @release)})]
+          (is (= :scheduled (:status (deref scheduled 3000 nil))))
+          (is (true? (deref settling 3000 false)))
+          (is (= :chat-draining
+                 (try (chat/submit-turn! old {:session-id "other"})
+                      (catch Exception error (:type (ex-data error))))))
+          (is (= :reload-in-progress
+                 (try (system/reload! old)
+                      (catch Exception error (:type (ex-data error))))))
+          (is (= ::old-store (:store @ref)))
+          (is (empty? @closed))
+          (deliver release true)
+          (is (= "reload accepted" (get-in (deref request 3000 nil) [:result :content])))
+          (is (= :system.config.reloaded (:event-type (deref reloaded 3000 nil))))
+          (is (= ::new-store (:store @ref)))
+          (is (= [::old-store] @closed))
+          (system/close-system! old)
+          (system/close-system! old)
+          (is (nil? @ref))
+          (is (= [::old-store ::new-store] @closed)))
+        (finally
+          (deliver release true)
+          (system/close-system! old))))))
+
+(deftest full-reload-drain-timeout-resumes-admission
+  (let [closed (atom []) failed (promise) entered (promise) release (promise)
+        old (assoc (base-system) :store ::old-store :chat-service (chat/create-service))]
+    (reset! (:system-ref old) old)
+    (with-redefs [config/validate-effective-config (constantly {:status :valid})
+                  components/create-system-components (fn [& _] (throw (AssertionError. "Reload requires a drained service")))
+                  sqlite/close-store! #(swap! closed conj %)
+                  logging/log-error! (fn [event _ _]
+                                       (when (= :agent.system.lifecycle/full-reload-failed event)
+                                         (deliver failed true)))
+                  turn/run-turn! (fn [_ {:keys [request-id]}]
+                                   (when (= "blocked" request-id)
+                                     (deliver entered true)
+                                     @release)
+                                   {:content request-id})]
+      (try
+        (let [request (chat/submit-turn! old {:session-id "session" :request-id "blocked"})]
+          (is (true? (deref entered 3000 false)))
+          (is (= :scheduled (:status (system/reload! old {:mode :full :drain-timeout-ms 30}))))
+          (is (true? (deref failed 3000 false)))
+          (is (= :failed (:status @(:reload-state old))))
+          (is (identical? old (system/current-system old)))
+          (is (empty? @closed))
+          (is (= "new" (:content (chat/run! old {:session-id "other" :request-id "new"}))))
+          (deliver release true)
+          (is (= "blocked" (get-in (deref request 3000 nil) [:result :content]))))
+        (finally
+          (deliver release true)
+          (system/close-system! old))))))
+
+(deftest soft-reload-closes-current-adapter-on-shutdown
+  (let [old (assoc (base-system) :telegram-service ::old-telegram)
+        closed (atom [])]
+    (reset! (:system-ref old) old)
+    (with-redefs [config/load-config (constantly (assoc-in config/default-config [:channel-adapters :telegram] {:enabled true}))
+                  components/rebuild-runtime-components #(assoc %1 :config %2)
+                  components/attach-telegram-service #(assoc % :telegram-service ::new-telegram)
+                  channels/adapter-health-check (constantly {:running true})
+                  channels/start-adapter! identity
+                  channels/stop-adapter! #(swap! closed conj %)
+                  logging/start! (constantly nil)]
+      (let [old (assoc old :event-sink identity)]
+        (reset! (:system-ref old) old)
+        (is (= :reloaded (:status (system/reload! old))))
+        (system/close-system! old)
+        (system/close-system! old)
+        (is (= [::old-telegram ::new-telegram] @closed))))))

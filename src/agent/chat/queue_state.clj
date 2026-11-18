@@ -18,6 +18,16 @@
                  (dissoc runtimes session-id))
      :active active :queued (vec queue)}))
 
+(defn cancel-request [runtimes session-id request-id]
+  (let [{:keys [active queue]} (get runtimes session-id)
+        matches? #(= request-id (:request-id %))]
+    (if (matches? active)
+      {:runtimes runtimes :active active}
+      (if-let [item (some #(when (matches? %) %) queue)]
+        {:runtimes (assoc-in runtimes [session-id :queue] (into (empty queue) (remove matches? queue)))
+         :queued [item]}
+        {:runtimes runtimes}))))
+
 (defn full? [runtimes session-id {:keys [max-active-sessions max-queued-per-session max-pending-turns]}]
   (or (and (not (get-in runtimes [session-id :active]))
            (>= (count runtimes) max-active-sessions))

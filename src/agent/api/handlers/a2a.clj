@@ -29,6 +29,7 @@
     404 "NOT_FOUND"
     409 "CONFLICT"
     500 "INTERNAL"
+    503 "UNAVAILABLE"
     "UNKNOWN"))
 
 (defn- a2a-error-response
@@ -147,22 +148,25 @@
     (:error? result) "TASK_STATE_FAILED"
     :else "TASK_STATE_COMPLETED"))
 
-(defn- run-task-async! [system task messages session-id request-id]
-  (future
+(defn- settle-task! [store task-id {:keys [result error]}]
+  (sqlite/finish-task! store task-id
+                       (if error
+                         {:status "TASK_STATE_FAILED"
+                          :error (or (.getMessage ^Throwable error) "Task failed")}
+                         {:status (finish-status result)
+                          :result result
+                          :error (when (:error? result) (:content result))})))
+
+(defn- submit-task! [system {:keys [id session-id request-id prompt]}]
+  (let [store (:store system)]
     (try
-      (let [result (chat/run! system {:messages messages
-                                      :session-id session-id
-                                      :request-id request-id})]
-        (sqlite/finish-task! (:store system)
-                             (:id task)
-                             {:status (finish-status result)
-                              :result result
-                              :error (when (:error? result) (:content result))}))
-      (catch Throwable t
-        (sqlite/finish-task! (:store system)
-                             (:id task)
-                             {:status "TASK_STATE_FAILED"
-                              :error (or (.getMessage t) "Task failed")})))))
+      (chat/submit-turn! system {:messages [{:role "user" :content prompt}]
+                                 :session-id session-id
+                                 :request-id request-id
+                                 :start! #(= "TASK_STATE_WORKING" (:status (sqlite/mark-task-started! store id)))
+                                 :settle! #(settle-task! store id %)})
+      (catch Exception error
+        (settle-task! store id {:error error})))))
 
 (defn- live-task-state [system task]
   (let [status (:status task)]
@@ -175,7 +179,8 @@
 
 (defn- task-timestamp [system task state]
   (if (= "TASK_STATE_WORKING" state)
-    (or (:active-started-at (chat/session-state system (:session-id task)))
+    (or (:started-at task)
+        (:active-started-at (chat/session-state system (:session-id task)))
         (:updated-at task))
     (:updated-at task)))
 
@@ -240,35 +245,47 @@
        (seq (task-artifacts task)) (assoc :artifacts (task-artifacts task))
        (seq history) (assoc :history history)))))
 
+(defn- create-and-submit! [system message body idem-key {:keys [message-id context-id task-id prompt]}]
+  (let [store (:store system)]
+    (try
+      (chat/with-admission!
+        system
+        (fn []
+          (if-let [task (sqlite/get-task-by-idempotency-key store idem-key)]
+            (a2a-response 200 {:task (task->a2a system task)})
+            (let [{:keys [error context-id]} (task-context-id system context-id task-id)]
+              (if error
+                error
+                (let [task (sqlite/create-task! store
+                                                {:session-id context-id
+                                                 :request-id (str (UUID/randomUUID))
+                                                 :idempotency-key idem-key
+                                                 :message-id message-id
+                                                 :prompt prompt
+                                                 :request {:message message
+                                                           :configuration (:configuration body)
+                                                           :metadata (:metadata body)}})
+                      response (a2a-response 200 {:task (task->a2a system task)})]
+                  (submit-task! system task)
+                  response))))))
+      (catch clojure.lang.ExceptionInfo error
+        (if (contains? #{:chat-draining :chat-service-stopped} (:type (ex-data error)))
+          (a2a-error-response 503 "UNAVAILABLE" (.getMessage error))
+          (throw error))))))
+
 (defn send-message [system request]
   (let [body (h/read-json-body request)
         message (:message body)]
     (if-not (map? message)
       (a2a-error-response 400 "INVALID_ARGUMENT" "message is required")
-      (let [{:keys [error message-id context-id task-id prompt]}
-            (normalize-message message)]
+      (let [{:keys [error message-id] :as normalized} (normalize-message message)]
         (if error
           error
           (let [idem-key (idempotency-key request message-id)
                 store (:store system)]
             (if-let [existing (sqlite/get-task-by-idempotency-key store idem-key)]
               (a2a-response 200 {:task (task->a2a system existing)})
-              (let [{:keys [error context-id]} (task-context-id system context-id task-id)]
-                (if error
-                  error
-                  (let [request-id (str (UUID/randomUUID))
-                        messages [{:role "user" :content prompt}]
-                        task (sqlite/create-task! store
-                                                  {:session-id context-id
-                                                   :request-id request-id
-                                                   :idempotency-key idem-key
-                                                   :message-id message-id
-                                                   :prompt prompt
-                                                   :request {:message message
-                                                             :configuration (:configuration body)
-                                                             :metadata (:metadata body)}})]
-                    (run-task-async! system task messages context-id request-id)
-                    (a2a-response 200 {:task (task->a2a system task)})))))))))))
+              (create-and-submit! system message body idem-key normalized))))))))
 
 (defn get-task [system request task-id]
   (if-let [task (sqlite/get-task (:store system) task-id)]
@@ -301,11 +318,12 @@
 
 (defn task-operation [system _request task-op]
   (if-let [task-id (cancel-task-id task-op)]
-    (if-let [task (sqlite/get-task (:store system) task-id)]
-      (do
-        (chat/cancel-session! system (:session-id task))
-        (sqlite/cancel-session-tasks! (:store system) (:session-id task))
-        (a2a-response 200 {:task (task->a2a system (or (sqlite/get-task (:store system) task-id)
-                                                       task))}))
-      (a2a-error-response 404 "TASK_NOT_FOUND" "Task not found" {:taskId task-id}))
+    (let [store (:store system)]
+      (if-let [task (sqlite/try-cancel-task! store task-id)]
+        (do
+          (chat/cancel-request! system (:session-id task) (:request-id task))
+          (a2a-response 200 {:task (task->a2a system task)}))
+        (if-let [task (sqlite/get-task store task-id)]
+          (a2a-response 200 {:task (task->a2a system task)})
+          (a2a-error-response 404 "TASK_NOT_FOUND" "Task not found" {:taskId task-id}))))
     (a2a-error-response 400 "UNSUPPORTED_OPERATION" "Unsupported task operation")))

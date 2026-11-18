@@ -7,6 +7,7 @@
    [agent.api.ui-state :as ui-state]
    [agent.channels.core :as channel-adapters]
    [agent.chat :as chat]
+   [agent.chat.service :as chat-service]
    [agent.config :as config]
    [agent.cron.service :as cron]
    [agent.health :as health]
@@ -96,12 +97,13 @@
               #(some-> (:memory-magi-review-service system) memory-magi-review/stop!))
   (safe-stop! :agent.system.lifecycle/memory-idle-stop-failed
               #(some-> (:memory-idle-service system) memory-idle/stop!))
-  (safe-stop! :agent.system.lifecycle/chat-stop-failed
-              #(some-> (:chat-service system) chat/stop!))
-  (safe-stop! :agent.system.lifecycle/telegram-stop-failed
-              #(some-> (:telegram-service system) channel-adapters/stop-adapter!))
-  (safe-stop! :agent.system.lifecycle/api-stop-failed
-              #(stop-api-server! system)))
+  (let [chat-stop (safe-stop! :agent.system.lifecycle/chat-stop-failed
+                              #(some-> (:chat-service system) chat/stop!))]
+    (safe-stop! :agent.system.lifecycle/telegram-stop-failed
+                #(some-> (:telegram-service system) channel-adapters/stop-adapter!))
+    (safe-stop! :agent.system.lifecycle/api-stop-failed
+                #(stop-api-server! system))
+    chat-stop))
 
 (defn- rebuild-hot-system [old-system new-cfg]
   (refresh-telegram old-system (components/rebuild-runtime-components old-system new-cfg)))
@@ -157,11 +159,25 @@
                (assoc result :source (:source opts) :reloaded-at (util/now-str)))
        result))))
 
-(defn close-system!
-  [system]
-  (stop-runtime-edges! system)
-  (safe-stop! :agent.system.lifecycle/store-close-failed
-              #(some-> (:store system) sqlite/close-store!)))
+(defn- close-generation! [system]
+  (let [service (:chat-service system)
+        close-store! #(safe-stop! :agent.system.lifecycle/store-close-failed
+                                  (fn [] (some-> (:store system) sqlite/close-store!)))]
+    (chat-service/set-admission! service false)
+    (doseq [session-id (some-> service :session-runtimes deref keys)]
+      (safe-stop! :agent.system.lifecycle/chat-cancel-failed #(chat/cancel-session! system session-id)))
+    (if (= false (:settled? (stop-runtime-edges! system)))
+      (let [worker (Thread. (fn [] (chat-service/await-termination! service) (close-store!))
+                            "iris-retired-store-close")]
+        (.setDaemon worker true)
+        (.start worker))
+      (close-store!))))
+
+(defn close-system! [system]
+  (if-let [system-ref (:system-ref system)]
+    (when-let [active (locking system-ref (first (reset-vals! system-ref nil)))]
+      (close-generation! active))
+    (close-generation! system)))
 
 (defn- full-reload-now! [system opts]
   (let [old-system (current-system system)
@@ -192,7 +208,7 @@
           (try
             (if api-running? (start-api! new-system-ready) new-system-ready)
             (catch Throwable error
-              (close-system! new-system-ready)
+              (close-generation! new-system-ready)
               (reset! system-ref old-system)
               (try
                 (logging/start! (:logging old-cfg))
@@ -201,13 +217,14 @@
                 (catch Throwable recovery-error
                   (.addSuppressed error recovery-error)
                   ;; No live replacement remains. Do not leak the old resources.
-                  (close-system! old-system)))
+                  (reset! system-ref nil)
+                  (close-generation! old-system)))
               (health/mark-error! health-registry :runtime error)
               (throw error)))]
       (reset! system-ref new-system)
-      (close-system! (assoc old-system :telegram-service nil :api-server nil
-                            :cron-service nil :memory-idle-service nil
-                            :memory-magi-review-service nil))
+      (close-generation! (assoc old-system :telegram-service nil :api-server nil
+                                 :cron-service nil :memory-idle-service nil
+                                 :memory-magi-review-service nil))
       (health/mark-ok! health-registry :runtime)
       (reset! reload-state
               (assoc result :source (:source opts) :reloaded-at (util/now-str)))
@@ -216,52 +233,56 @@
         :entity-id "runtime" :payload result})
       result)))
 
+(defn- record-reload-failure! [system mode source error]
+  (health/mark-error! (:health-registry system) :runtime error)
+  (reset! (:reload-state system)
+          {:mode mode :status :failed :source source
+           :message (.getMessage ^Throwable error) :failed-at (util/now-str)}))
+
 (defn- schedule-full-reload! [system opts]
-  (let [system* (current-system system)
-        reload-state (:reload-state system*)
-        validation (config/validate-effective-config (:config-path system*))]
-    (reset! reload-state
-            {:mode :full
-             :status :scheduled
-             :source (:source opts)
-             :validation validation
-             :scheduled-at (util/now-str)})
+  (let [{:keys [system-ref reload-state chat-service]} system
+        validation (config/validate-effective-config (:config-path system))
+        drain-timeout-ms (or (:drain-timeout-ms opts) (get-in system [:config :chat :reload-drain-timeout-ms]) 30000)
+        scheduled {:mode :full :status :scheduled :source (:source opts)
+                   :validation validation :scheduled-at (util/now-str)}]
+    (when-not (and (integer? drain-timeout-ms) (pos? drain-timeout-ms))
+      (throw (ex-info "Reload drain timeout must be a positive integer" {:type :validation-failed})))
+    (chat-service/set-admission! chat-service false)
+    (reset! reload-state scheduled)
     (future
-      (Thread/sleep (long (or (:delay-ms opts) 500)))
       (try
-        (locking (:system-ref system*)
-          (full-reload-now! system* opts))
-        (catch Exception e
-          (reset! reload-state
-                  {:mode :full
-                   :status :failed
-                   :source (:source opts)
-                   :message (.getMessage e)
-                   :failed-at (util/now-str)})
-          (logging/log-error! :agent.system.lifecycle/full-reload-failed e {}))))
-    @reload-state))
+        (let [drained? (chat-service/await-drained! chat-service drain-timeout-ms)]
+          (locking system-ref
+            (when @system-ref
+              (when-not drained?
+                (throw (ex-info "Chat requests did not settle before the reload deadline"
+                                {:type :reload-drain-timeout :timeout-ms drain-timeout-ms})))
+              (full-reload-now! @system-ref opts))))
+        (catch Throwable error
+          (locking system-ref
+            (when (identical? chat-service (:chat-service @system-ref))
+              (chat-service/set-admission! chat-service true))
+            (record-reload-failure! system :full (:source opts) error))
+          (logging/log-error! :agent.system.lifecycle/full-reload-failed error {}))))
+    scheduled))
 
 (defn reload!
   ([system] (reload! system {}))
-  ([system {:keys [mode] :as opts}]
-   (try
-     (case (or mode :soft)
-       :soft (locking (:system-ref system) (soft-reload! system opts))
-       :full (schedule-full-reload! system opts)
-       (throw (ex-info "Unsupported reload mode"
-                       {:type :validation-failed
-                        :mode mode})))
-     (catch Exception e
-       (health/mark-error! (:health-registry (current-system system)) :runtime e)
-       (when-let [reload-state (:reload-state (current-system system))]
-         (reset! reload-state
-                 {:mode (or mode :soft)
-                  :status :failed
-                  :source (:source opts)
-                  :message (.getMessage e)
-                  :failed-at (util/now-str)}))
-       (logging/log-error! :agent.system.lifecycle/reload-failed e {:mode mode})
-       (throw e)))))
+  ([system {:keys [mode] :or {mode :soft} :as opts}]
+   (let [system-ref (:system-ref system)]
+     (locking system-ref
+       (let [active (or @system-ref (throw (ex-info "Iris runtime is closed" {:type :runtime-closed})))]
+         (when (= :scheduled (:status @(:reload-state active)))
+           (throw (ex-info "Full runtime reload is already scheduled" {:type :reload-in-progress})))
+         (try
+           (case mode
+             :soft (soft-reload! active opts)
+             :full (schedule-full-reload! active opts)
+             (throw (ex-info "Unsupported reload mode" {:type :validation-failed :mode mode})))
+           (catch Exception error
+             (record-reload-failure! active mode (:source opts) error)
+             (logging/log-error! :agent.system.lifecycle/reload-failed error {:mode mode})
+             (throw error))))))))
 
 (defn start-api!
   [system]

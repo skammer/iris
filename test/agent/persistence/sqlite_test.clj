@@ -121,7 +121,21 @@
                                            {:status "TASK_STATE_COMPLETED"
                                             :result {:content "done"}}))))
       (is (= "done" (get-in (sqlite/get-task store (:id task)) [:result :content])))
-      (is (= 1 (count (sqlite/list-tasks store {:session-id (:id session)}))))
+      (is (nil? (sqlite/try-cancel-task! store (:id task))))
+      (let [canceled-id (:id (sqlite/create-task! store
+                                                {:session-id (:id session)
+                                                 :request-id "request-2"
+                                                 :idempotency-key "idem-2"
+                                                 :message-id "message-2"
+                                                 :prompt "cancel me"}))
+            canceled (sqlite/try-cancel-task! store canceled-id)]
+        (is (= "TASK_STATE_CANCELED" (:status canceled)))
+        (is (nil? (sqlite/try-cancel-task! store canceled-id)))
+        (is (= canceled (sqlite/mark-task-started! store canceled-id)))
+        (is (= canceled (sqlite/finish-task! store canceled-id
+                                             {:status "TASK_STATE_COMPLETED"
+                                              :result {:content "late"}}))))
+      (is (= 2 (count (sqlite/list-tasks store {:session-id (:id session)}))))
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))
