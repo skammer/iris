@@ -4,6 +4,7 @@
    [agent.api.helpers :as h]
    [agent.api.responses :as responses]
    [agent.api.serializers :as ser]
+   [agent.runtime.approval-wait :as approval-wait]
    [agent.tools.approvals :as tool-approvals]
    [agent.tools.service :as tool-service]
    [clojure.string :as str]))
@@ -64,13 +65,17 @@
   (let [body (h/read-json-body request)
         input (:input body)
         approval-id (:approval_id body)
-        tool-key (keyword tool-name)]
-    (responses/json-response 200
-                             {:data (tool-service/execute-tool
-                                     system
-                                     tool-key
-                                     input
-                                     (execution-context system :api tool-key input
-                                                        {:approval-id approval-id
-                                                         :user "api"
-                                                         :activity (:activity body)}))})))
+        tool-key (keyword tool-name)
+        approval (when approval-id (tool-approvals/get-request (:store system) approval-id))]
+    (if (:wait approval)
+      (let [{:keys [result execution]} (approval-wait/resume! system approval-id {:tool-name tool-key :input input})]
+        (responses/json-response 200 {:data result :execution execution}))
+      (responses/json-response 200
+                               {:data (tool-service/execute-tool
+                                       system
+                                       tool-key
+                                       input
+                                       (execution-context system :api tool-key input
+                                                          {:approval-id approval-id
+                                                           :user "api"
+                                                           :activity (:activity body)}))}))))

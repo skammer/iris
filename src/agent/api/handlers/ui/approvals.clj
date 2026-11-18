@@ -4,6 +4,7 @@
    [agent.api.errors :as errors]
    [agent.api.helpers :as h]
    [agent.api.responses :as responses]
+   [agent.runtime.approval-wait :as approval-wait]
    [agent.tools.approvals :as tool-approvals]
    [agent.tools.core :as tools]
    [agent.ui :as ui]
@@ -42,30 +43,31 @@
                               (tool-approvals/list-review-records (:store system) {:limit 20})))))
 
 (defn tool-approval-run [system _request approval-id]
-  (let [{:keys [tool-name input permissions approval]} (tool-approvals/resolve-approved-request (:store system) approval-id)
-        user (or (not-empty (:requested-by approval)) "ui")]
+  (let [approval (tool-approvals/get-request (:store system) approval-id)
+        tool-name (some-> (:tool-name approval) keyword)]
     (try
-      (responses/html-response
-       200
-       (str (ui/tool-approvals-fragment
-             (tool-approvals/list-review-records (:store system) {:limit 20}))
-            (ui/tool-results-fragment
-             tool-name
-             200
-             {:result (tools/execute-tool (:tool-registry system)
-                                          tool-name
-                                          input
-                                          {:permissions permissions
-                                           :approval-id approval-id
-                                           :approval-reason (:decision-reason approval)
-                                           :user user
-                                           :activity (:activity input)})})))
+      (let [result (if (:wait approval)
+                     (select-keys (approval-wait/resume! system approval-id) [:result :execution])
+                     (let [{:keys [input permissions]} (tool-approvals/resolve-approved-request (:store system) approval-id)]
+                       {:result (tools/execute-tool (:tool-registry system)
+                                                    tool-name
+                                                    input
+                                                    {:permissions permissions
+                                                     :approval-id approval-id
+                                                     :approval-reason (:decision-reason approval)
+                                                     :user (or (not-empty (:requested-by approval)) "ui")
+                                                     :activity (:activity input)})}))]
+        (responses/html-response
+         200
+         (str (ui/tool-approvals-fragment
+               (tool-approvals/list-review-records (:store system) {:limit 20}))
+              (ui/tool-results-fragment tool-name 200 result))))
       (catch Exception e
         (let [api-e (errors/domain-error->api-error e)]
           (responses/html-response
            (:status (ex-data api-e))
            (ui/tool-results-fragment
-            tool-name
+            (or tool-name :approval)
             (:status (ex-data api-e))
             {:error (:error (ex-data api-e))
              :message (.getMessage api-e)

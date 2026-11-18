@@ -13,24 +13,24 @@
 (defn approval-required?
   [tool-name _input]
   (case tool-name
-    :shell true
+    (:shell :bash) true
     :homeassistant (= :call_service (some-> (:action _input) keyword))
     :cronjob (not (contains? #{:list :get :history :preview}
                              (some-> (:action _input) keyword)))
-    (:fs_write :fs_create :fs_replace :fs_delete :fs_mkdir) true
+    (:fs_write :fs_create :fs_replace :fs_delete :fs_mkdir :edit :write) true
     false))
 
 (defn granted-permissions
   [tool-name _input]
   (case tool-name
-    :shell #{:shell-exec}
+    (:shell :bash) #{:shell-exec}
     :homeassistant #{:homeassistant}
     :cronjob (if (contains? #{:list :get :history :preview}
                             (some-> (:action _input) keyword))
                #{:cron-read}
                #{:cron-read :cron-manage})
-    (:fs_write :fs_create :fs_replace :fs_delete :fs_mkdir) #{:filesystem-write}
-    (:fs_read :fs_list) #{:filesystem-read}
+    (:fs_write :fs_create :fs_replace :fs_delete :fs_mkdir :edit :write) #{:filesystem-write}
+    (:fs_read :fs_list :fs_search :read :grep :find :ls) #{:filesystem-read}
     #{}))
 
 (defn input-hash [input]
@@ -130,7 +130,8 @@
 (defn runnable?
   [approval]
   (and (= "approved" (:status approval))
-       (not (request-expired? approval))))
+       (not (request-expired? approval))
+       (or (nil? (:wait approval)) (= :waiting (get-in approval [:wait :phase])))))
 
 (defn list-review-requests
   ([store] (list-review-requests store {}))
@@ -262,6 +263,16 @@
   [message details]
   (tools/tool-error :approval-invalid message details))
 
+(def ^:private parked-resumption (Object.))
+
+(defn parked-resumption-context [context]
+  (assoc context ::resumption parked-resumption))
+
+(defn- assert-direct-execution! [approval]
+  (when (:wait approval)
+    (throw (approval-invalid "Parked approvals must run through their recorded session checkpoint"
+                             {:approval-id (:id approval)}))))
+
 (defn validate-approved-request!
   [approval approval-id tool-name input context]
   (when-not approval
@@ -323,6 +334,7 @@
                                "Approval request is expired"
                                {:approval-id approval-id
                                 :expires-at (:expires-at approval)})))
+    (assert-direct-execution! approval)
     {:tool-name (keyword (:tool-name approval))
      :input (:input approval)
      :permissions (approval-permissions approval)
@@ -336,6 +348,7 @@
                   tool-name
                   input
                   context)]
+    (assert-direct-execution! approval)
     {:tool-name (keyword (:tool-name approval))
      :input (:input approval)
      :permissions (approval-permissions approval)
@@ -377,9 +390,12 @@
           (let [approval-id (:approval-id context)
                 approval (when approval-id (get-request store approval-id))]
             (if (valid-approval? approval tool-name input context)
-              {:allow true
-               :approval-id (:id approval)
-               :reason (:decision-reason approval)}
+              (if (and (:wait approval)
+                       (not (identical? parked-resumption (::resumption context))))
+                (approval-block "Parked approval requires its original session checkpoint" approval-id)
+                {:allow true
+                 :approval-id (:id approval)
+                 :reason (:decision-reason approval)})
               (if (and magi-service
                        (= :auto-approve (magi/mode magi-service))
                        (magi/approval-applicable? magi-service tool))
