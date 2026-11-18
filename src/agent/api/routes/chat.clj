@@ -18,4 +18,7 @@
   [["/v1/chat/completions" {:post {:handler/id :chat-completions
                                    :parameters {:body chat-completions-body}}}]
    ["/v1/chat/stop" {:post {:handler/id :chat-stop
-                            :parameters {:body chat-stop-body}}}]])
+                            :parameters {:body chat-stop-body}}}]
+   ["/v1/sessions/:session-id/requests/:request-id"
+    {:get {:handler/id :get-chat-request
+           :parameters {:query [:map [:after {:optional true} :int] [:limit {:optional true} :int]]}}}]])

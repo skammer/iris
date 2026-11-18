@@ -10,7 +10,7 @@
    (java.nio.charset StandardCharsets)
    (java.security MessageDigest)))
 
-(def latest-schema-version 17)
+(def latest-schema-version 19)
 
 (def ^:private metadata-table "schema_migration_meta")
 
@@ -99,6 +99,16 @@
     :id "017-tool-effects"
     :name "tool-effects"
     :up-resource "agent/persistence/sqlite/migrations/017-tool-effects.up.sql"
+    :irreversible? true}
+   {:version 18
+    :id "018-approval-waits"
+    :name "approval-waits"
+    :up-resource "agent/persistence/sqlite/migrations/018-approval-waits.up.sql"
+    :irreversible? true}
+   {:version 19
+    :id "019-invocation-contracts"
+    :name "invocation-contracts"
+    :up-resource "agent/persistence/sqlite/migrations/019-invocation-contracts.up.sql"
     :irreversible? true}])
 
 (defn descriptor-by-version [version]

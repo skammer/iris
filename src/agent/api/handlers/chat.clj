@@ -9,6 +9,8 @@
    [agent.chat :as chat]
    [agent.config :as config]
    [agent.defaults :as defaults]
+   [agent.persistence.sqlite.invocations :as invocations]
+   [agent.persistence.sqlite.requests :as requests]
    [agent.security :as security]
    [clojure.core.async :as async]
    [clojure.string :as str]))
@@ -183,6 +185,9 @@
                    (when result-value
                      (finish! ctx result-value))))))))))))
 
+(defn- web-journal-id [session-id request-id]
+  (str "web:" (security/sha256-hex (security/canonical-json [session-id request-id]))))
+
 (defn- normalize-chat-request [body]
   (let [messages (:messages body)
         prompt (:prompt body)
@@ -190,8 +195,7 @@
         request-id (:request_id body)
         opts {:session-id session-id
               :request-id request-id
-              :journal-id (when request-id
-                            (str "web:" (security/sha256-hex (security/canonical-json [session-id request-id]))))
+              :journal-id (when request-id (web-journal-id session-id request-id))
               :steer? (true? (:steer body))
               :stream? (true? (:stream body))}]
     (when (and request-id (or (str/blank? request-id) (str/blank? session-id)))
@@ -237,3 +241,24 @@
     (h/ensure-session-exists! system session-id)
     (responses/json-response 200
                              {:data (chat/cancel-session! system session-id)})))
+
+(defn request-response [system request session-id request-id]
+  (h/ensure-session-exists! system session-id)
+  (let [store (:store system)
+        direct (requests/get-request store request-id)
+        found (if (= session-id (:session-id direct)) direct
+                  (requests/get-request store (web-journal-id session-id request-id)))]
+    (when-not (= session-id (:session-id found))
+      (throw (errors/api-error 404 "request_not_found" "Chat request not found")))
+    (let [query (get-in request [:parameters :query])
+          {:keys [invocations next-after]} (invocations/page store session-id (:request-id found) query)
+          live (chat/session-state system session-id)
+          state (cond-> (select-keys found [:request-id :session-id :phase :attempt-id :branch-leaf-id
+                                           :created-at :started-at :settled-at])
+                  (and (= :active (:phase found)) (= (:request-id found) (:active-request-id live))
+                       (:stop-requested? live)) (assoc :stop-requested? true))]
+      (responses/json-response
+       200 (cond-> (assoc (invocations/wait-phases store session-id (:request-id found))
+                           :data (assoc state :stop-reason (get-in found [:result :stop-reason]))
+                           :invocations invocations)
+             next-after (assoc :next-after next-after))))))
