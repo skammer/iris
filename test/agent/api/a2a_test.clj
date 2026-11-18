@@ -85,6 +85,12 @@
                             (json/parse-string true))]
         (is (= (get-in first-body [:task :id])
                (get-in second-body [:task :id])))
+        (let [conflict (http-post-headers (str base-url "/message:send")
+                                          (assoc-in payload [:message :parts 0 :text] "different input")
+                                          {"Idempotency-Key" "idem-1"})]
+          (is (= 409 (:status conflict)))
+          (is (= "IDEMPOTENCY_CONFLICT"
+                 (-> (:body conflict) (json/parse-string true) (get-in [:error :details 0 :reason])))))
         (is (true? (deref started 1000 false)))
         (deliver response "done once")
         (is (eventually #(= 1 @calls))))

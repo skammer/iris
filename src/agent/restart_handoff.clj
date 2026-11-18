@@ -37,6 +37,7 @@
     (let [user-message (sqlite/ensure-restart-handoff-message! (:store system) handoff)
           result (chat/run! system
                             {:session-id session-id
+                             :request-id (str "handoff-" id)
                              :messages [{:role "user" :content message}]
                              :persist-user? false
                              :user-message user-message

@@ -7,6 +7,7 @@
    [agent.config :as config]
    [agent.logging :as logging]
    [agent.loop :as loop-support]
+   [agent.persistence.sqlite.requests :as requests]
    [agent.runtime.messages :as runtime-messages])
   (:import
    (java.util UUID)
@@ -59,6 +60,7 @@
       :stopping? (atom false)
       :accepting? (atom true)
       :pending-workers pending-workers
+      :request-owner (requests/new-owner)
       :manager-lock manager-lock})))
 
 (defn require-service [system]
@@ -79,6 +81,18 @@
     (ensure-running! service)
     (when-not @(:accepting? service)
       (throw (ex-info "Chat is draining for a runtime reload" {:type :chat-draining})))
+    (f)))
+
+(defn with-session-mutation! [system session-id f]
+  (if-let [service (:chat-service system)]
+    (with-admission!
+      service
+      (fn []
+        (when (or (get @(:session-runtimes service) session-id)
+                  (requests/session-pending? (:store system) session-id))
+          (throw (ex-info "Session has an active or queued request"
+                          {:type :session-busy :session-id session-id})))
+        (f)))
     (f)))
 
 (defn set-admission! [service accepting?]
@@ -109,9 +123,14 @@
             :cancelled? true}
      request-id (assoc :request-id request-id))))
 
-(defn settle-item! [{:keys [opts result]} outcome]
+(defn settle-item! [{:keys [opts result persist-outcome! request-id]} outcome]
   (let [settled (try
-                  (when-let [settle! (:settle! opts)] (settle! outcome))
+                  (when persist-outcome! (persist-outcome! outcome))
+                  (when-let [settle! (:settle! opts)]
+                    (try
+                      (settle! outcome)
+                      (catch Exception error
+                        (logging/log-error! :agent.chat/adapter-settlement-failed error {:request-id request-id}))))
                   outcome
                   (catch Throwable error {:error error}))]
     (when result (deliver result settled))
@@ -216,6 +235,7 @@
              :active-model (:model llm)}
       active (assoc :active-request-id (:request-id active)
                     :active-started-at (:started-at active))
+      (some-> active :cancelled? deref) (assoc :stop-requested? true)
       streaming (assoc :streaming? true)
       loop-state (assoc :loop-active? true
                         :loop-label (loop-support/iteration-label loop-state)
@@ -223,6 +243,7 @@
 
 (defn- state-event-payload [state reason]
   {:working (boolean (:working? state))
+   :stop-requested? (boolean (:stop-requested? state))
    :queued-count (:queued-count state 0)
    :active-provider (:active-provider state)
    :active-model (:active-model state)

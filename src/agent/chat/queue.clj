@@ -13,6 +13,7 @@
    [agent.chat.turn :as turn]
    [agent.chat.util :as chat-util]
    [agent.loop :as loop-support]
+   [agent.persistence.sqlite.requests :as requests]
    [agent.util :as util]))
 
 (declare run! run-active-item!)
@@ -74,7 +75,7 @@
     (:error? result) :error
     :else :complete))
 
-(defn- run-active-item! [system {:keys [opts request-id cancelled? queued-message] :as item}]
+(defn- run-active-item! [system {:keys [opts request-id cancelled? queued-message activate!] :as item}]
   (let [terminal-reason (volatile! :complete)
         activated? (volatile! false)]
     (try
@@ -82,11 +83,14 @@
                       (cancel/throw-if-cancelled! cancelled?)
                       (when-let [start! (:start! opts)]
                         (when-not (start!) (throw (cancel/cancelled-error))))
-                      (let [activated-message (history/activate-queued-message! system item)]
+                      (let [attempt-id (when activate! (activate!))
+                            _ (cancel/throw-if-cancelled! cancelled?)
+                            activated-message (history/activate-queued-message! system item)]
                         (vreset! activated? true)
                         {:result (turn/run-turn! system
                                                  (cond-> (assoc opts :request-id request-id
                                                                      :cancellation-token cancelled?)
+                                                   attempt-id (assoc-in [:context :request-attempt-id] attempt-id)
                                                    queued-message (assoc :persist-user? false
                                                                          :user-message activated-message)))})
                       (catch Throwable error
@@ -108,8 +112,6 @@
 (defn- begin-managed-run! [system {:keys [opts request-id] :as item}]
   (let [service (service/require-service system)
         session-id (:session-id opts)]
-    (when (state/full? @(:session-runtimes service) session-id (:limits service))
-      (throw (ex-info "Chat queue is full" {:type :chat-overloaded :session-id session-id})))
     (if (get-in @(:session-runtimes service) [session-id :active])
       (let [queued-message (or (when (false? (:persist-user? opts))
                                  (:user-message opts))
@@ -152,25 +154,63 @@
 (defn with-admission! [system f]
   (service/with-admission! (service/require-service system) f))
 
+(defn- existing-outcome [service {:keys [request-id session-id phase result error]}]
+  (let [{:keys [active queue]} (get @(:session-runtimes service) session-id)]
+    (or (:result (some #(when (= request-id (:request-id %)) %) (cons active queue)))
+        (let [handle (promise)]
+          (deliver handle
+                   (if result
+                     {:result result}
+                     {:error (ex-info (or error "Chat request is owned by another runtime")
+                                      {:type (if (#{:admitted :active} phase) :request-in-progress :request-unavailable)
+                                       :request-id request-id :phase phase})}))
+          handle))))
+
+(defn- run-admitted! [system {:keys [opts] :as item} control-command? loop-active? prompt]
+  (let [session-id (:session-id opts)]
+    (try
+      (cond
+        control-command?
+        (service/settle-item! item {:result (loop-control/loop-command! system session-id prompt run! cancel-session!)})
+
+        loop-active?
+        (service/settle-item! item {:result (loop-control/block-while-loop-active! system session-id prompt)})
+
+        :else (begin-managed-run! system item))
+      (catch Exception error
+        (service/settle-item! item {:error error})))
+    (:result item)))
+
 (defn submit-turn!
   "Admit a turn synchronously and return a promise of its persisted outcome."
   [system {:keys [session-id] :as opts}]
   (with-admission!
     system
     (fn []
-      (let [request-id (or (:request-id opts) (service/request-id))
-            result (promise)
-            item {:opts opts :request-id request-id :result result :cancelled? (atom false)}
-            prompt (history/latest-user-prompt (:messages opts))]
-        (cond
-          (and (not (:loop-turn? opts)) (loop-support/control-command prompt))
-          (service/settle-item! item {:result (loop-control/loop-command! system session-id prompt run! cancel-session!)})
-
-          (and (not (:loop-turn? opts)) (loop-support/active? (get-in system [:chat-service :loop-state]) session-id))
-          (service/settle-item! item {:result (loop-control/block-while-loop-active! system session-id prompt)})
-
-          :else (begin-managed-run! system item))
-        result))))
+      (let [service (service/require-service system)
+            store (:store system)
+            owner (:request-owner service)
+            durable? (requests/durable-store? store)
+            request-id (or (:request-id opts) (service/request-id))
+            fingerprint (when durable? (requests/input-hash opts))]
+        (if-let [existing (when durable? (requests/get-request store request-id))]
+          (existing-outcome service (requests/verify-admission! existing session-id fingerprint))
+          (let [prompt (history/latest-user-prompt (:messages opts))
+                control-command? (and (not (:loop-turn? opts)) (loop-support/control-command prompt))
+                loop-active? (and (not (:loop-turn? opts)) (loop-support/active? (:loop-state service) session-id))]
+            (when (and (not control-command?) (not loop-active?)
+                       (state/full? @(:session-runtimes service) session-id (:limits service)))
+              (throw (ex-info "Chat queue is full" {:type :chat-overloaded :session-id session-id})))
+            (let [request (when durable? (requests/admit! store owner session-id request-id fingerprint (:on-admit! opts)))]
+              (if (and request (not (:new? request)))
+                (existing-outcome service request)
+                (run-admitted! system
+                               (cond-> {:opts opts :request-id request-id :result (promise)
+                                        :cancelled? (let [token (:cancellation-token opts)]
+                                                      (if (instance? clojure.lang.IAtom token) token (atom false)))}
+                                 durable? (assoc :activate! #(requests/activate! store owner session-id request-id)
+                                                 :persist-outcome! #(requests/settle! store owner request-id %)))
+                               control-command? loop-active? prompt)))))))))
 
 (defn run!
   "Run or queue a chat turn for `session-id`."

@@ -39,8 +39,8 @@
    :finished-at finished_at
    :updated-at updated_at})
 
-(defn create-task!
-  [store {:keys [id session-id request-id idempotency-key message-id status prompt request]}]
+(defn create-task-on-connection!
+  [conn {:keys [id session-id request-id idempotency-key message-id status prompt request]}]
   (let [now (common/now-str)
         task {:id (or id (common/uuid-str))
               :session_id session-id
@@ -56,11 +56,11 @@
               :started_at nil
               :finished_at nil
               :updated_at now}]
-    (common/with-connection
-      store
-      (fn [conn]
-        (common/execute! conn (insert-task-sqlvec task))))
+    (common/execute! conn (insert-task-sqlvec task))
     (row->task task)))
+
+(defn create-task! [store task]
+  (common/with-connection store #(create-task-on-connection! % task)))
 
 (defn get-task [store task-id]
   (common/with-connection
