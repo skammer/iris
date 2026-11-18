@@ -114,9 +114,9 @@
         (active-turn-indices messages)))
 
 (defn- memory-message? [message]
-  (and (= "system" (role message))
-       (str/includes? (llm-messages/content-text message)
-                      "Relevant memory JSON:")))
+  (or (= :memory (get-in message [:metadata :prompt-section :source]))
+      (and (= "system" (role message))
+           (str/starts-with? (llm-messages/content-text message) "Relevant memory JSON:"))))
 
 (defn- nudge-message? [message]
   (and (= "system" (role message))
@@ -320,20 +320,31 @@
 (defn pack-context
   "Return a ContextPack map. Input keys: :messages, :system-prompt, :tools,
    :config, :summarizer-fn."
-  [{:keys [messages system-prompt tools config hard-context-tokens] :as ctx}]
+  [{:keys [messages system-prompt tools config hard-context-tokens project-for-budget]
+    :or {project-for-budget identity}
+    :as ctx}]
   (let [cfg (merge default-config config)
         hard-limit (or hard-context-tokens (:max-context-tokens cfg))
         cfg (update cfg :max-context-tokens min hard-limit)
         cfg (assoc cfg :budgets (merge (:budgets default-config)
                                        (:budgets config)))
-        messages* (drop-stale-nudges (normalize-messages messages))
-        tokens-before (total-context-tokens {:messages messages*
-                                             :system-prompt system-prompt
-                                             :tools tools
-                                             :reserve-output-tokens (:reserve-output-tokens cfg)})
+        estimate-total #(total-context-tokens {:messages (project-for-budget %)
+                                               :system-prompt system-prompt
+                                               :tools tools
+                                               :reserve-output-tokens (:reserve-output-tokens cfg)})
+        normalized (drop-stale-nudges (normalize-messages messages))
+        tokens-before (estimate-total normalized)
         max-context (:max-context-tokens cfg)
         warning-at (threshold-tokens max-context (:warning-threshold cfg))
         destructive-at (threshold-tokens max-context (:destructive-threshold cfg))
+        recalled-memory? #(= :memory (get-in % [:metadata :prompt-section :source]))
+        memory-tokens (messages-tokens (filter recalled-memory? normalized))
+        omit-memory? (and (pos? memory-tokens)
+                          (or (>= tokens-before warning-at)
+                              (> memory-tokens (get-in cfg [:budgets :memory]))))
+        messages* (if omit-memory? (filterv (complement recalled-memory?) normalized) normalized)
+        after-memory (- tokens-before (if omit-memory? memory-tokens 0))
+        memory-decisions (if omit-memory? [{:action :drop-recalled-memory :tokens memory-tokens}] [])
         warnings (cond-> []
                    (>= tokens-before warning-at)
                    (conj {:level :warning
@@ -346,61 +357,47 @@
         protected (protected-indices messages*)
         active-turn (active-turn-indices messages*)
         tool-budget-protected (tool-budget-protected-indices messages*)
-        truncated (if (>= tokens-before warning-at)
+        truncated (if (>= after-memory warning-at)
                     (truncate-old-tool-results messages* tool-budget-protected cfg)
                     {:messages messages* :decisions []})
-        budgeted-tools (if (or (>= tokens-before warning-at)
+        budgeted-tools (if (or (>= after-memory warning-at)
                                (not= (get-in cfg [:budgets :pending-tool-result])
                                      (get-in default-config [:budgets :pending-tool-result])))
                          (compact-excess-tool-results (:messages truncated) tool-budget-protected cfg)
                          {:messages (:messages truncated) :decisions []})
-        tokens-after-budget (total-context-tokens {:messages (:messages budgeted-tools)
-                                                    :system-prompt system-prompt
-                                                    :tools tools
-                                                    :reserve-output-tokens (:reserve-output-tokens cfg)})
-        active-truncated (if (and (>= tokens-before destructive-at)
+        tokens-after-budget (estimate-total (:messages budgeted-tools))
+        active-truncated (if (and (>= after-memory destructive-at)
                                   (> tokens-after-budget destructive-at))
                            (truncate-active-tool-results (:messages budgeted-tools)
                                                          active-turn
                                                          protected
                                                          cfg)
                            {:messages (:messages budgeted-tools) :decisions []})
-        compacted-tools (if (and (>= tokens-before destructive-at)
-                                 (> (total-context-tokens
-                                     {:messages (:messages active-truncated)
-                                      :system-prompt system-prompt
-                                      :tools tools
-                                      :reserve-output-tokens (:reserve-output-tokens cfg)})
-                                    destructive-at))
+        compacted-tools (if (and (>= after-memory destructive-at)
+                                 (> (estimate-total (:messages active-truncated)) destructive-at))
                           (compact-old-tool-results (:messages active-truncated)
                                                     tool-budget-protected)
                           {:messages (:messages active-truncated) :decisions []})
-        tokens-after-tools (total-context-tokens {:messages (:messages compacted-tools)
-                                                  :system-prompt system-prompt
-                                                  :tools tools
-                                                  :reserve-output-tokens (:reserve-output-tokens cfg)})
-        prefix-packed (if (and (>= tokens-before destructive-at)
+        tokens-after-tools (estimate-total (:messages compacted-tools))
+        prefix-packed (if (and (>= after-memory destructive-at)
                                (> tokens-after-tools destructive-at))
                         (pack-by-prefix-summary (assoc ctx
                                                        :messages (:messages compacted-tools)
                                                        :tokens-before tokens-before)
                                                 cfg
-                                                (vec (concat (:decisions truncated)
+                                                (vec (concat memory-decisions (:decisions truncated)
                                                              (:decisions budgeted-tools)
                                                              (:decisions active-truncated)
                                                              (:decisions compacted-tools))))
                         {:messages (:messages compacted-tools)
-                         :decisions (vec (concat (:decisions truncated)
+                         :decisions (vec (concat memory-decisions (:decisions truncated)
                                                  (:decisions budgeted-tools)
                                                  (:decisions active-truncated)
                                                  (:decisions compacted-tools)))
                          :compaction nil})
-        tokens-after (total-context-tokens {:messages (:messages prefix-packed)
-                                            :system-prompt system-prompt
-                                            :tools tools
-                                            :reserve-output-tokens (:reserve-output-tokens cfg)})]
+        tokens-after (estimate-total (:messages prefix-packed))]
     {:messages (:messages prefix-packed)
-     :budgets (budget-report cfg (:messages prefix-packed) system-prompt tools)
+     :budgets (budget-report cfg (project-for-budget (:messages prefix-packed)) system-prompt tools)
      :decisions (:decisions prefix-packed)
      :tokens-before tokens-before
      :tokens-after tokens-after

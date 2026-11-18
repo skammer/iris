@@ -25,7 +25,8 @@
           request* (cond-> request output-cap (assoc :max-tokens output-cap))]
       (if context-window
         (let [packed (context-pack/pack-context
-                      {:messages (attachments/prepare-messages (:messages request*) capabilities)
+                      {:messages (:messages request*)
+                       :project-for-budget #(attachments/budget-messages % capabilities)
                        :tools tools
                        :hard-context-tokens context-window
                        :cancellation-token cancellation-token
@@ -68,7 +69,12 @@
                     request* [:on-content-delta :on-thinking-delta])
           result (try
                    (let [candidate-request (if (seq attempts) (prepare-fallback-request client request*) request*)
-                         turn (llm/invoke client candidate-request)]
+                         _ (when-let [record! (and (seq attempts) (:on-fallback-attempt request*))]
+                             (record! {:provider provider :model model
+                                       :provider-type (get-in client [:config :type])
+                                       :messages (:messages candidate-request)}))
+                         _ (cancel/throw-if-cancelled! token)
+                         turn (llm/invoke client (dissoc candidate-request :on-fallback-attempt))]
                      (cancel/throw-if-cancelled! token)
                      {:turn turn})
                    (catch Exception e {:error e}))

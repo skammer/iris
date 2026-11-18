@@ -2,6 +2,8 @@
   "Per-run repeated tool-call guard."
   (:require
    [agent.security :as security]
+   [agent.tools.bundles :as bundles]
+   [agent.tools.outcome :as outcome]
    [clojure.string :as str]))
 
 (def default-config
@@ -61,7 +63,7 @@
 
 (defn fingerprint
   [{:keys [tool-name input]}]
-  (security/sha256-hex (pr-str [(normalize-tool-name tool-name)
+  (security/sha256-hex (pr-str [(bundles/canonical-name (normalize-tool-name tool-name))
                                 (canonical-input input)])))
 
 (defn tool-calls
@@ -141,6 +143,7 @@
   (let [result (:result receipt)]
     (and (contains? #{:ok :completed :succeeded} (keyword (:status receipt)))
          (contains? receipt :result)
+         (not (outcome/returned-error (:tool-name receipt) result))
          (not (and (map? result)
                    (or (:isError result)
                        (:error result)
@@ -154,9 +157,9 @@
     "http" (if (and (map? result) (contains? result :status))
              (select-keys result [:status :body])
              result)
-    "shell" (if (and (map? result) (contains? result :exit))
-              (select-keys result [:exit :stdout :stderr :stdout-truncated? :stderr-truncated?])
-              result)
+    ("shell" "bash") (if (and (map? result) (contains? result :exit))
+                       (select-keys result [:exit :stdout :stderr :stdout-truncated? :stderr-truncated?])
+                       result)
     result))
 
 (defn observe-results
