@@ -28,16 +28,14 @@
       .normalize))
 
 (defn- within-root? [roots path]
-  (let [target (canonical-path path)]
-    (some #(or (= target %)
-               (str/starts-with? target (str % java.io.File/separator)))
-          roots)))
+  (let [target (nio-path (canonical-path path))]
+    (some #(.startsWith target (nio-path %)) roots)))
 
 (defn- resolve-allowed-path! [roots path]
   (when-not (and (string? path) (not (str/blank? path)))
     (throw (tools/validation-error "path must be a non-blank string" {:path path})))
-  (let [candidate (io/file (expand-home path))
-        canonical (canonical-path candidate)]
+  (let [candidate (nio-path path)
+        canonical (canonical-path (.toFile candidate))]
     (when-not (within-root? roots canonical)
       (throw (tools/tool-error :path-not-allowed
                                "Path is outside allowed roots"
@@ -45,7 +43,7 @@
                                  :roots roots})))
     {:roots roots
      :path canonical
-     :nio-path (nio-path path)}))
+     :nio-path candidate}))
 
 (defn- symlink-segment [roots path]
   (loop [current path]
@@ -55,20 +53,20 @@
            (within-root? roots (.toFile current))) current
       :else (recur (.getParent current)))))
 
-(defn- ensure-no-symlink-segments! [{:keys [roots path nio-path]}]
+(defn ensure-no-symlink-segments! [{:keys [roots path nio-path]}]
   (when-let [segment (symlink-segment roots nio-path)]
     (throw (tools/tool-error :path-not-allowed
                              "Path must not contain symlink segments"
                              {:path path
                               :segment (str segment)}))))
 
-(defn- nofollow-link-options []
+(defn nofollow-link-options []
   (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
 
-(defn- nofollow-open-options [& opts]
+(defn nofollow-open-options [& opts]
   (into-array OpenOption (conj (vec opts) LinkOption/NOFOLLOW_LINKS)))
 
-(defn- regular-file-attrs! [{:keys [path nio-path] :as path-info}]
+(defn regular-file-attrs! [{:keys [path nio-path] :as path-info}]
   (ensure-no-symlink-segments! path-info)
   (let [attrs (Files/readAttributes nio-path BasicFileAttributes (nofollow-link-options))]
     (when-not (.isRegularFile attrs)
@@ -229,7 +227,7 @@
                                         StandardOpenOption/TRUNCATE_EXISTING
                                         StandardOpenOption/WRITE))))
 
-(defn- ensure-permission! [context action]
+(defn ensure-permission! [context action]
   (let [permissions (:permissions context)]
     (case action
       :read (when-not (contains? permissions :filesystem-read)
@@ -239,6 +237,50 @@
       (:write :create :replace :delete :mkdir) (when-not (contains? permissions :filesystem-write)
                                                  (throw (tools/permission-error #{:filesystem-write} permissions)))
       nil)))
+
+(defn configured-roots [opts]
+  (mapv canonical-path (get opts :roots ["."])))
+
+(defn workspace-path!
+  "Resolve an operation in the optional assigned workspace within configured roots."
+  [roots path {:keys [workspace-root working-dir]} workspace-relative?]
+  (let [workspace (when (some? workspace-root)
+                    (let [info (resolve-allowed-path! roots (str workspace-root))]
+                      (ensure-no-symlink-segments! info)
+                      (when-not (Files/isDirectory (:nio-path info) (nofollow-link-options))
+                        (throw (tools/tool-error :not-directory "Workspace is not a directory"
+                                                 {:path (:path info)})))
+                      (:path info)))
+        allowed-roots (if workspace [workspace] roots)
+        base (or workspace (when workspace-relative? (first allowed-roots)))
+        resolve-relative (fn [base path]
+                           (let [file (io/file (expand-home path))]
+                             (if (and base (not (.isAbsolute file)))
+                               (.getPath (io/file base (.getPath file)))
+                               (.getPath file))))
+        cwd (if (and (or workspace-relative? workspace) working-dir)
+              (let [info (resolve-allowed-path! allowed-roots
+                                                (resolve-relative base working-dir))]
+                (ensure-no-symlink-segments! info)
+                (when-not (Files/isDirectory (:nio-path info) (nofollow-link-options))
+                  (throw (tools/tool-error :not-directory "Working directory is not a directory"
+                                           {:path (:path info)})))
+                (:path info))
+              base)]
+    (when-not (and (string? path) (not (str/blank? path)))
+      (throw (tools/validation-error "path must be a non-blank string" {:path path})))
+    (resolve-allowed-path! allowed-roots (resolve-relative cwd path))))
+
+(defonce ^:private mutation-locks (vec (repeatedly 256 #(java.util.concurrent.locks.ReentrantLock.))))
+
+(defn with-mutation-guard
+  "Serialize Iris mutations of the same canonical host path through settlement."
+  [path effect]
+  (let [^java.util.concurrent.locks.ReentrantLock lock (nth mutation-locks (mod (hash path) (count mutation-locks)))]
+    (.lockInterruptibly lock)
+    (try
+      (effect)
+      (finally (.unlock lock)))))
 
 (defn create-fs-tools
   [opts]
@@ -251,7 +293,7 @@
                        :max-search-line-chars 500
                        :search-timeout-ms 5000}
                       opts)
-        roots (mapv canonical-path (:roots config))
+        roots (configured-roots config)
         health (fn []
                  {:healthy true
                   :details {:roots roots
@@ -260,8 +302,8 @@
                             :max-search-files (:max-search-files config)
                             :max-search-results (:max-search-results config)
                             :search-timeout-ms (:search-timeout-ms config)}})
-        path-info (fn [input]
-                    (resolve-allowed-path! roots (:path input)))
+        path-info (fn [input context]
+                    (workspace-path! roots (:path input) context false))
         write-size! (fn [path content]
                       (let [size (alength (.getBytes (or content "") "UTF-8"))]
                         (when (> size (:max-write-bytes config))
@@ -284,7 +326,7 @@
        :execute-fn
        (fn [input context]
          (ensure-permission! context :read)
-         (let [{:keys [path] :as info} (path-info input)
+         (let [{:keys [path] :as info} (path-info input context)
                attrs (regular-file-attrs! info)
                size (.size attrs)]
            (when (> size (:max-read-bytes config))
@@ -311,10 +353,10 @@
        :execute-fn
        (fn [input context]
          (ensure-permission! context :write)
-         (let [{:keys [path] :as info} (path-info input)
+         (let [{:keys [path] :as info} (path-info input context)
                content (or (:content input) "")]
            (write-size! path content)
-           (write-file-content! info content false)
+           (with-mutation-guard path #(write-file-content! info content false))
            {:path path
             :written true}))})
      (tools/create-tool
@@ -334,12 +376,15 @@
        :execute-fn
        (fn [input context]
          (ensure-permission! context :create)
-         (let [{:keys [path nio-path] :as info} (path-info input)
+         (let [{:keys [path nio-path] :as info} (path-info input context)
                content (or (:content input) "")]
-           (when (Files/exists nio-path (nofollow-link-options))
-             (throw (tools/tool-error :already-exists "Path already exists" {:path path})))
            (write-size! path content)
-           (write-file-content! info content true)
+           (with-mutation-guard
+             path
+             #(do
+                (when (Files/exists nio-path (nofollow-link-options))
+                  (throw (tools/tool-error :already-exists "Path already exists" {:path path})))
+                (write-file-content! info content true)))
            {:path path
             :created true}))})
      (tools/create-tool
@@ -361,35 +406,31 @@
        :execute-fn
        (fn [input context]
          (ensure-permission! context :replace)
-         (let [{:keys [path] :as info} (path-info input)
+         (let [{:keys [path] :as info} (path-info input context)
                old (:old-string input)
                new (:new-string input)
                replace-all? (true? (:replace-all? input))]
-           (regular-file-attrs! info)
-           (let [content (read-file-content! info)
-                 matches (count (re-seq (java.util.regex.Pattern/compile
-                                         (java.util.regex.Pattern/quote old))
-                                        content))]
-             (cond
-               (zero? matches)
-               (throw (tools/tool-error :not-found "old-string not found" {:path path}))
+           (with-mutation-guard
+             path
+             (fn []
+               (regular-file-attrs! info)
+               (let [content (read-file-content! info)
+                     pattern (java.util.regex.Pattern/compile (java.util.regex.Pattern/quote old))
+                     matches (count (re-seq pattern content))]
+                 (cond
+                   (zero? matches)
+                   (throw (tools/tool-error :not-found "old-string not found" {:path path}))
 
-               (and (> matches 1) (not replace-all?))
-               (throw (tools/tool-error :ambiguous-replace
-                                        "old-string is not unique"
-                                        {:path path
-                                         :matches matches})))
-             (let [content* (if replace-all?
-                              (str/replace content old new)
-                              (str/replace-first content
-                                                 (java.util.regex.Pattern/compile
-                                                  (java.util.regex.Pattern/quote old))
-                                                 (java.util.regex.Matcher/quoteReplacement new)))]
-               (write-size! path content*)
-               (write-file-content! info content* false)
-               {:path path
-                :replaced true
-                :matches matches}))))})
+                   (and (> matches 1) (not replace-all?))
+                   (throw (tools/tool-error :ambiguous-replace "old-string is not unique"
+                                            {:path path :matches matches})))
+                 (let [content* (if replace-all?
+                                  (str/replace content old new)
+                                  (str/replace-first content pattern
+                                                     (java.util.regex.Matcher/quoteReplacement new)))]
+                   (write-size! path content*)
+                   (write-file-content! info content* false)
+                   {:path path :replaced true :matches matches}))))))})
      (tools/create-tool
       {:description
        (tools/create-tool-description
@@ -405,7 +446,7 @@
        :execute-fn
        (fn [input context]
          (ensure-permission! context :list)
-         (let [{:keys [path nio-path] :as info} (path-info input)
+         (let [{:keys [path nio-path] :as info} (path-info input context)
                file (io/file path)]
            (ensure-no-symlink-segments! info)
            (when-not (Files/isDirectory nio-path (nofollow-link-options))
@@ -447,7 +488,7 @@
        :execute-fn
        (fn [input context]
          (ensure-permission! context :read)
-         (search-files! (path-info input) input config))})
+         (search-files! (path-info input context) input config))})
      (tools/create-tool
       {:description
        (tools/create-tool-description
@@ -464,12 +505,14 @@
        :execute-fn
        (fn [input context]
          (ensure-permission! context :delete)
-         (let [{:keys [path] :as info} (path-info input)
+         (let [{:keys [path] :as info} (path-info input context)
                file (io/file path)]
-           (ensure-no-symlink-segments! info)
-           (when-not (.exists file)
-             (throw (tools/tool-error :not-found "Path not found" {:path path})))
-           (io/delete-file file true)
+           (with-mutation-guard path
+             #(do
+                (ensure-no-symlink-segments! info)
+                (when-not (.exists file)
+                  (throw (tools/tool-error :not-found "Path not found" {:path path})))
+                (io/delete-file file true)))
            {:path path
             :deleted true}))})
      (tools/create-tool
@@ -488,9 +531,11 @@
        :execute-fn
        (fn [input context]
          (ensure-permission! context :mkdir)
-         (let [{:keys [path nio-path] :as info} (path-info input)]
-           (ensure-no-symlink-segments! info)
-           (Files/createDirectories nio-path
-                                    (make-array java.nio.file.attribute.FileAttribute 0))
+         (let [{:keys [path nio-path] :as info} (path-info input context)]
+           (with-mutation-guard path
+             #(do
+                (ensure-no-symlink-segments! info)
+                (Files/createDirectories nio-path
+                                         (make-array java.nio.file.attribute.FileAttribute 0))))
            {:path path
             :created true}))})]))

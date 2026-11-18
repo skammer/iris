@@ -15,6 +15,8 @@ FROM eclipse-temurin:21-jre-alpine
 RUN apk add --no-cache \
     bash \
     curl \
+    fd \
+    ripgrep \
     tini
 
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup
