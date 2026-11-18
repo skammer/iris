@@ -30,12 +30,9 @@
 
 (defn render
   [prompt-name values]
-  (reduce-kv (fn [template k v]
-               (str/replace template
-                            (str "{{" (name k) "}}")
-                            (str (or v ""))))
-             (load-prompt prompt-name)
-             values))
+  (let [bindings (into {} (map (fn [[key value]] [(name key) (str (or value ""))])) values)]
+    (str/replace (load-prompt prompt-name) #"\{\{([^{}]+)\}\}"
+                 (fn [[placeholder key]] (get bindings key placeholder)))))
 
 (defn list-modes []
   bundled-mode-names)

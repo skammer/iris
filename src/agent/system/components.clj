@@ -53,7 +53,7 @@
   [cfg]
   (create-skills-registry
    (assoc (:skills cfg)
-          :bundle-dirs (wasm-bundles/bundle-skill-dirs
+          :bundle-sources (wasm-bundles/bundle-skill-sources
                         (get-in cfg [:tools :wasm-bundles])))))
 
 (defn create-memory-service

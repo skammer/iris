@@ -107,3 +107,24 @@
         (is (= #{} (:required-permissions description))))
       (finally
         (delete-tree! root)))))
+
+(deftest model-discovery-paginates-and-hides-manual-skills
+  (let [root (temp-dir)
+        registry (skills/create-registry {:dirs [(.getPath root)]})
+        tool-registry (-> (tools/create-registry)
+                          (tools/register-tool (skills-tool/create-skills-list-tool registry))
+                          (tools/register-tool (skills-tool/create-skills-read-tool registry)))]
+    (try
+      (write-skill! root "alpha" "First" "# A")
+      (write-skill! root "beta" "Second" "# B")
+      (let [manual (write-skill! root "manual" "Manual" "# M")]
+        (spit (io/file manual "SKILL.md")
+              "---\nname: manual\ndescription: Manual\ndisable-model-invocation: true\n---\nOnly on request."))
+      (let [first-page (tools/execute-tool tool-registry :skills_list {:limit 1})
+            second-page (tools/execute-tool tool-registry :skills_list {:limit 1 :offset (:next_offset first-page)})]
+        (is (= ["alpha"] (mapv :name (:skills first-page))))
+        (is (= ["beta"] (mapv :name (:skills second-page))))
+        (is (nil? (:next_offset second-page)))
+        (is (thrown? Exception (tools/execute-tool tool-registry :skills_read {:name "manual"})))
+        (is (str/includes? (skills/invoked-skills-section registry "/manual") "Only on request.")))
+      (finally (delete-tree! root)))))
