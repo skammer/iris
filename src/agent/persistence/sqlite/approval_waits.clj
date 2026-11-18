@@ -83,13 +83,19 @@
    (fn [conn]
      (let [{:keys [session-id request-id leaf-entry-id phase] :as wait} (read-wait conn approval-id)
            current-leaf (when wait (entries/current-leaf-id conn session-id))
-           checkpoint (or leaf-entry-id (checkpoint-leaf conn session-id request-id))]
+           checkpoint (or leaf-entry-id (checkpoint-leaf conn session-id request-id))
+           request-phase (when wait
+                           (db/select-value conn ["SELECT phase FROM chat_requests WHERE session_id=? AND request_id=?"
+                                                  session-id request-id]))]
        (when-not (and (= :waiting phase) (= effect-hash (:effect-hash wait)))
          (throw (ex-info "The approval effect has already been claimed or its arguments changed"
                          {:type :claim-conflict :approval-id approval-id :phase phase})))
        (when-not (and checkpoint (= checkpoint current-leaf))
          (throw (ex-info "The original approval checkpoint is no longer selected"
                          {:type :claim-conflict :approval-id approval-id :session-id session-id})))
+       (when (contains? #{"cancelled" "failed" "interrupted" "unknown"} request-phase)
+         (throw (ex-info "The original request did not settle as an approval wait"
+                         {:type :claim-conflict :approval-id approval-id :request-phase request-phase})))
        (validate-approval! (approvals/get-tool-approval* conn approval-id))
        (let [owner (requests/new-owner)
              claimed (db/execute! conn ["UPDATE approval_waits

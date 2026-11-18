@@ -3,6 +3,7 @@
    [agent.persistence.sqlite :as sqlite]
    [agent.persistence.sqlite.common :as db]
    [agent.persistence.sqlite.effects :as effects]
+   [agent.persistence.sqlite.requests :as requests]
    [agent.runtime.approval-wait :as waits]
    [agent.tools.approvals :as approvals]
    [agent.tools.core :as tools]
@@ -157,4 +158,21 @@
           (db/with-connection store #(db/execute! % ["DELETE FROM sessions WHERE id = ?" session-id]))
           (is (= :claim-conflict (error-type #(waits/resume! system approval-id))))
           (is (= :approval-invalid (error-type #(approvals/resolve-approved-request store approval-id))))
+          (finally (sqlite/close-store! store)))))))
+
+(deftest cancelled-request-cannot-resume-a-persisted-gate
+  (with-db
+    (fn [path]
+      (let [store (sqlite/create-store {:path path})
+            session-id (:id (sqlite/create-session! store "cancelled checkpoint"))
+            system (fixture-system store (fn [_] (throw (AssertionError. "must not execute"))))
+            owner (requests/new-owner)]
+        (try
+          (requests/admit! store owner session-id "req-1" "fixture-hash")
+          (requests/activate! store owner session-id "req-1")
+          (let [approval-id (:id (waits/park! system (parked-call session-id)))]
+            (checkpoint! store session-id)
+            (requests/settle! store owner "req-1" {:result {:cancelled? true}})
+            (approvals/approve! store approval-id "operator" nil)
+            (is (= :claim-conflict (error-type #(waits/resume! system approval-id)))))
           (finally (sqlite/close-store! store)))))))
