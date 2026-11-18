@@ -6,6 +6,7 @@
    [agent.llm.dsml :as dsml]
    [agent.llm.messages :as llm-messages]
    [agent.llm.providers.common :as provider-common]
+   [agent.llm.registry :as registry]
    [cheshire.core :as json]
    [clj-http.client :as http]
    [clojure.java.io :as io]
@@ -34,9 +35,6 @@
 
 (defn- post-json [url request]
   (provider-common/post-json url request ollama-http-error))
-
-(defn- post-stream [url request]
-  (provider-common/post-stream url request ollama-http-error))
 
 (defn- stream-response->turn
   [body-stream on-content-delta on-thinking-delta]
@@ -117,11 +115,15 @@
       (vec (or (-> response :body :models) []))))
 
   (get-capabilities [_ model]
-    {:model model
-     :supports-streaming true
-     :supports-embedding true
-     :supports-tools true
-     :supports-vision true})
+    (let [{:keys [input-modalities context-window max-output-tokens]}
+          (registry/model-metadata :ollama config model)]
+      {:model model
+       :context-window context-window
+       :max-output-tokens max-output-tokens
+       :supports-streaming true
+       :supports-embedding true
+       :supports-tools true
+       :supports-vision (contains? input-modalities :image)}))
 
   (estimate-cost [_ messages model]
     {:tokens (llm-core/count-tokens-estimate messages)
@@ -150,14 +152,14 @@
                     (:config this)
                     opts)]
       (if stream?
-        (let [response (post-stream (provider-common/endpoint (:base-url this) "/api/chat")
-                                    request*)]
-          (llm-core/normalize-llm-response
-           (stream-response->turn (:body response)
-                                  (dsml/guard-content-delta (:on-content-delta opts)
-                                                            (:tools opts))
-                                  (:on-thinking-delta opts))
-           {}))
+        (llm-core/normalize-llm-response
+         (provider-common/post-stream
+          (provider-common/endpoint (:base-url this) "/api/chat") request* ollama-http-error
+          #(stream-response->turn %
+                                  (dsml/guard-content-delta
+                                   (provider-common/cancellable-delta opts :on-content-delta) (:tools opts))
+                                  (provider-common/cancellable-delta opts :on-thinking-delta)))
+         {})
         (let [response (post-json (provider-common/endpoint (:base-url this) "/api/chat")
                                   (assoc request* :as :json))
               body (:body response)
@@ -210,8 +212,13 @@
                                               :temperature
                                               :max-tokens
                                               :max_tokens
+                                              :context-window
+                                              :max-output-tokens
+                                              :models
+                                              :input-modalities
+                                              :supports-vision
                                               :connect-timeout-ms
-                                                   :timeout-ms
+                                              :timeout-ms
                                               :max-retries
                                               :initial-delay
                                               :max-delay])

@@ -4,6 +4,7 @@
    estimation used above concrete provider implementations."
   (:require
    [agent.llm.messages :as llm-messages]
+   [agent.runtime.cancel :as cancel]
    [cheshire.core :as json]
    [clojure.core.async :as async]
    [clojure.string :as str])
@@ -89,7 +90,7 @@
                  :response-format :cache-control :cache_control :modalities
                  :metadata :extra-body :user :session-id :session_id
                  :stream? :stream :stream-structured-output?
-                 :on-content-delta :on-thinking-delta])))
+                 :on-content-delta :on-thinking-delta :cancellation-token])))
 
 (defn normalize-llm-response
   [response opts]
@@ -263,10 +264,11 @@
 
 (defn retry-with-backoff
   "Retry function with exponential backoff and Retry-After support."
-  [f & {:keys [max-retries initial-delay max-delay]
+  [f & {:keys [max-retries initial-delay max-delay cancellation-token]
         :or {max-retries 3 initial-delay 1000 max-delay 60000}}]
   (loop [retry 0
          delay initial-delay]
+    (cancel/throw-if-cancelled! cancellation-token)
     (let [result (try
                    (f)
                    (catch Exception e
@@ -277,7 +279,7 @@
       (cond
         (not (instance? Exception result)) result
         :else (do
-                (Thread/sleep (long (max 0 (min max-delay
-                                               (or (retry-after-ms (ex-data result)) delay)))))
+                (cancel/sleep! cancellation-token
+                               (max 0 (min max-delay (or (retry-after-ms (ex-data result)) delay))))
                 (recur (inc retry)
                        (min (* delay 2) max-delay)))))))

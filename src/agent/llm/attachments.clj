@@ -53,13 +53,15 @@
   "Adapt each request to its actual model, preserving original history for fallback."
   [input capabilities]
   (mapv (fn [message]
-          (update (messages/message->internal message) :content
-                  (fn [blocks]
-                    (mapv (fn [block]
-                            (if-let [capability (media-capabilities (:type block))]
-                              (if (true? (get capabilities capability))
-                                block
-                                (reference-block! block))
-                              block))
-                          blocks))))
+          (let [{:keys [role] :as message*} (messages/message->internal message)]
+            (update message* :content
+                    (fn [blocks]
+                      (into []
+                            (keep (fn [block]
+                                    (let [capability (media-capabilities (:type block))]
+                                      (cond
+                                        (or (nil? capability) (true? (get capabilities capability))) block
+                                        (= "tool" role) nil
+                                        :else (reference-block! block)))))
+                            blocks)))))
         input))

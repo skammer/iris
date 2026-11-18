@@ -4,6 +4,7 @@
    [agent.llm.attachments :as attachments]
    [agent.llm.core :as llm]
    [agent.llm.fallback :as fallback]
+   [agent.llm.messages :as messages]
    [agent.llm.providers.openai-compatible :as provider]
    [agent.test-runner :as runner]
    [cheshire.core :as json]
@@ -110,3 +111,31 @@
       (llm/invoke client {:messages history :model "native"}))
     (is (string? (get-in (first @bodies) [:messages 0 :content])))
     (is (= "file" (get-in (second @bodies) [:messages 0 :content 1 :type])))))
+
+(deftest images-from-tools-preserve-result-order-and-raw-history
+  (let [image {:type :image :filename "pixel.png"
+               :source {:type :base64 :media-type "image/png" :value "aW1hZ2U="}}
+        original [{:role "assistant" :content [{:type :tool-call :id "read-1" :name :read :arguments {}}
+                                               {:type :tool-call :id "read-2" :name :read :arguments {}}]}
+                  {:role "tool" :content [{:type :tool-result :tool-call-id "read-1"
+                                          :content "Read image /workspace/pixel.png."}
+                                         image]}
+                  {:role "tool" :content [{:type :tool-result :tool-call-id "read-2" :content "other"}]}]
+        prepared (attachments/prepare-messages original {:supports-vision true})
+        chat (messages/internal->openai-compatible prepared)
+        responses (messages/internal->openai-responses prepared)
+        ollama (messages/internal->ollama prepared)
+        plain-chat (messages/internal->openai-compatible (attachments/prepare-messages original {}))]
+    (is (= ["assistant" "tool" "tool" "user"] (mapv :role chat)))
+    (is (= ["read-1" "read-2"] (mapv :tool_call_id (subvec chat 1 3))))
+    (is (= "Read image /workspace/pixel.png." (get-in chat [1 :content])))
+    (is (= "data:image/png;base64,aW1hZ2U=" (get-in chat [3 :content 1 :image_url :url])))
+    (is (= ["function_call" "function_call" "function_call_output" "function_call_output" nil]
+           (mapv :type responses)))
+    (is (= "input_image" (get-in responses [4 :content 1 :type])))
+    (is (= ["assistant" "tool" "tool" "user"] (mapv :role ollama)))
+    (is (= ["aW1hZ2U="] (get-in ollama [3 :images])))
+    (is (= ["assistant" "tool" "tool"] (mapv :role plain-chat)))
+    (is (= "Read image /workspace/pixel.png." (get-in plain-chat [1 :content])))
+    (is (= image (get-in original [1 :content 1])))
+    (is (not (.exists (io/file (config/data-dir (config/global-config-dir)) "attachments"))))))

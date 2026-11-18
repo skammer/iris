@@ -199,6 +199,32 @@
 (defn- tool-result-block [blocks]
   (first (filter #(= :tool-result (:type %)) blocks)))
 
+(defn- tool-images [messages]
+  (into []
+        (mapcat (fn [{:keys [content]}]
+                  (let [call-id (:tool-call-id (tool-result-block content))]
+                    (mapcat (fn [{:keys [filename] :as image}]
+                              [{:type :text
+                                :text (str "Image from tool call " call-id
+                                           (when filename (str " (" filename ")")) ".\n")}
+                               image])
+                            (filter #(= :image (:type %)) content)))))
+        messages))
+
+(defn- provider-input-messages [messages]
+  (into []
+        (mapcat (fn [group]
+                  (if (= "tool" (:role (first group)))
+                    (let [images (tool-images group)]
+                      ;; Chat-compatible providers expect the entire group of tool
+                      ;; replies before any multimodal user message.
+                      (cond-> (mapv #(update % :content (fn [blocks]
+                                                         (filterv (comp not media-block-types :type) blocks)))
+                                    group)
+                        (seq images) (conj {:role "user" :content images})))
+                    group)))
+        (partition-by #(= "tool" (:role %)) (messages->internal messages))))
+
 (defn- openai-responses-content-part [block]
   (case (:type block)
     :text {:type "input_text" :text (:text block)}
@@ -235,9 +261,8 @@
   [messages]
   (mapv identity
         (mapcat (fn [message]
-                  (let [message* (message->internal message)
-                        role (:role message*)
-                        blocks (content-blocks message*)
+                  (let [role (:role message)
+                        blocks (content-blocks message)
                         tool-calls (tool-call-blocks blocks)]
                     (case role
                       "assistant"
@@ -257,14 +282,13 @@
                       [(cond-> {:role role
                                 :content (openai-responses-content blocks)}
                          (:name message) (assoc :name (:name message)))])))
-                messages)))
+                (provider-input-messages messages))))
 
 (defn internal->openai-compatible
   [messages]
   (mapv (fn [message]
-          (let [message* (message->internal message)
-                role (:role message*)
-                blocks (content-blocks message*)]
+          (let [role (:role message)
+                blocks (content-blocks message)]
             (case role
               "assistant"
               (cond-> {:role "assistant"
@@ -283,7 +307,7 @@
               (cond-> {:role role
                        :content (openai-content blocks)}
                 (:name message) (assoc :name (:name message))))))
-        messages))
+        (provider-input-messages messages)))
 
 (defn- ollama-images [blocks]
   (into [] (keep (fn [block]
@@ -295,9 +319,8 @@
 (defn internal->ollama
   [messages]
   (mapv (fn [message]
-          (let [message* (message->internal message)
-                role (:role message*)
-                blocks (content-blocks message*)
+          (let [role (:role message)
+                blocks (content-blocks message)
                 images (ollama-images blocks)]
             (cond-> {:role role
                      :content (text-content blocks)}
@@ -308,7 +331,7 @@
               (= "tool" role)
               (assoc :tool_call_id (:tool-call-id (or (tool-result-block blocks)
                                                        message))))))
-        messages))
+        (provider-input-messages messages)))
 
 (defn- response-tool-calls [response]
   (vec (or (:tool-calls response)

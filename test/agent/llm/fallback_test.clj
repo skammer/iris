@@ -5,6 +5,8 @@
             [agent.llm.fallback :as fallback]
             [agent.llm.service :as service]
             [agent.llm.providers.common :as common]
+            [agent.llm.providers.openai-compatible :as openai]
+            [cheshire.core :as json]
             [clj-http.client :as http]))
 
 (defn client [f]
@@ -118,3 +120,55 @@
                    :fallbacks [{:provider :missing :model "missing"}]}}]
     (is (some #(= [:llm :providers :missing] (:path %))
               (validation/config-validation-errors cfg)))))
+
+(deftest transport-cancellation-interrupts-retry-delay
+  (let [token (atom false)
+        first-attempt (promise)
+        calls (atom 0)
+        pending (future
+                  (try
+                    (llm/retry-with-backoff
+                     #(do (swap! calls inc) (deliver first-attempt true)
+                          (throw (java.net.ConnectException. "retry")))
+                     :max-retries 3 :initial-delay 10000 :cancellation-token token)
+                    (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))]
+    (is (= true (deref first-attempt 1000 :missing)))
+    (reset! token true)
+    (is (= :chat-cancelled (deref pending 1000 :timed-out)))
+    (is (= 1 @calls))))
+
+(deftest fallback-rechecks-context-and-output-budgets
+  (let [requests (atom [])
+        current (openai/create-openai-compatible-provider {:model "current" :max-retries 0})
+        tight (openai/create-openai-compatible-provider {:model "tight" :context-window 90})
+        fitting (openai/create-openai-compatible-provider
+                 {:model "fitting" :models {"fitting" {:context-window 512 :max-output-tokens 16}}})
+        chain (fallback/->FallbackProvider
+               [{:provider :current :model "current" :client current}
+                {:provider :tight :model "tight" :client tight}
+                {:provider :fitting :model "fitting" :client fitting}])
+        prompt (apply str (repeat 140 "hello "))]
+    (with-redefs [http/post (fn [_ request]
+                              (let [body (json/parse-string (:body request) true)]
+                                (swap! requests conj body)
+                                (if (= "current" (:model body))
+                                  {:status 503}
+                                  {:status 200 :body {:choices [{:message {:content "ok"}}]}})))]
+      (let [result (llm/invoke chain {:messages [{:role "user" :content prompt}] :max-tokens 100})]
+        (is (= "ok" (:content result)))
+        (is (= :context-overflow (get-in result [:llm-attempts 1 :error-type])))
+        (is (= ["current" "fitting"] (mapv :model @requests)))
+        (is (= 16 (:max_tokens (last @requests))))
+        (is (= prompt (get-in (last @requests) [:messages 0 :content])))))))
+
+(deftest only-explicit-context-overflow-errors-are-classified
+  (is (= :http-error (:type (ex-data (common/http-error "provider rejected input"
+                                                        {:status 400 :body {:error {:code "unsupported_input_modality"}}})))))
+  (is (= {:type :context-overflow :status 400 :provider-error-code "context_length_exceeded"}
+         (select-keys (ex-data (common/http-error "context overflow"
+                                                  {:status 400 :body {:error {:code "context_length_exceeded"}}}))
+                      [:type :status :provider-error-code])))
+  (is (= :context-overflow
+         (:type (ex-data (common/http-error "context overflow"
+                                             {:status 400 :headers {"Content-Type" "application/json"}
+                                              :body "{\"error\":{\"code\":\"context_length_exceeded\"}}"}))))))

@@ -47,22 +47,15 @@
 (defn- post-json [url request]
   (provider-common/post-json url request retryable-http-error))
 
-(defn- post-stream [url request]
-  (provider-common/post-stream url request retryable-http-error))
-
 (defn- post-stream-turn
   [url request on-content-delta on-thinking-delta]
-  (stream/stream->turn
-   (:body (post-stream url request))
-   on-content-delta
-   on-thinking-delta))
+  (provider-common/post-stream url request retryable-http-error
+                               #(stream/stream->turn % on-content-delta on-thinking-delta)))
 
 (defn- post-responses-stream-turn
   [url request on-content-delta on-thinking-delta]
-  (stream/responses-stream->turn
-   (:body (post-stream url request))
-   on-content-delta
-   on-thinking-delta))
+  (provider-common/post-stream url request retryable-http-error
+                               #(stream/responses-stream->turn % on-content-delta on-thinking-delta)))
 
 (defn- current-api-key [provider]
   (or (when-let [resolver (:api-key-resolver provider)]
@@ -113,16 +106,19 @@
 
   (get-capabilities [_ model]
     (let [model-cfg (get-in config [:models model] {})
-          modalities (:input-modalities (registry/model-metadata :openai-compatible config model))]
+          {:keys [input-modalities context-window max-output-tokens]}
+          (registry/model-metadata :openai-compatible config model)]
       {:model model
+       :context-window context-window
+       :max-output-tokens max-output-tokens
        :supports-streaming (capability model-cfg :supports-streaming true)
        :supports-embedding (capability model-cfg :supports-embedding false)
        :supports-tools (capability model-cfg :supports-tools true)
-       :input-modalities modalities
-       :supports-vision (contains? modalities :image)
-       :supports-audio (contains? modalities :audio)
-       :supports-video (contains? modalities :video)
-       :supports-files (contains? modalities :file)}))
+       :input-modalities input-modalities
+       :supports-vision (contains? input-modalities :image)
+       :supports-audio (contains? input-modalities :audio)
+       :supports-video (contains? input-modalities :video)
+       :supports-files (contains? input-modalities :file)}))
 
   (estimate-cost [_ messages model]
     {:tokens (llm-core/count-tokens-estimate messages)
@@ -140,9 +136,9 @@
                                  (some? (:on-thinking-delta opts)))
           stream-request? (or (request/request-stream? (:config this) opts)
                               (provider-common/stream-structured-output? (:config this) opts))
-          on-content-delta (dsml/guard-content-delta (:on-content-delta opts)
+          on-content-delta (dsml/guard-content-delta (provider-common/cancellable-delta opts :on-content-delta)
                                                      (:tools opts))
-          on-thinking-delta (:on-thinking-delta opts)
+          on-thinking-delta (provider-common/cancellable-delta opts :on-thinking-delta)
           responses? (request/responses-api? (:config this) opts)
           request* (provider-common/with-transport-options {:headers (provider-headers this)}
                                                            (:config this)
@@ -245,6 +241,8 @@
                                                    :temperature
                                                    :max-tokens
                                                    :max_tokens
+                                                   :context-window
+                                                   :max-output-tokens
                                                    :connect-timeout-ms
                                                    :timeout-ms
                                                    :max-retries
@@ -283,8 +281,10 @@
                         :temperature
                         :max-tokens
                         :max_tokens
+                        :context-window
+                        :max-output-tokens
                         :connect-timeout-ms
-                                                   :timeout-ms
+                        :timeout-ms
                         :max-retries
                         :initial-delay
                         :max-delay
