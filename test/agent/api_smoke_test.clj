@@ -131,7 +131,9 @@
         (is (= 200 status))
         (is (str/includes? body "Sessions"))
         (is (str/includes? body "session-link--active"))
-        (is (str/includes? body (str "/ui/sessions?session_id=" session-id)))))))
+        (is (str/includes? body (str "/ui/session-detail?session_id=" session-id)))
+        (is (str/includes? body "/ui/sessions?offset=0&amp;session_id="))
+        (is (str/includes? body "dataset.sessionId"))))))
 
 (deftest ui-catalog-page-smoke
   (with-server nil
