@@ -32,8 +32,16 @@
    :description (:description description)
    :inputSchema (:input-schema description)})
 
+(defn- object-schema! [schema]
+  (when-not (and (map? schema) (= "object" (:type schema)))
+    (throw (tools/tool-error :mcp-invalid-schema "MCP tool schema must describe a JSON object")))
+  schema)
+
 (defn- input-schema [mcp-tool]
-  (or (:inputSchema mcp-tool) (:input_schema mcp-tool) {:type "object"}))
+  (object-schema! (cond
+                    (contains? mcp-tool :inputSchema) (:inputSchema mcp-tool)
+                    (contains? mcp-tool :input_schema) (:input_schema mcp-tool)
+                    :else {:type "object"})))
 
 (defn- local-name [prefix remote-name]
   (let [original (str prefix remote-name)
@@ -61,7 +69,8 @@
                        (seq bundles) (assoc :bundles (set bundles))
                        (and read? (true? magi?)) (assoc :magi? true)
                        (:annotations mcp-tool) (assoc :annotations (:annotations mcp-tool))
-                       (:outputSchema mcp-tool) (assoc :output-schema (:outputSchema mcp-tool))))))
+                       (contains? mcp-tool :outputSchema)
+                       (assoc :output-schema (object-schema! (:outputSchema mcp-tool)))))))
 
 (defn- check-output! [validate value]
   (when (and validate (not (true? (:isError value)))
@@ -85,8 +94,9 @@
         description (assoc descriptor :mcp-contract contract)
         remote-name (:name mcp-tool)
         expected-revision (or (:catalog-snapshot client) (catalog-revision client))
-        validate-input (schema/compile-validator (input-schema mcp-tool))
-        validate-output (some-> (:outputSchema mcp-tool) schema/compile-validator)]
+        validate-input (schema/compile-validator (:input-schema description))
+        validate-output (some-> (get-in description [:source-details :output-schema])
+                                schema/compile-validator)]
     (tools/create-tool
      {:description description
       :coerce-fn identity

@@ -559,12 +559,14 @@
                (get-in (peek @calls) [:params :arguments])))))))
 
 (deftest remote-schema-never-resolves-external-documents
-  (let [malformed (assoc remote-echo-tool :inputSchema
-                         {:type "object" :properties {:message {:$ref "file:///untrusted/schema.json"}}})]
-    (is (= :mcp-invalid-schema
-           (:type (error-data #(mcp/create-remote-tool
-                                (mcp/create-http-client {:endpoint-url "https://mcp.example/mcp"})
-                                malformed)))))))
+  (let [client (mcp/create-http-client {:endpoint-url "https://mcp.example/mcp"})]
+    (doseq [malformed [(assoc remote-echo-tool :inputSchema
+                              {:type "object" :properties {:message {:$ref "file:///untrusted/schema.json"}}})
+                       (assoc remote-echo-tool :inputSchema true)
+                       (assoc remote-echo-tool :inputSchema {:type "array"})
+                       (assoc remote-echo-tool :outputSchema false)]]
+      (is (= :mcp-invalid-schema
+             (:type (error-data #(mcp/create-remote-tool client malformed))))))))
 
 (deftest operator-policy-controls-mcp-bundle-evidence-and-writes
   (let [calls (atom [])
