@@ -5,6 +5,7 @@
    [agent.chat.util :as chat-util]
    [agent.llm.messages :as llm-messages]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.user-answer-waits :as answer-waits]
    [agent.util :as util]
    [clojure.string :as str]))
 
@@ -89,22 +90,31 @@
       (when (or (not (str/blank? content)) (persist-extra? extra))
         (append-message-record! system session-id "user" content extra)))))
 
-(defn persist-user-turn! [system session-id messages request-id]
-  (persist-latest-user-message! system session-id messages
-                                #(with-request-metadata (content-blocks-extra %) request-id)
-                                identity))
+(defn persist-user-turn!
+  ([system session-id messages request-id]
+   (persist-user-turn! system session-id messages request-id nil))
+  ([system session-id messages request-id metadata]
+   (persist-latest-user-message! system session-id messages
+                                 #(with-request-metadata (cond-> (content-blocks-extra %)
+                                                           metadata (assoc :metadata metadata)) request-id)
+                                 identity)))
 
 (defn persist-completion!
   ([system session-id prompt content request-id]
    (persist-completion! system session-id prompt content request-id nil))
   ([system session-id prompt content request-id extra]
    (let [llm (service/active-llm system)
+         wait-id (get-in extra [:metadata :user-answer-wait-id])
+         extra (cond-> (with-request-metadata extra request-id)
+                 (and wait-id (= :user-answer-required (get-in extra [:metadata :request-terminal])))
+                 (assoc :on-append! (fn [conn entry]
+                                      (answer-waits/checkpoint! conn session-id request-id wait-id (:id entry)))))
          assistant-message (when session-id
                              (append-message-record! system
                                                      session-id
                                                      "assistant"
                                                      content
-                                                     (with-request-metadata extra request-id)))]
+                                                     extra))]
      (sqlite/log-completion! (:store system)
                              {:session-id session-id
                               :provider (:provider llm)

@@ -9,6 +9,7 @@
    [agent.defaults :as defaults]
    [agent.persistence.sqlite :as sqlite]
    [agent.runtime.trace :as runtime-trace]
+   [agent.runtime.user-answer :as user-answer]
    [agent.sessions.service :as session-service]
    [agent.ui :as ui]
    [clojure.core.async :as async]
@@ -223,7 +224,7 @@
 
 (defn- transcript-changed-event? [event session-id]
   (and (= "session" (:entity-type event)) (= session-id (:entity-id event))
-       (contains? #{"agent-start" "message-end" "message.updated" "turn-queued"}
+       (contains? #{"agent-start" "message-end" "message.updated" "turn-queued" "user-answer-wait-settled"}
                   (:event-type event))))
 
 (defn- branch-changed-event? [event session-id]
@@ -345,8 +346,9 @@
 
 (defn chat-action [system request]
   (let [body (h/read-form-body request)
-        {:keys [session_id client_id prompt image]} body
-        content (try
+        {:keys [session_id client_id prompt image wait_id wait_choice wait_answer]} body
+        content (when-not wait_id
+                  (try
                   (chat-content prompt image)
                   (catch Exception e
                     ;; Forensics for empty-prompt 400s: record what the form
@@ -358,18 +360,19 @@
                                    :payload {:form-keys (mapv name (keys body))
                                              :prompt-chars (count (str prompt))
                                              :content-type (get-in request [:headers "content-type"])}}))
-                    (throw e)))]
+                    (throw e))))]
     (h/ensure-session-exists! system session_id)
 	    (streaming/managed-response
 	     request
 	     {:name :ui-chat
           :metrics (:sse-metrics system)
-	      :on-error (fn [ctx _]
+              :on-error (fn [ctx error]
                   (streaming/send-datastar-patch!
                    ctx
                    (if (= session_id (history-session system client_id))
                      (ui/session-status-fragment system session_id)
-                     (ui/session-messages-fragment system session_id))))}
+                     (ui/session-messages-fragment system session_id
+                                                   (when wait_id {:user-answer-error (.getMessage ^Throwable error)})))))}
      (fn [ctx]
        (own-chat-stream! system ctx client_id session_id)
        (set-history-session! system client_id nil)
@@ -398,10 +401,12 @@
                              (push!)))
              result-ch (streaming/run-task!
                         ctx
-                        #(chat/run! system
-                                    {:messages [{:role "user" :content content}]
-                                     :session-id session_id
-                                     :stream? true}))]
+                        #(let [turn (if wait_id
+                                      (user-answer/answer-options system session_id user-answer/web-scope wait_id
+                                                                  {:answer wait_answer :choice (some-> wait_choice parse-long)})
+                                      {:messages [{:role "user" :content content}]
+                                       :session-id session_id :submission-scope :web})]
+                           (chat/run! system (assoc turn :stream? true))))]
          (streaming/send-datastar-patch! ctx (ui/session-status-fragment system session_id))
          (loop [done? false
                 result-ch* result-ch
@@ -443,7 +448,9 @@
                        (stream-ending-message-event? event session_id)
                        (do
                          (reset! streaming-state {})
-                         (push-final!))
+                         (if (get-in event [:payload :final?])
+                           (push-final!)
+                           (when (= "assistant" (get-in event [:payload :role])) (push!))))
 
                        (title-updated-event? event session_id)
                        (streaming/send-datastar-patch!
@@ -460,6 +467,12 @@
                        (recur done? result-ch* terminal?* fallback-ch)))
                    (when done?
                      (push-final!))))))))))))
+
+(defn cancel-question [system request]
+  (let [{:keys [session_id wait_id]} (h/read-form-body request)]
+    (h/ensure-session-exists! system session_id)
+    (user-answer/cancel! system session_id user-answer/web-scope wait_id)
+    (responses/html-response 200 (ui/session-messages-fragment system session_id))))
 
 (defn chat-stop [system request]
   (let [{:keys [session_id client_id]} (h/read-form-body request)]

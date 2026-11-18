@@ -10,6 +10,8 @@
    [agent.defaults :as defaults]
    [agent.llm.messages :as llm-messages]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.user-answer-waits :as answer-waits]
+   [agent.runtime.user-answer :as user-answer]
    [agent.telegram.api :as tg-api]
    [agent.telegram.approvals :as tg-approvals]
    [agent.telegram.commands :as tg-commands]
@@ -17,6 +19,7 @@
    [agent.telegram.rich :as tg-rich]
    [agent.telegram.sessions :as tg-sessions]
    [agent.telegram.streaming :as tg-streaming]
+   [agent.telegram.user-answers :as tg-user-answers]
    [clojure.core.async :as async]
    [clojure.java.io :as io]
    [clojure.string :as str]))
@@ -159,6 +162,11 @@
        (= session-id (:entity-id event))
        (= "agent-end" (:event-type event))))
 
+(defn- managed-question-event? [opts payload]
+  (and (:user-answer-channel opts)
+       (contains? user-answer/tool-names
+                  (some-> (or (:tool-name payload) (get-in payload [:receipt :tool-name])) keyword))))
+
 (defn- run-chat-events!
   [system config opts chat-id session-id messages stream-controls tool-call-controls
    reply-keyboard-active?]
@@ -185,6 +193,8 @@
                                                   :request-id request-id
                                                   :messages messages
                                                   :context {:telegram-chat-id chat-id}
+                                                  :submission-scope :telegram
+                                                  :user-answer-channel (:user-answer-channel opts)
                                                   :stream? true}
                                            admission (assoc :on-admitted! #(deliver admission {:ok true}))))})
           (catch Throwable t
@@ -197,7 +207,8 @@
           (if-let [error (:error result-value)]
             (throw error)
             (do
-              (when (and finalize! (not @finalized?) (not @suppress-approval-final?))
+              (when (and finalize! (not @finalized?) (not @suppress-approval-final?)
+                         (not= :user-answer-required (get-in result-value [:result :stop-reason])))
                 (finalize! (:content (:result result-value))))
               (:result result-value)))
           (let [[value port] (async/alts!! (cond-> [ch]
@@ -247,13 +258,13 @@
                            (session-event? event session-id "message-end")
                            (:final? payload))
                   (when flush-tool-calls! (flush-tool-calls!))
-                  (if (and @suppress-approval-final?
-                           (= :approval-required (keyword (:stop-reason payload))))
-                    (reset! suppress-approval-final? false)
-                    ;; The final content is authoritative even if preview
-                    ;; deltas were dropped or delayed by the event transport.
-                    (when finalize!
-                      (finalize! (:content payload))))
+                  (case (keyword (:stop-reason payload))
+                    :user-answer-required nil
+                    :approval-required (if @suppress-approval-final?
+                                         (reset! suppress-approval-final? false)
+                                         (when finalize! (finalize! (:content payload))))
+                    ;; The final content is authoritative even if preview deltas were dropped.
+                    (when finalize! (finalize! (:content payload))))
                   (reset! finalized? true)
                   (reset! saw-delta? false))
                 (when (and event
@@ -264,11 +275,13 @@
                   (doseq [approval (:approvals payload)]
                     (tg-approvals/send-card! safe-telegram! system config opts chat-id approval)))
                 (when (and event
-                           (session-event? event session-id "tool-execution-start"))
+                           (session-event? event session-id "tool-execution-start")
+                           (not (managed-question-event? opts payload)))
                   (when-let [on-start! (:on-start! tool-call-controls)]
                     (on-start! payload)))
                 (when (and event
-                           (session-event? event session-id "tool-execution-end"))
+                           (session-event? event session-id "tool-execution-end")
+                           (not (managed-question-event? opts payload)))
                   (when (and (= "telegram_ask"
                                 (some-> (or (:tool-name payload)
                                             (get-in payload [:receipt :tool-name]))
@@ -358,8 +371,14 @@
                    (when-let [stop-controls! (:stop! stream-controls)]
                      (stop-controls!))))
         final (or (:content result) "")]
-    (when (nil? (:finalize! stream-controls))
-      (send! chat-id (if (str/blank? final) "(no response)" final)))
+    (if (= :user-answer-required (:stop-reason result))
+      (let [wait (or (:user-answer-wait result)
+                     (some-> (answer-waits/for-request (:store system) session-id (:request-id result))
+                             user-answer/public-state))]
+        (safe-telegram! system chat-id :question-delivery
+                        #(tg-user-answers/deliver-question! system config opts chat-id wait)))
+      (when-not (:finalize! stream-controls)
+        (send! chat-id (if (str/blank? final) "(no response)" final))))
     final))
 
 (defn- run-chat!
@@ -407,6 +426,17 @@
     (let [bot-id (second (re-find #"^(\d+):" (or (:bot-token config) "")))]
       (str "telegram:" (or bot-id "default") ":" update-id))))
 
+(defn- respond-to-question! [system config opts chat-id user-id response ack!]
+  (try
+    (tg-user-answers/respond! system config opts chat-id user-id response ack!)
+    (catch Exception e
+      (if (contains? #{:user-answer-not-found :user-answer-expired :user-answer-conflict
+                       :user-answer-pending :user-answer-stale :user-answer-effect-unsettled
+                       :validation-failed :session-busy :request-in-progress :request-unavailable}
+                     (:type (ex-data e)))
+        (ack! (.getMessage e))
+        (throw e)))))
+
 (defn process-update!
   [system config {:keys [send-message-fn] :as opts} update]
   (let [opts (cond-> opts
@@ -416,7 +446,9 @@
         message (:message update)
         chat (:chat message)
         chat-id (:id chat)
-        text (:text message)]
+        text (:text message)
+        question-callback (tg-user-answers/callback (:data callback-query))
+        question-command (tg-user-answers/command text)]
     (cond
 	      stopped-generation
 	      (if-not (allowed? config update)
@@ -435,6 +467,17 @@
 	              :processed)
 	            :ignored)))
 
+      (and callback-query question-callback)
+      (if (allowed? config update)
+        (do
+          (respond-to-question! system config opts (get-in callback-query [:message :chat :id])
+                                (get-in callback-query [:from :id]) question-callback
+                                #(tg-approvals/answer-callback! safe-telegram! system config opts callback-query %))
+          :processed)
+        (do
+          (tg-approvals/answer-callback! safe-telegram! system config opts callback-query "Not allowed." {:alert? true})
+          :blocked))
+
 	      callback-query
 	      (if-not (allowed? config update)
 	        (do
@@ -445,7 +488,10 @@
 	            (tg-approvals/process-callback!
 	             safe-telegram!
 	             (fn [chat chat-id session-id tool-name input result]
-	               (run-approved-continuation! system config opts chat chat-id session-id tool-name input result))
+	               (run-approved-continuation! system config
+                                           (assoc opts :user-answer-channel
+                                                  (tg-user-answers/scope config chat-id (get-in callback-query [:from :id])))
+                                           chat chat-id session-id tool-name input result))
 	             system
 	             config
 	             opts
@@ -457,6 +503,12 @@
 	          (do
 	            (tg-approvals/answer-callback! safe-telegram! system config opts callback-query "Unknown action." {:alert? true})
 	            :ignored)))
+
+      (and chat-id question-command (allowed? config update))
+      (do
+        (let [send! (or send-message-fn #(tg-api/send-message! (:bot-token config) %1 %2))]
+          (respond-to-question! system config opts chat-id (get-in message [:from :id]) question-command #(send! chat-id %)))
+        :processed)
 
       (and chat-id (tg-media/processable-message? message))
       (if-not (allowed? config update)
@@ -535,7 +587,8 @@
                     (when-let [invoked (seq (tg-commands/invoked-skill-names system (or text "")))]
                       (send! chat-id (str "Skills: "
                                           (str/join ", " (map #(str "/" %) invoked)))))
-                    (let [opts (assoc opts :request-id (update-request-id config update))]
+                    (let [opts (assoc opts :request-id (update-request-id config update)
+                                           :user-answer-channel (tg-user-answers/scope config chat-id (get-in message [:from :id])))]
                       (if (:async-chat? opts)
                         (run-chat-async! system config opts chat chat-id
                                          (:session-id mapping) content)

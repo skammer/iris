@@ -11,6 +11,8 @@
    [agent.defaults :as defaults]
    [agent.persistence.sqlite.invocations :as invocations]
    [agent.persistence.sqlite.requests :as requests]
+   [agent.persistence.sqlite.user-answer-waits :as waits]
+   [agent.runtime.user-answer :as user-answer]
    [agent.security :as security]
    [clojure.core.async :as async]
    [clojure.string :as str]))
@@ -65,6 +67,11 @@
       request-id (assoc :request_id request-id)
       (map? usage) (assoc :usage (openai-style-usage usage)))))
 
+(defn- with-answer-wait [response result]
+  (if-let [wait (:user-answer-wait result)]
+    (assoc response :user_answer_wait wait :stop_reason "user-answer-required")
+    response))
+
 (defn- stream-response
   [system request {:keys [messages session-id request-id journal-id steer?]}]
   (let [stream-id (str "chatcmpl-" (System/currentTimeMillis))
@@ -97,12 +104,13 @@
                                                     :session_id session-id
                                                     :event (ser/event->response event)})))
         finish! (fn [ctx result-value]
-                  (let [{:keys [content error?]} (:result result-value)]
-                    (when (and (not (str/blank? content)) (or error? (not @saw-delta?)))
+                  (let [{:keys [content error? user-answer-wait]} (:result result-value)]
+                    (when (and (not (str/blank? content)) (or error? user-answer-wait (not @saw-delta?)))
                       (send-delta! ctx content)))
                   (streaming/send-sse-chunk!
                    ctx
-                   (cond-> {:id stream-id
+                   (with-answer-wait
+                     (cond-> {:id stream-id
                             :object "chat.completion.chunk"
                             :session_id session-id
                             :provider provider
@@ -111,7 +119,8 @@
                                        :delta {}
                                        :finish_reason "stop"}]}
                      (map? (get-in result-value [:result :usage]))
-                     (assoc :usage (openai-style-usage (get-in result-value [:result :usage])))))
+                       (assoc :usage (openai-style-usage (get-in result-value [:result :usage]))))
+                     (:result result-value)))
                   (streaming/send-sse-done! ctx))]
     (streaming/managed-response
 	     request
@@ -228,11 +237,33 @@
       (let [result (chat/run! system {:messages messages :session-id session-id :request-id journal-id
                                       :submission-scope :web :steer? steer?})]
         (responses/json-response 200
-                                 (openai-style-completion system
-                                                          session-id
-                                                          request-id
-                                                          (:content result)
-                                                          (:usage result)))))))
+                                 (with-answer-wait (openai-style-completion system session-id request-id
+                                                                           (:content result) (:usage result))
+                                                   result))))))
+
+(defn current-answer-wait-response [system _request session-id]
+  (h/ensure-session-exists! system session-id)
+  (responses/json-response 200 {:data (some-> (waits/selected-wait (:store system) session-id user-answer/web-scope)
+                                             user-answer/public-state)}))
+
+(defn answer-wait-response [system _request session-id wait-id]
+  (h/ensure-session-exists! system session-id)
+  (responses/json-response
+   200 {:data (-> (waits/get-wait (:store system) wait-id)
+                  (waits/require-scoped! session-id user-answer/web-scope wait-id)
+                  user-answer/public-state)}))
+
+(defn settle-answer-wait-response [system request session-id wait-id]
+  (h/ensure-session-exists! system session-id)
+  (let [opts (user-answer/answer-options system session-id user-answer/web-scope wait-id (h/read-json-body request))
+        {:keys [request-id content usage] :as result} (chat/run! system opts)]
+    (responses/json-response 200 (with-answer-wait (openai-style-completion system session-id request-id content usage)
+                                                   result))))
+
+(defn cancel-answer-wait-response [system _request session-id wait-id]
+  (h/ensure-session-exists! system session-id)
+  (responses/json-response 200 {:data (user-answer/public-state
+                                       (user-answer/cancel! system session-id user-answer/web-scope wait-id))}))
 
 (defn stop-response
   [system request]
@@ -252,6 +283,7 @@
       (throw (errors/api-error 404 "request_not_found" "Chat request not found")))
     (let [query (get-in request [:parameters :query])
           {:keys [invocations next-after]} (invocations/page store session-id (:request-id found) query)
+          wait (waits/for-request store session-id (:request-id found))
           live (chat/session-state system session-id)
           state (cond-> (select-keys found [:request-id :session-id :phase :attempt-id :branch-leaf-id
                                            :created-at :started-at :settled-at])
@@ -261,4 +293,5 @@
        200 (cond-> (assoc (invocations/wait-phases store session-id (:request-id found))
                            :data (assoc state :stop-reason (get-in found [:result :stop-reason]))
                            :invocations invocations)
+             (waits/scope-matches? wait user-answer/web-scope) (assoc :user-answer-wait (user-answer/public-state wait))
              next-after (assoc :next-after next-after))))))

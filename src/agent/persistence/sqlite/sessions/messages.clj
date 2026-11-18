@@ -10,7 +10,7 @@
   ([store session-id role content]
    (append-message! store session-id role content nil))
   ([store session-id role content {:keys [tool-calls tool-call-id metadata excluded-from-context?
-                                          select-leaf? content-blocks]
+                                          select-leaf? content-blocks on-append!]
                                    :or {select-leaf? true}}]
    (let [tool-call-id (entries/result-call-id role tool-call-id content-blocks)
          tool-calls-json (when (seq tool-calls) (common/json-string tool-calls))
@@ -43,6 +43,7 @@
                                                      :created-at (:created_at message)})]
                   (when select-leaf?
                     (entries/upsert-leaf! conn session-id (:id entry) (:created-at entry)))
+                  (when on-append! (on-append! conn entry))
                   message-id)))]
      (cond-> {:id id
               :session-id session-id

@@ -31,6 +31,7 @@
    [agent.runtime.cancel :as cancel]
    [agent.runtime.context-pack :as context-pack]
    [agent.runtime.loop :as runtime-loop]
+   [agent.runtime.user-answer :as user-answer]
    [agent.security :as security]
    [agent.skills :as skills]
    [agent.tools.approvals :as tool-approvals]
@@ -247,13 +248,17 @@
           reserve (assoc :max-output-tokens reserve)
           (and hard-limit (:over-budget? packed)) (assoc :reject-oversize? true))))))
 
-(defn- context-injectors [system session-id prompt recall workspace-root]
+(defn- context-injectors [system session-id prompt recall workspace-root template]
   (let [iris-context (iris-context-messages system)
         active-mode (some-> (and session-id (sqlite/get-session (:store system) session-id)) :active-mode)
         mode-messages (prompts/apply-mode [] active-mode)
         advisory (keep identity
                        [(workspace-context-message system workspace-root)
                         (skill-context-message system prompt)
+                        (when template
+                          (prompt-message "user" {:type :prompt-template :name (:name template)
+                                                  :resource-revision (:revision template)}
+                                          (:content template)))
                         (when (seq (:results recall))
                           (prompt-message "user" :memory (:content (chat-memory/memory-message recall))))])
         ;; Keep all operator and mode instructions ahead of attributed evidence.
@@ -270,7 +275,7 @@
   [system {:keys [messages session-id max-steps stream? on-delta on-thinking-delta
                   cancellation-token persist-user? user-message model provider-config
                   chat-profile tool-descriptions permission-profile allowed-tools
-                  allowed-actions tool-bundle skip-memory? take-steering!]
+                  allowed-actions tool-bundle skip-memory? take-steering! user-message-metadata]
            :or {persist-user? true}
            :as opts}]
   (let [config (:config system)
@@ -279,8 +284,11 @@
         tools-config (:tools config)
         request-id (or (:request-id opts) (service/request-id))
         prompt (history/latest-user-prompt messages)
+        template (when-not (:user-answer-wait-id user-message-metadata) (prompts/expand-command prompt))
         user-message (if persist-user?
-                       (history/persist-user-turn! system session-id messages request-id)
+                       (if user-message-metadata
+                         (history/persist-user-turn! system session-id messages request-id user-message-metadata)
+                         (history/persist-user-turn! system session-id messages request-id))
                        user-message)
         _ (cancel/throw-if-cancelled! cancellation-token)
         history (if session-id
@@ -317,7 +325,8 @@
      :recall recall
      :context-injectors (context-injectors system session-id prompt recall
                                            (or (get-in opts [:context :workspace-root])
-                                               (:workspace-root chat-profile*)))
+                                               (:workspace-root chat-profile*))
+                                           template)
      :model (or model (config/active-model llm-config))
      :provider-config (or provider-config (:llm-provider system))
      :chat-profile (cond-> chat-profile*
@@ -435,6 +444,7 @@
    :provider-config provider-config
    :chat-profile chat-profile
    :result-tool? (= :cron (:permission-profile env))
+   :user-answer-enabled? (boolean (:park-user-answer! tool-context))
    :telemetry (:telemetry system)
    :observer (:observer system)
    :trace (:trace system)
@@ -497,9 +507,15 @@
   "Run a chat turn for `session-id`. Public wrapper keeps persistence, transport
    callbacks, and runtime events around the evented runtime loop:
    prepare inputs -> subscribe -> run loop -> finalize."
-  [system {:keys [session-id on-delta on-thinking-delta on-tool-call stream? context skip-title?] :as opts}]
+  [system {:keys [session-id on-delta on-thinking-delta on-tool-call stream? context skip-title?
+                  submission-scope user-answer-channel] :as opts}]
   (let [{:keys [request-id prompt chat-profile tool-bundle allowed-tools] :as env} (prepare-turn-env system opts)
         workspace-root (or (:workspace-root context) (:workspace-root chat-profile))
+        answer-channel (when (and session-id (:request-attempt-id context) (= :chat (:permission-profile env)))
+                         (case submission-scope
+                           :web user-answer/web-scope
+                           :telegram user-answer-channel
+                           nil))
         delegate? (and workspace-root tool-bundle session-id
                        (true? (:subagents? chat-profile))
                        (contains? (set (or (:permissions context)
@@ -508,6 +524,7 @@
                        (or (nil? (:subagent-permitted-tools env))
                            (contains? (:subagent-permitted-tools env) :subagent)))
         system (cond-> system
+                 answer-channel (update :tool-registry tools/register-tool (user-answer/create-tool))
                  delegate? (update :tool-registry tools/register-tool
                                    (delegation/create-tool system #(run-turn! system %)
                                                            {:parent-bundle tool-bundle
@@ -533,6 +550,18 @@
                              :workspace-root workspace-root
                              :permission-profile (:permission-profile env)}
                             (select-keys env [:allowed-tools :allowed-actions]))
+        tool-context (cond-> tool-context
+                       answer-channel
+                       (assoc :park-user-answer!
+                              (fn [input execution]
+                                (user-answer/park!
+                                 (:store system)
+                                 (merge {:channel answer-channel :tool-bundle tool-bundle}
+                                        (select-keys tool-context [:workspace-root :working-dir :allowed-tools :allowed-actions])
+                                        (select-keys execution [:permission-profile :permissions]))
+                                 execution input (or (when (= :telegram submission-scope)
+                                                       (get-in system [:config :channel-adapters :telegram :ask-timeout-seconds]))
+                                                     3600)))))
         ops (chat-kernel-ops/->ChatKernelOps system session-id request-id tool-context)]
     (event-sink (memory-recalled-event env))
     (try
@@ -541,7 +570,8 @@
                                                             {:event-sink event-sink
                                                              :ops ops
                                                              :on-thinking-delta on-thinking-delta}))]
-        (when-not skip-title? (chat-title/maybe-generate-title! system session-id request-id))
+        (when-not (or skip-title? (= :user-answer-required (:stop-reason result)))
+          (chat-title/maybe-generate-title! system session-id request-id))
         (assoc result :stream? (boolean (or stream? on-delta))))
       (finally
         ((:flush! flusher))))))

@@ -131,6 +131,7 @@
    ["/ui/session/live" {:get {:handler/id :ui-session-live
                               :parameters {:query session-id-query}}}]
    ["/ui/chat" {:post {:handler/id :ui-chat}}]
+   ["/ui/chat/cancel-question" {:post {:handler/id :ui-chat-cancel-question}}]
    ["/ui/chat/tool-detail" {:get {:handler/id :ui-chat-tool-detail
                                    :parameters {:query tool-detail-query}}}]
    ["/ui/chat/stop" {:post {:handler/id :ui-chat-stop

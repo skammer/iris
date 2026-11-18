@@ -56,15 +56,17 @@
        :request-id (:request-id context)})))
 
 (defn- receipt-payload [result status]
-  (cond-> {:tool-name (name (or (:tool-name result) :unknown))
-           :tool-call-id (:tool-call-id result)
-           :status status
-           :tool-call (:call result)
-           :receipt result}
-    (:duration-ms result) (assoc :duration-ms (:duration-ms result))
-    (:error result) (assoc :error (:error result))
-    (:error-type result) (assoc :error-type (:error-type result))
-    (:reason result) (assoc :reason (:reason result))))
+  ;; The execution context contains process-local callbacks and authorization.
+  (let [result (cond-> result (:call result) (update :call dissoc :context))]
+    (cond-> {:tool-name (name (or (:tool-name result) :unknown))
+             :tool-call-id (:tool-call-id result)
+             :status status
+             :tool-call (:call result)
+             :receipt result}
+      (:duration-ms result) (assoc :duration-ms (:duration-ms result))
+      (:error result) (assoc :error (:error result))
+      (:error-type result) (assoc :error-type (:error-type result))
+      (:reason result) (assoc :reason (:reason result)))))
 
 (defn- error-event-status [result]
   (if (contains? #{:tool-blocked :permission-denied :path-not-allowed}

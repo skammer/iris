@@ -89,6 +89,28 @@
       (finally
         (io/delete-file path true)))))
 
+(deftest explicit-prompt-template-keeps-original-transcript-and-source-revision
+  (let [path (harness/temp-db-path)
+        requests (atom [])
+        provider (chat-test/->PlannerProvider (atom ["Reviewed."]) requests)
+        system (test-system path provider no-extractor)
+        session-id (:id (sessions/create-session! system "Template"))
+        original "/template review Check the literal {{request}}"]
+    (try
+      (is (= :completed (:stop-reason (turn/run-turn!
+                                       system {:session-id session-id
+                                               :messages [{:role "user" :content original}]}))))
+      (is (= original (:content (first (sqlite/list-messages (:store system) session-id)))))
+      (is (some #(and (str/includes? % "evidence-backed findings")
+                      (str/includes? % "Check the literal {{request}}"))
+                (map message-text (first-invoke-messages @requests))))
+      (is (some #(and (= "review" (:name %)) (re-matches #"[0-9a-f]{64}" (:resource-revision %)))
+                (mapcat (fn [event] (map :source (get-in event [:payload :sections])))
+                        (session-events system session-id))))
+      (finally
+        (sqlite/close-store! (:store system))
+        (io/delete-file path true)))))
+
 (deftest run-turn-generates-title-for-blank-session-test
   (let [path (harness/temp-db-path)
         responses (atom ["done" "Debugging auth 500"])

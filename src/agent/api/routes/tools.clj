@@ -33,6 +33,8 @@
 
 (def routes
   [["/v1/tools" {:get {:handler/id :list-tools}}]
+   ["/v1/sessions/:session-id/requests/:request-id/effects" {:get {:handler/id :list-tool-effects}}]
+   ["/v1/sessions/:session-id/requests/:request-id/effects/:effect-key/recover" {:post {:handler/id :recover-tool-effect}}]
    ["/v1/tools/:tool-name/execute" {:post {:handler/id :execute-tool
                                            :parameters {:body tool-execute-body}}}]
    ["/v1/system/reload" {:post {:handler/id :system-reload

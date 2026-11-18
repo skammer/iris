@@ -1,0 +1,69 @@
+(ns agent.telegram.user-answers
+  "Explicit Telegram replies to durable questions."
+  (:require
+   [agent.chat :as chat]
+   [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.user-answer-waits :as waits]
+   [agent.runtime.user-answer :as user-answer]
+   [agent.telegram.api :as api]
+   [clojure.string :as str]))
+
+(defn scope [config chat-id user-id]
+  (let [bot-id (or (second (re-find #"^(\d+):" (or (:bot-token config) ""))) "default")]
+    (user-answer/telegram-scope bot-id chat-id user-id)))
+
+(defn callback [data]
+  (when-let [[_ id action] (re-matches #"uq:([0-9a-f-]{36}):(\d{1,2}|cancel)" (or data ""))]
+    (if (= "cancel" action) {:wait-id id :cancel? true} {:wait-id id :choice (parse-long action)})))
+
+(defn command [text]
+  (let [text (str/trim (or text ""))]
+    (if (= "/question" text)
+      {:show? true}
+      (when-let [[_ id answer] (re-matches #"(?s)/answer\s+([0-9a-f-]{36})\s+(.+)" text)]
+        {:wait-id id :answer answer}))))
+
+(defn- send! [config opts chat-id content markup]
+  (cond
+    (:send-message-with-reply-markup-fn opts) ((:send-message-with-reply-markup-fn opts) chat-id content markup)
+    (:send-message-fn opts) ((:send-message-fn opts) chat-id content)
+    :else (api/request! (:bot-token config) "sendMessage"
+                        {:chat_id chat-id :text content :reply_markup markup
+                         :link_preview_options {:is_disabled true}})))
+
+(defn send-question! [config opts chat-id {:keys [id question choices]}]
+  (let [text (if (seq choices) question (str question "\n\nReply with /answer " id " followed by your answer."))
+        buttons (mapv (fn [index choice] {:text choice :callback_data (str "uq:" id ":" index)}) (range) choices)
+        rows (conj (mapv vec (partition-all 2 buttons))
+                   [{:text "Cancel" :callback_data (str "uq:" id ":cancel")}])]
+    (send! config opts chat-id text {:inline_keyboard rows})))
+
+(defn deliver-question! [system config opts chat-id wait]
+  (when (and wait (waits/claim-delivery! (:store system) (:id wait) false))
+    (send-question! config opts chat-id wait)))
+
+(defn respond! [system config opts chat-id user-id {:keys [show? cancel? wait-id] :as response} ack!]
+  (let [store (:store system)
+        scope (scope config chat-id user-id)
+        session-id (:session-id (sqlite/get-channel-session-mapping store :telegram chat-id))]
+    (cond
+      show?
+      (let [wait (waits/selected-wait store session-id scope)]
+        (if (= :waiting (:phase wait))
+          (send-question! config opts chat-id wait)
+          (ack! "No pending question.")))
+
+      cancel?
+      (let [wait (user-answer/cancel! system session-id scope wait-id)]
+        (ack! (if (= :expired (:phase wait)) "Question expired." "Question cancelled.")))
+
+      :else
+      (let [request (chat/submit-turn! system (user-answer/answer-options system session-id scope wait-id response))]
+        (ack! "Answer received.")
+        (let [{:keys [result error]} @request]
+          (when error (throw error))
+          (when (waits/claim-delivery! store wait-id true)
+            (if-let [next-wait (:user-answer-wait result)]
+              (deliver-question! system config opts chat-id next-wait)
+              (let [send-final! (or (:send-message-fn opts) #(api/send-message! (:bot-token config) %1 %2))]
+                (send-final! chat-id (if (str/blank? (:content result)) "(no response)" (:content result)))))))))))
