@@ -12,9 +12,12 @@
    [agent.chat.service :as service]
    [agent.chat.turn :as turn]
    [agent.chat.util :as chat-util]
+   [agent.config :as config]
+   [agent.llm.messages :as llm-messages]
    [agent.loop :as loop-support]
    [agent.persistence.sqlite.requests :as requests]
-   [agent.util :as util]))
+   [agent.util :as util]
+   [clojure.string :as str]))
 
 (declare run! run-active-item!)
 
@@ -75,6 +78,34 @@
     (:error? result) :error
     :else :complete))
 
+(defn- apply-steering! [system service session-id active-id item {:keys [message result]}]
+  (let [request-id (:request-id item)]
+    (swap! (:session-runtimes service) #(:runtimes (state/cancel-request % session-id request-id)))
+    (service/settle-item! (dissoc item :persist-outcome!) {:result result})
+    (try
+      (chat-util/emit! system {:event-type :turn-steered :entity-type :session :entity-id session-id
+                              :request-id request-id
+                              :payload {:message-id (get-in item [:queued-message :id]) :active-request-id active-id}})
+      (catch Exception error
+        (logging/log-error! :agent.chat/steering-notification-failed error {:request-id request-id})))
+    (llm-messages/message->internal message)))
+
+(defn- take-steering! [system session-id request-id]
+  (let [service (service/require-service system)]
+    (locking (:manager-lock service)
+      (let [{:keys [active queue]} (get @(:session-runtimes service) session-id)]
+        (if (and (= request-id (:request-id active))
+                 (not (cancel/cancelled? (:cancelled? active))))
+          (let [scope (:steering-scope active)
+                items (filterv #(and (:steer? (:opts %)) (= scope (:steering-scope %))) queue)]
+            (if (seq items)
+              (let [outcomes (requests/consume-steering! (:store system) (:request-owner service) session-id request-id items)
+                    messages (mapv #(apply-steering! system service session-id request-id %1 %2) items outcomes)]
+                (service/emit-session-state! system session-id :steered)
+                messages)
+              []))
+          [])))))
+
 (defn- run-active-item! [system {:keys [opts request-id cancelled? queued-message activate!] :as item}]
   (let [terminal-reason (volatile! :complete)
         activated? (volatile! false)]
@@ -91,6 +122,7 @@
                                                  (cond-> (assoc opts :request-id request-id
                                                                      :cancellation-token cancelled?)
                                                    attempt-id (assoc-in [:context :request-attempt-id] attempt-id)
+                                                   attempt-id (assoc :take-steering! #(take-steering! system (:session-id opts) request-id))
                                                    queued-message (assoc :persist-user? false
                                                                          :user-message activated-message)))})
                       (catch Throwable error
@@ -181,6 +213,25 @@
         (service/settle-item! item {:error error})))
     (:result item)))
 
+(defn- steering-scope [system opts]
+  (let [config (:config system)]
+    {:surface (:submission-scope opts)
+     :options (requests/execution-scope opts)
+     :provider (select-keys (config/active-provider-config (:llm config)) [:provider :model])
+     :policy (select-keys (:tools config) [:permissions :profiles :policy :yolo?])}))
+
+(defn- validate-steering! [service durable? scope {:keys [messages session-id persist-user?]}]
+  (when-not (and durable? (not (false? persist-user?))
+                 (= 1 (count messages)) (history/user-message? (first messages))
+                 (or (not (str/blank? (history/latest-user-prompt messages)))
+                     (history/content-blocks-extra (first messages))))
+    (throw (ex-info "Steering requires one user message in a persisted session"
+                    {:type :validation-failed :session-id session-id})))
+  (when-let [active (get-in @(:session-runtimes service) [session-id :active])]
+    (when-not (= (:steering-scope active) scope)
+      (throw (ex-info "Steering requires the same execution scope as the active request"
+                      {:type :steering-scope-conflict :session-id session-id})))))
+
 (defn submit-turn!
   "Admit a turn synchronously and return a promise of its persisted outcome."
   [system {:keys [session-id] :as opts}]
@@ -196,8 +247,13 @@
         (if-let [existing (when durable? (requests/get-request store request-id))]
           (existing-outcome service (requests/verify-admission! existing session-id fingerprint))
           (let [prompt (history/latest-user-prompt (:messages opts))
+                scope (steering-scope system opts)
                 control-command? (and (not (:loop-turn? opts)) (loop-support/control-command prompt))
                 loop-active? (and (not (:loop-turn? opts)) (loop-support/active? (:loop-state service) session-id))]
+            (when (:steer? opts)
+              (when (or control-command? loop-active?)
+                (throw (ex-info "Steering is unavailable for loop commands" {:type :validation-failed})))
+              (validate-steering! service durable? scope opts))
             (when (and (not control-command?) (not loop-active?)
                        (state/full? @(:session-runtimes service) session-id (:limits service)))
               (throw (ex-info "Chat queue is full" {:type :chat-overloaded :session-id session-id})))
@@ -205,7 +261,7 @@
               (if (and request (not (:new? request)))
                 (existing-outcome service request)
                 (run-admitted! system
-                               (cond-> {:opts opts :request-id request-id :result (promise)
+                               (cond-> {:opts opts :request-id request-id :result (promise) :steering-scope scope
                                         :cancelled? (let [token (:cancellation-token opts)]
                                                       (if (instance? clojure.lang.IAtom token) token (atom false)))}
                                  durable? (assoc :activate! #(requests/activate! store owner session-id request-id)

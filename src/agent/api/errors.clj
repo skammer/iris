@@ -47,6 +47,7 @@
    :reload-in-progress [409 "reload_in_progress"]
    :runtime-closed [503 "runtime_closed"]
    :session-busy [409 "session_busy"]
+   :steering-scope-conflict [409 "steering_scope_conflict"]
    :request-id-conflict [409 "request_id_conflict"]
    :request-in-progress [409 "request_in_progress"]
    :request-unavailable [409 "request_unavailable"]

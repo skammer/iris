@@ -333,28 +333,27 @@
                                     :limit (common/bounded-limit limit 80 200)})
                                   identity))))))
 
-(defn update-message-runtime-flags!
-  [store message-id {:keys [metadata excluded-from-context? session-id reparent-to-current-leaf? select-leaf?]}]
-  (common/with-transaction
-    store
-    (fn [conn]
-      (let [params {:id message-id
-                    :metadata_json (common/json-string metadata)
-                    :excluded_from_context (if excluded-from-context? 1 0)}]
-        (common/execute! conn (queries/update-message-runtime-flags-sqlvec params))
-        (common/execute! conn (queries/update-message-entry-runtime-flags-sqlvec params))
-        (when (and reparent-to-current-leaf? session-id)
-          (common/execute! conn
-                           (queries/update-message-entry-parent-sqlvec
-                            {:id message-id
-                             :parent_id (entries/current-leaf-id conn session-id)})))
-        (when select-leaf?
-          (when-let [entry (some-> (common/select-one conn
-                                                      (queries/get-message-entry-by-message-id-sqlvec
-                                                       {:id message-id})
-                                                      identity)
-                                   entries/row->entry)]
-            (entries/upsert-leaf! conn (:session-id entry) (:id entry) (common/now-str))))))))
+(defn update-message-runtime-flags-on-connection!
+  [conn message-id {:keys [metadata excluded-from-context? session-id reparent-to-current-leaf? select-leaf?]}]
+  (let [params {:id message-id
+                :metadata_json (common/json-string metadata)
+                :excluded_from_context (if excluded-from-context? 1 0)}
+        reparent? (and reparent-to-current-leaf? session-id)
+        parent-id (when reparent? (entries/current-leaf-id conn session-id))]
+    (common/execute! conn (queries/update-message-runtime-flags-sqlvec params))
+    (common/execute! conn (queries/update-message-entry-runtime-flags-sqlvec params))
+    (when reparent?
+      (common/execute! conn
+                       (queries/update-message-entry-parent-sqlvec
+                        {:id message-id :parent_id parent-id})))
+    (when select-leaf?
+      (when-let [entry (common/select-one conn (queries/get-message-entry-by-message-id-sqlvec {:id message-id})
+                                          entries/row->entry)]
+        (entries/upsert-leaf! conn (:session-id entry) (:id entry) (common/now-str))
+        entry))))
+
+(defn update-message-runtime-flags! [store message-id opts]
+  (common/with-transaction store #(update-message-runtime-flags-on-connection! % message-id opts)))
 
 (defn- row->search-message
   [{:keys [id session_id role content created_at session_kind session_title]}]

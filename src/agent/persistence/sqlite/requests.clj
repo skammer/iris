@@ -2,6 +2,7 @@
   "Durable admission and attempt ownership for managed chat turns."
   (:require [agent.persistence.sqlite.common :as common]
             [agent.persistence.sqlite.sessions.entries :as entries]
+            [agent.persistence.sqlite.sessions.messages :as messages]
             [agent.persistence.sqlite.sessions.queries :as queries]
             [agent.security :as security]
             [hugsql.core :as hugsql])
@@ -24,15 +25,19 @@
   (let [process (ProcessHandle/current)]
     {:owner_id (common/uuid-str) :owner_pid (.pid process) :owner_started_at (started-at process)}))
 
+(defn execution-scope [opts]
+  (cond-> (select-keys opts [:model :permission-profile :permissions :allowed-tools :allowed-actions
+                             :tool-descriptions :chat-profile :context :tool-bundle :skip-memory?
+                             :loop-turn? :max-steps])
+    (:provider-config opts) (assoc :provider (select-keys (:provider-config opts)
+                                                          [:base-url :default-model :model :provider :type]))))
+
 (defn input-hash [opts]
   (security/sha256-hex
    (security/canonical-json
-    (cond-> (select-keys opts [:messages :model :permission-profile :permissions
-                               :allowed-tools :allowed-actions :tool-descriptions :chat-profile :context
-                               :tool-bundle :skip-memory? :loop-turn? :max-steps :persist-user?])
-      (:user-message opts) (assoc :user-message-id (get-in opts [:user-message :id]))
-      (:provider-config opts) (assoc :provider (select-keys (:provider-config opts)
-                                                            [:base-url :default-model :model :provider :type]))))))
+    (cond-> (merge (execution-scope opts) (select-keys opts [:messages :persist-user?]))
+      (:steer? opts) (assoc :steer? true)
+      (:user-message opts) (assoc :user-message-id (get-in opts [:user-message :id]))))))
 
 (defn- parse-result [result-json]
   (when-let [result (common/parse-json-string result-json)]
@@ -104,6 +109,36 @@
 
 (defn settle! [store owner request-id outcome]
   (common/with-connection store #(settle-request* % (:owner_id owner) request-id (settlement outcome))))
+
+(defn consume-steering! [store owner session-id active-id items]
+  (common/with-transaction
+   store
+   (fn [conn]
+     (let [parent (get-request* conn active-id)
+           owner-id (:owner_id owner)]
+       (when-not (and (= :active (:phase parent)) (= session-id (:session-id parent)) (= owner-id (:owner-id parent)))
+         (throw (ex-info "Active request no longer owns this session"
+                         {:type :session-busy :session-id session-id :request-id active-id})))
+       (mapv
+        (fn [{:keys [request-id queued-message]}]
+          (let [child (get-request* conn request-id)
+                metadata (-> (:metadata queued-message)
+                             (dissoc :queued)
+                             (assoc :activated-at (common/now-str) :steered-into active-id))
+                result {:request-id request-id :content "Steering added to the active request."
+                        :stop-reason :steered :steered-into active-id}]
+            (when-not (and (= :admitted (:phase child)) (= session-id (:session-id child)) (= owner-id (:owner-id child)))
+              (throw (ex-info "Steering request no longer owns this session"
+                              {:type :session-busy :session-id session-id :request-id request-id})))
+            (let [entry (messages/update-message-runtime-flags-on-connection!
+                         conn (:id queued-message) {:metadata metadata :session-id session-id
+                                                    :reparent-to-current-leaf? true :select-leaf? true})]
+              (when-not (and entry (pos? (settle-request* conn owner-id request-id {:phase :completed :result result})))
+                (throw (ex-info "Could not persist steering result"
+                                {:type :chat-persistence-failed :session-id session-id :request-id request-id})))
+              {:message (entries/entry->llm-message entry true)
+               :result result})))
+        items)))))
 
 (defn process-owner-dead? [{:keys [owner_pid owner_started_at]}]
   (if owner_pid

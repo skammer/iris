@@ -26,7 +26,8 @@
         (is (str/includes? (:body streamed) "test-response"))
         (is (= ["persist once" "test-response"] (mapv :content (:data history))))
         (is (= 409 (:status (submit (assoc request :prompt "different")))))
-        (is (= 400 (:status (submit (dissoc request :session_id))))))
+        (is (= 400 (:status (submit (dissoc request :session_id)))))
+        (is (= 400 (:status (submit (-> request (dissoc :request_id) (assoc :steer true)))))))
       (finally
         (api/stop-server! server)
         (io/delete-file path true)))))
@@ -199,10 +200,10 @@
         (is (= "hello world" (get-in messages-body [:data 3 :content])))
         (is (= "hello" (get-in messages-body [:data 4 :content])))
         (is (= "hello world" (get-in messages-body [:data 5 :content])))
-        (let [[system-context dialogue] (split-with #(= "system" (:role %)) @messages*)
-              context (map message-text system-context)]
-          (is (some #(str/includes? % "# SOUL") context))
-          (is (some #(str/starts-with? % "Relevant memory JSON: ") context))
+        (let [memory? #(str/starts-with? (message-text %) "Relevant memory JSON: ")
+              dialogue (remove #(or (= "system" (:role %)) (memory? %)) @messages*)]
+          (is (some #(str/includes? (message-text %) "# SOUL") @messages*))
+          (is (some memory? @messages*))
           (is (= ["user" "assistant" "user" "assistant" "user"] (mapv :role dialogue)))
           (is (= ["hello" "test-response" "hello ui" "hello world" "hello"]
                  (mapv message-text dialogue)))))
