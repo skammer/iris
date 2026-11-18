@@ -4,6 +4,7 @@
    [agent.runtime.cancel :as cancel]
    [agent.tools.core :as tools]
    [agent.tools.shell-policy :as policy]
+   [agent.tools.workspace-process :as workspace-process]
    [clojure.java.io :as io]
    [clojure.string :as str])
   (:import
@@ -295,11 +296,13 @@
 (defn- temp-capture-file []
   (.toFile (Files/createTempFile "iris-shell-" ".log" (make-array FileAttribute 0))))
 
-(defn- save-capture! [save! streams]
-  (when (and save! (some (fn [{:keys [progress limit]}]
-                          (let [{:keys [bytes complete?]} @progress]
-                            (or (> bytes limit) (not complete?))))
-                        streams))
+(defn- save-capture! [save! streams preview-truncated?]
+  (when (and save!
+             (or preview-truncated?
+                 (some (fn [{:keys [progress limit]}]
+                         (let [{:keys [bytes complete?]} @progress]
+                           (or (> bytes limit) (not complete?))))
+                       streams)))
     (try
       (save! (fn [writer]
                (doseq [{:keys [file label progress]} streams]
@@ -341,9 +344,11 @@
     (try
       (let [stdout-file (when save! (capture-file! saved-files))
             stderr-file (when (and save! (not bash?)) (capture-file! saved-files))
-            process (.start (doto (ProcessBuilder. argv)
-                              (.directory (io/file working-dir))
-                              (.redirectErrorStream bash?)))
+            ^ProcessBuilder builder (if (or (:delegated? context) (and bash? workspace))
+                                      (workspace-process/process-builder! workspace working-dir argv)
+                                      (doto (ProcessBuilder. argv)
+                                        (.directory (io/file working-dir))))
+            process (.start (.redirectErrorStream builder bash?))
             tracked (volatile! {})]
         (try
           (.close (.getOutputStream process))
@@ -366,7 +371,7 @@
                   preview (if bash? (tail-lines (:text out)) (:text out))
                   stdout-truncated? (or (> (:bytes out) preview-limit)
                                         (< (count preview) (count (str/replace (:text out) #"\r?\n$" ""))))
-                  output-ref (save-capture! save! streams)
+                  output-ref (save-capture! save! streams stdout-truncated?)
                   exit (when-not (.isAlive process) (.exitValue process))
                   message (case stopped
                             :timeout (str "Command timed out after " timeout-ms " ms")
@@ -375,6 +380,11 @@
                               (str "Command exited with code " exit)))
                   result (cond-> {:argv argv :working-dir working-dir :exit exit
                                   :stdout preview :stderr (or (:text err) "")
+                                  :stdout-bytes (:bytes out) :stderr-bytes (or (:bytes err) 0)
+                                  :capture-complete? (and (:complete? out) (or (nil? err) (:complete? err))
+                                                          (or (not stdout-truncated?) (and output-ref (= (:bytes out) (:captured-bytes out))))
+                                                          (or (nil? err) (<= (:bytes err) preview-limit)
+                                                              (and output-ref (= (:bytes err) (:captured-bytes err)))))
                                   :stdout-truncated? stdout-truncated?
                                   :stderr-truncated? (> (or (:bytes err) 0) preview-limit)}
                            output-ref (assoc :output-ref output-ref)
@@ -432,14 +442,15 @@
        :operation :act
        :approval-sensitive? true
        :sensitive (fn [input]
-                    (= :ask (:decision (shell-policy-decision config (:argv input)))))
+                    (= :ask (:decision (shell-policy-decision config (if bash? (command-argv (:command input)) (:argv input))))))
        :source :builtin)
       :validate-fn (if bash?
-                     (fn [{:keys [timeout] :as input}]
+                     (fn [{:keys [command timeout] :as input}]
+                       (when (str/blank? command)
+                         (throw (tools/validation-error "command must be non-blank" {})))
                        (when (and timeout (not (and (pos? timeout) (Double/isFinite (double timeout)))))
                          (throw (tools/validation-error "timeout must be finite and positive" {})))
-                       (cond-> (validate-input (dissoc input :timeout))
-                         timeout (assoc :timeout-ms (max 1 (long (* timeout 1000))))))
+                       input)
                      validate-input)
       :health-fn (fn []
                    {:healthy true
@@ -448,7 +459,13 @@
                               :default-decision (:default-decision config)
                               :rules (:rules config)
                               :max-timeout-ms (:max-timeout-ms config)}})
-      :execute-fn (fn [input context] (run-process! config roots input context bash?))})))
+      :execute-fn (fn [{:keys [command timeout] :as input} context]
+                    (run-process! config roots
+                                  (if bash?
+                                    (cond-> {:argv (command-argv command)}
+                                      timeout (assoc :timeout-ms (max 1 (long (* timeout 1000)))))
+                                    input)
+                                  context bash?))})))
 
 (defn create-shell-tool [opts]
   (create-process-tool opts false))

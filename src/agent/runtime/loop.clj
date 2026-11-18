@@ -270,6 +270,7 @@
             (runtime-events/emit! event-sink :message-update base {:kind :context-warning
                                                                    :step step-no
                                                                    :warning warning}))
+        _ (cancel/throw-if-cancelled! cancellation-token)
         _ (when-let [compaction (:compaction context-pack)]
             (runtime-events/emit! event-sink :message-update base {:kind :context-compacted
                                                                    :step step-no
