@@ -155,9 +155,20 @@ parent and the host. MAGI file review uses the Read-only workspace tools.
 
 Delegated shell commands and `bash` in an assigned workspace use an OS sandbox
 with a clean environment, workspace writes, and network access denied. Darwin
-uses `/usr/bin/sandbox-exec`. Hosts without an available backend return
-`workspace-isolation-unavailable` for those commands. The filesystem tools
-remain available under their own workspace checks.
+uses `/usr/bin/sandbox-exec`. Linux uses `/usr/bin/bwrap` on x86-64 and arm64.
+Bubblewrap preserves the assigned workspace's absolute path, mounts selected
+system runtime directories read-only, and isolates processes, network, and IPC.
+An additional seccomp filter blocks socket creation, including connections to
+host Unix sockets inside the shared workspace. The assigned workspace contents
+are shared with the host, including any existing hard links or nested mounts.
+
+On Linux, install your distribution's supported Bubblewrap package and allow
+the launcher to create unprivileged user namespaces under the Iris service
+account. On Ubuntu with AppArmor namespace restrictions, the launcher needs a
+profile that permits user namespaces. Missing backends return
+`workspace-isolation-unavailable`. A kernel or policy refusal fails the launch
+with the sandbox diagnostic. The filesystem tools remain available under
+their own workspace checks.
 
 ## Cron-specific configuration
 
