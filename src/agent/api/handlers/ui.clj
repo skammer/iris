@@ -217,7 +217,7 @@
     (responses/html-response
      200
      (agent.ui.render/tool-detail-fragment
-      (sqlite/tool-detail-messages (:store system) session_id message_id tool_call_id)
+      (session-service/active-tool-detail-messages system session_id message_id tool_call_id)
       message_id
       tool_call_id))))
 
@@ -225,6 +225,10 @@
   (and (= "session" (:entity-type event)) (= session-id (:entity-id event))
        (contains? #{"agent-start" "message-end" "message.updated" "turn-queued"}
                   (:event-type event))))
+
+(defn- branch-changed-event? [event session-id]
+  (and (= "session" (:entity-type event)) (= session-id (:entity-id event))
+       (= "session.branch.changed" (:event-type event))))
 
 (defn- status-changed-event? [event session-id]
   (and (= "session" (:entity-type event)) (= session-id (:entity-id event))
@@ -312,6 +316,13 @@
                  value
                  (let [event (:payload (streaming/check-message! value resync!))]
                    (cond
+                     (branch-changed-event? event session-id)
+                     (do
+                       (set-history-session! system client-id nil)
+                       (when (streaming/send-datastar-patch!
+                              ctx (ui/session-messages-fragment system session-id))
+                         (recur nil)))
+
                      (message-stream-update-event? event session-id)
                      (recur (if (or (= session-id (history-session system client-id))
                                     (owns-chat-stream? system client-id session-id))

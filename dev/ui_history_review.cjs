@@ -7,7 +7,7 @@ const repl=code=>execFileSync(process.execPath,[require.resolve('./nrepl-eval.cj
 (async()=>{
  const browser=await openBrowser();
  const page=await browser.newPage({viewport:{width:390,height:844}});
- let sid;
+ let sid, branchSid;
  try {
   sid=repl(`(def history-sid (:id (agent.persistence.sqlite/create-session! post-store "History pagination review")))
     (dotimes [n 605] (agent.persistence.sqlite/append-message! post-store history-sid "user" (str "history-row-" n))) history-sid`).match(/=> "([^"]+)"/g).at(-1).slice(4,-1);
@@ -54,11 +54,40 @@ const repl=code=>execFileSync(process.execPath,[require.resolve('./nrepl-eval.cj
   await page.locator('[data-chat-scroll-bottom]').click();
   await page.waitForFunction(()=>document.querySelector('#session-messages-panel')?.textContent.includes('word1199'));
   assert.equal(await page.locator('#session-messages-panel article.message').filter({hasText:'word1199'}).count(),1);
+
+  const branch = repl(`(let [sid (:id (agent.persistence.sqlite/create-session! post-store "Branch history review"))
+                           root (agent.persistence.sqlite/append-entry! post-store sid :message {:role "user" :content "Shared branch root"})
+                           departed (agent.persistence.sqlite/append-entry! post-store sid :message {:role "assistant" :content "Departed branch answer"})
+                           selected (agent.persistence.sqlite/append-entry! post-store sid {:type :message :parent-id (:id root)
+                                                                                          :payload {:role "assistant" :content "Selected branch answer"}})]
+                       (agent.persistence.sqlite/append-entry! post-store sid {:type :label :select-leaf? false
+                                                                               :payload {:target-id (:id selected) :label "Evidence review"}})
+                       (str sid "|" (:id departed)))`).match(/=> "([^"]+)"/)[1].split('|');
+  branchSid=branch[0];
+  await page.goto(`${baseUrl}/chat/${branchSid}`);
+  const branchStatus=page.locator('.chat-branch-status');
+  await branchStatus.waitFor();
+  assert.equal(await branchStatus.textContent(),'Branch · Evidence review');
+  await page.getByText('Selected branch answer',{exact:true}).waitFor();
+  assert.equal(await page.getByText('Departed branch answer',{exact:true}).count(),0);
+  for (const width of [390,1280]) {
+   await page.setViewportSize({width,height:844});
+   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+   assert.equal(await branchStatus.isVisible(),true);
+   await page.screenshot({path:`target/ui-review/branch-${width}.png`});
+  }
+  const switchBranch=await page.request.post(`${baseUrl}/v1/sessions/${branchSid}/leaf`,{data:{entry_id:branch[1]}});
+  assert.ok(switchBranch.ok());
+  await page.getByText('Departed branch answer',{exact:true}).waitFor();
+  await page.reload();
+  await page.getByText('Departed branch answer',{exact:true}).waitFor();
+  assert.equal(await page.getByText('Selected branch answer',{exact:true}).count(),0);
   assert.deepEqual(errors,[]);
-  console.log(JSON.stringify({pages,uniqueMessages:seen.size,preservedScroll:scroll,streamingResumed:true}));
+  console.log(JSON.stringify({pages,uniqueMessages:seen.size,preservedScroll:scroll,streamingResumed:true,activeBranch:true}));
  } finally {
   await browser.close();
   repl("(reset! stream-chunks 120)");
   if(sid) repl(`(agent.persistence.sqlite.common/with-connection post-store #(agent.persistence.sqlite.common/execute! % ["delete from sessions where id = ?" "${sid}"]))`);
+  if(branchSid) repl(`(agent.persistence.sqlite.common/with-connection post-store #(agent.persistence.sqlite.common/execute! % ["delete from sessions where id = ?" "${branchSid}"]))`);
  }
 })();

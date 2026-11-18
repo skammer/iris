@@ -3,6 +3,7 @@
   (:require
    [agent.chat :as chat]
    [agent.persistence.sqlite :as sqlite]
+   [agent.sessions.service :as sessions]
    [agent.ui.render :as ui-render]
    [clojure.string :as str]
    [agent.ui.routes :as ui-routes]))
@@ -298,16 +299,21 @@
                          "&client_id=' + window.irisUiClientId)")}
    label])
 
+(defn- branch-status [{:keys [leaf-id label branched? compacted?]}]
+  (when (or label branched? compacted?)
+    [:div.chat-branch-status.meta {:title (str (when label (str label " · ")) "Selected entry " leaf-id)}
+     (if (str/blank? label) "Active branch" (str "Branch · " label))
+     (when compacted? " · Earlier context summarized")]))
+
 (defn session-messages-fragment
   ([system session-id]
    (session-messages-fragment system session-id {}))
   ([system session-id opts]
    (let [history? (or (:before opts) (:after opts))
-         page (when history? (sqlite/message-page (:store system) session-id opts))
-         message-count (sqlite/count-messages (:store system) session-id)
-         visible-messages (if history? (:messages page) (sqlite/list-recent-messages (:store system) session-id default-visible-messages))
-         hidden-count (- message-count (count visible-messages))
-         thread-stats (sqlite/session-thread-stats (:store system) session-id)
+         {visible-messages :messages :keys [branch more-before? more-after? usage-messages]}
+         (sessions/active-message-page system session-id
+                                      (assoc opts :limit default-visible-messages :include-usage? true))
+         thread-stats (ui-render/thread-stats usage-messages)
          state (chat/session-state system session-id)
          streaming (when-not history? (streaming-state system session-id opts))
          streaming* (cond-> {}
@@ -315,19 +321,23 @@
                       (assoc :content (str (:content streaming)))
                       (not (str/blank? (str (:thinking streaming))))
                       (assoc :thinking (str (:thinking streaming))))
-         streaming? (seq streaming*)]
+         streaming? (seq streaming*)
+         branch-node (branch-status branch)]
      (ui-render/render
       [:chat-stream#session-messages-panel
-       {:data-history (str (boolean history?))}
+       {:data-history (str (boolean history?))
+        :data-branch-leaf (:leaf-id branch)
+        :data-branch-info (when branch-node "true")}
+       branch-node
        (if (or (seq visible-messages) streaming? (:working? state))
          (list*
           (ui-render/thread-stats-bar thread-stats)
           [:nav.chat-history-nav {:aria-label "Message history"}
-           (when (if history? (or (:after opts) (:more? page)) (pos? hidden-count))
+           (when more-before?
              (history-button session-id :before (:id (first visible-messages)) "Older"))
            (when history?
              (history-button session-id nil nil "Latest"))
-           (when (and history? (or (:before opts) (:more? page)))
+           (when more-after?
              (history-button session-id :after (:id (last visible-messages)) "Newer"))]
           [:div.chat-stream__filler]
           (concat

@@ -177,6 +177,115 @@
        {:messages (mapv #(assoc (merge-entry-overrides % overrides) :session-id session-id) messages)
         :more? (> (count rows) 60)}))))
 
+(def ^:private branch-timeline-sql
+  "with recursive active_entries(id, parent_id) as (
+     select id, parent_id from session_entries where session_id = ? and id = ?
+     union
+     select parent.id, parent.parent_id
+     from session_entries parent join active_entries child on parent.id = child.parent_id
+     where parent.session_id = ?
+   ), active_messages as (
+     select m.*, entry.payload_json,
+            coalesce(json_extract(m.metadata_json, '$.activated-at'), m.created_at) as sort_at
+     from active_entries
+     join session_entries entry on entry.id = active_entries.id and entry.type = 'message'
+     join messages m on m.id = cast(json_extract(entry.payload_json, '$.\"message-id\"') as integer)
+                    and m.session_id = entry.session_id
+   ) ")
+
+(defn- timeline-query [session-id leaf-id sql & params]
+  (into [(str branch-timeline-sql sql) session-id leaf-id session-id] params))
+
+(defn- row->branch-message [{:keys [payload_json session_id] :as row}]
+  (let [message (row->message row)
+        payload (common/parse-json-string payload_json)
+        overlay (select-keys payload [:content-blocks :tool-calls :tool-call-id :metadata :excluded-from-context?])]
+    (assoc (merge-entry-overrides message {(:id message) overlay}) :session-id session_id)))
+
+(defn- branch-display [conn session-id leaf-id]
+  (let [{:keys [label branched compacted]}
+        (common/select-one
+         conn
+         (timeline-query
+          session-id leaf-id
+          "select
+             (select json_extract(label.payload_json, '$.label')
+              from session_entries label
+              join active_entries target on target.id = json_extract(label.payload_json, '$.\"target-id\"')
+              where label.session_id = ? and label.type = 'label'
+                and json_type(label.payload_json, '$.label') = 'text'
+              order by label.created_at desc, label.rowid desc limit 1) as label,
+             exists(select 1 from session_entries departed
+                    where departed.session_id = ? and departed.type in ('message', 'custom_message')
+                      and coalesce(json_extract(departed.payload_json, '$.\"excluded-from-context?\"'), 0) = 0
+                      and departed.id not in (select id from active_entries)) as branched,
+             exists(select 1 from active_entries active
+                    join session_entries summary on summary.id = active.id and summary.type = 'compaction'
+                    join active_entries cut on cut.id = json_extract(summary.payload_json, '$.\"first-kept-entry-id\"')
+                    join session_entries retained on retained.id = cut.id and retained.rowid < summary.rowid
+                    where retained.parent_id is not null
+                      and json_type(summary.payload_json, '$.summary') = 'text'
+                      and trim(json_extract(summary.payload_json, '$.summary')) <> '') as compacted"
+          session-id session-id)
+         identity)]
+    {:leaf-id leaf-id :label label :branched? (= 1 branched) :compacted? (= 1 compacted)}))
+
+(defn active-message-page
+  "Page only the selected ancestry. Message IDs remain the cursor contract."
+  [store session-id {:keys [before after limit include-usage?]}]
+  (common/with-connection
+   store
+   (fn [conn]
+     (let [leaf-id (entries/current-leaf-id conn session-id)
+           cursor (or after before)
+           limit* (common/bounded-limit limit 60 200)
+           comparison (if after ">" "<")
+           direction (if after "asc" "desc")
+           sql (str "select * from active_messages where (? is null or (sort_at, id) " comparison
+                    " (select sort_at, id from active_messages where id = ?)) "
+                    "order by sort_at " direction ", id " direction " limit ?")
+           rows (common/select-many conn
+                                    (timeline-query session-id leaf-id sql cursor cursor (inc limit*))
+                                    row->branch-message)
+           page (cond-> (take limit* rows) (not after) reverse)
+           more? (> (count rows) limit*)]
+       (cond-> {:messages (vec page)
+                :more-before? (if after (boolean (seq page)) more?)
+                :more-after? (if after more? (and (some? before) (boolean (seq page))))
+                :branch (branch-display conn session-id leaf-id)}
+         include-usage?
+         (assoc :usage-messages
+                (common/select-many conn
+                                    (timeline-query session-id leaf-id
+                                                    "select json_object('usage', json_extract(metadata_json, '$.usage')) as metadata_json,
+                                                            tool_calls from active_messages
+                                                     where json_type(metadata_json, '$.usage') = 'object' or tool_calls is not null
+                                                     order by sort_at, id")
+                                    row->message)))))))
+
+(defn active-tool-detail-messages
+  "Read only the call and result visible on the selected ancestry."
+  [store session-id message-id call-id]
+  (common/with-connection
+   store
+   (fn [conn]
+     (let [leaf-id (entries/current-leaf-id conn session-id)]
+       (if-let [message (common/select-one conn
+                                          (timeline-query session-id leaf-id
+                                                          "select * from active_messages where id = ?" message-id)
+                                          row->branch-message)]
+         (let [result (when (= "assistant" (:role message))
+                        (common/select-one
+                         conn
+                         (timeline-query session-id leaf-id
+                                         "select * from active_messages
+                                          where role = 'tool' and tool_call_id = ?
+                                            and (sort_at, id) > (select sort_at, id from active_messages where id = ?)
+                                          order by sort_at, id limit 1" call-id message-id)
+                         row->branch-message))]
+           (cond-> [message] result (conj result)))
+         [])))))
+
 (defn session-thread-stats [store session-id]
   (common/with-connection
     store

@@ -8,6 +8,31 @@
    [clojure.java.io :as io]
    [clojure.test :refer [deftest is]]))
 
+(deftest session-message-api-offers-the-selected-branch-with-audit-history
+  (let [path (temp-db-path)
+        port (free-port)
+        {:keys [server system]} (started-test-system path port identity)]
+    (try
+      (let [store (:store system)
+            sid (:id (sqlite/create-session! store "branched"))
+            root (sqlite/append-entry! store sid :message {:role "user" :content "root"})
+            archived (sqlite/append-entry! store sid :message {:role "assistant" :content "archived"})
+            active (sqlite/append-entry! store sid {:type :message :parent-id (:id root)
+                                                    :payload {:role "assistant" :content "selected"}})
+            url (str "http://127.0.0.1:" port "/v1/sessions/" sid "/messages")
+            response (fn [query] (-> (http-get (str url query)) :body (json/parse-string true)))
+            last-page (response "?scope=active&limit=1")
+            previous-page (response (str "?scope=active&before=" (get-in active [:payload :message-id])))]
+        (is (= ["selected"] (mapv :content (:data last-page))))
+        (is (= (:id active) (get-in last-page [:branch :leaf_entry_id])))
+        (is (true? (:more_before last-page)))
+        (is (= ["root"] (mapv :content (:data previous-page))))
+        (is (empty? (:data (response (str "?scope=active&before=" (get-in archived [:payload :message-id]))))))
+        (is (= ["root" "archived" "selected"] (mapv :content (:data (response "?scope=audit"))))))
+      (finally
+        (api/stop-server! server)
+        (io/delete-file path true)))))
+
 (deftest session-mode-api-test
   (let [path (temp-db-path)
         port (free-port)
