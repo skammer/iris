@@ -140,6 +140,15 @@
       (is (= [nrepl-server] @stopped))
       (is (= [api-system] @closed)))))
 
+(deftest serve-cli-closes-runtime-if-api-start-fails
+  (let [closed (atom [])
+        runtime {:id :serve}]
+    (with-redefs [system/create-system (constantly runtime)
+                  system/start-api! (fn [_] (throw (ex-info "startup failed" {})))
+                  system/close-system! #(swap! closed conj %)]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"startup failed" (cli/main ["serve"])))
+      (is (= [runtime] @closed)))))
+
 (deftest loop-cli-runs-one-iteration-test
   (let [calls (atom [])]
     (with-redefs [system/create-system (fn [_] ::system)
