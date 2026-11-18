@@ -134,7 +134,14 @@
               :decision_reason :decision-reason
               :expires_at :expires-at
               :created_at :created-at
-              :decided_at :decided-at}))
+              :decided_at :decided-at}
+             {:wait [:wait (fn [wait]
+                             (serialize wait {:phase [:phase ->name]
+                                              :session_id :session-id
+                                              :request_id :request-id
+                                              :tool_call_id :tool-call-id
+                                              :checkpointed :checkpointed?
+                                              :output_ref :output-ref}))]}))
 
 (defn memory-surface->response [surface]
   (serialize surface

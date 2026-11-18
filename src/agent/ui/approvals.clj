@@ -58,7 +58,7 @@
 
 (defn- approval-detail-node [approval]
   (let [{:keys [id requested-by actor decision-reason decided-at
-                expires-at input requested-permissions]} approval
+                expires-at input requested-permissions wait]} approval
         status (tool-approvals/effective-status approval)]
     [:div.approval-record__detail {:id (str "approval-detail-" id)}
       [:div.approval-detail-grid
@@ -82,7 +82,9 @@
          [:div [:dt "Status"] [:dd status]]
          [:div [:dt "Actor"] [:dd (or actor "-")]]
          [:div [:dt "Reason"] [:dd (or decision-reason "-")]]
-         [:div [:dt "Decided"] [:dd (or decided-at "-")]]]]]
+         [:div [:dt "Decided"] [:dd (or decided-at "-")]]
+         (when wait
+           [:div [:dt "Execution"] [:dd (name (:phase wait))]])]]]
       [:section.approval-input
        [:h3 "Tool input"]
        (if (seq input)

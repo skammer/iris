@@ -1,0 +1,191 @@
+(ns agent.runtime.approval-wait
+  "Create review checkpoints and resume a single recorded effect under current policy."
+  (:require
+   [agent.chat.service :as chat-service]
+   [agent.persistence.sqlite.approval-waits :as waits]
+   [agent.persistence.sqlite.effects :as effects]
+   [agent.security :as security]
+   [agent.tools.approvals :as approvals]
+   [agent.tools.common.tool-results :as tool-results]
+   [agent.tools.core :as tools]
+   [agent.tools.outcome :as outcome]
+   [clojure.set :as set]))
+
+(defn- effect-hash [input]
+  (approvals/input-hash (dissoc input :purpose "purpose")))
+
+(defn- profile-config [system profile]
+  (get-in system [:config :tools :profiles profile]))
+
+(defn- profile-permissions [system profile]
+  (set (map keyword (or (:permissions (profile-config system profile))
+                        (get-in system [:config :tools :permissions profile])))))
+
+(defn park!
+  "Keep the approved input and the original execution authority together."
+  [system {:keys [tool-name input raw-input scope approval-id reason session-id request-id step tool-call-id]}]
+  (let [profile (or (:permission-profile scope) :chat)
+        user (or (:user scope) session-id)
+        tool-name (keyword tool-name)
+        scope* (assoc (select-keys scope [:allowed-tools :allowed-actions :workspace-root :working-dir :delegated?
+                                          :tool-scopes :scopes :request-attempt-id :telegram-chat-id])
+                      :permission-profile profile :user user
+                      :permissions (set (or (:permissions scope) (profile-permissions system profile)))
+                      :policy-revision (security/sha256-hex
+                                        (security/canonical-json
+                                         (select-keys (get-in system [:config :tools]) [:permissions :profiles :policy]))))
+        expected-input-hash (approvals/input-hash input)
+        {:keys [approval created?]}
+        (waits/park! (:store system)
+                     {:session-id session-id :request-id request-id :step step :tool-call-id tool-call-id
+                      :effect-hash (effect-hash input) :raw-input (or raw-input input)
+                      :scope scope* :approval-id approval-id}
+                     {:tool-name tool-name :input input :input-hash expected-input-hash
+                      :requested-permissions (approvals/granted-permissions tool-name input)
+                      :requested-by user :reason reason :expires-at (approvals/default-expires-at system)}
+                     (fn [approval duplicate?]
+                       (when-not (and (= (name tool-name) (:tool-name approval))
+                                      (= user (:requested-by approval))
+                                      (if duplicate?
+                                        (= (effect-hash input) (effect-hash (:input approval)))
+                                        (= expected-input-hash (:input-hash approval))))
+                         (throw (tools/tool-error :approval-invalid "Approval does not match the parked call"
+                                                  {:approval-id approval-id})))))]
+    (when created? (approvals/log-requested! (:event-sink system) approval))
+    (assoc approval :request-id request-id :tool-call-id tool-call-id)))
+
+(defn checkpoint! [store session-id request-id]
+  (waits/checkpoint! store session-id request-id))
+
+(defn public-state [store approval-id]
+  (some-> (waits/get-wait store approval-id)
+          (select-keys [:session-id :request-id :step :tool-call-id :phase :output-ref
+                        :error-type :claimed-at :settled-at])))
+
+(defn assert-telegram-scope! [store approval-id chat-id]
+  (when-let [wait (waits/get-wait store approval-id)]
+    (when-not (= (str chat-id) (some-> wait :scope :telegram-chat-id str))
+      (throw (tools/tool-error :approval-forbidden "Approval belongs to another channel scope"
+                               {:approval-id approval-id})))))
+
+(defn- ensure-action! [description input restrictions]
+  (when-let [allowed (get restrictions (:name description))]
+    (let [action-key (:action-key description)
+          action (or (get input action-key) (when (= :http (:name description)) :get))
+          allowed (set (map keyword allowed))]
+      (when-not (contains? allowed (some-> action keyword))
+        (throw (tools/tool-error :tool-blocked "Tool action is outside the approved session scope"
+                                 {:tool-name (:name description) :action action}))))))
+
+(defn- effective-context [system wait description input]
+  (let [{:keys [scope session-id request-id step tool-call-id approval-id]} wait
+        profile (keyword (:permission-profile scope))
+        profile-cfg (profile-config system profile)
+        captured-permissions (set (map keyword (:permissions scope)))
+        permissions (set/intersection captured-permissions (profile-permissions system profile))
+        tool-name (:name description)
+        allowed-tool-sets (keep :allowed-tools [scope profile-cfg])
+        allowed-tools? (every? (fn [allow]
+                                 (let [allow (set (map keyword allow))]
+                                   (or (contains? allow :*) (contains? allow tool-name))))
+                               allowed-tool-sets)
+        required (set/union (set (:required-permissions description))
+                            (approvals/granted-permissions tool-name input))]
+    (when-not allowed-tools?
+      (throw (tools/tool-error :tool-blocked "Tool is outside the approved session scope"
+                               {:tool-name tool-name :session-id session-id})))
+    (when-not (set/subset? required permissions)
+      (throw (tools/permission-error required permissions)))
+    (doseq [restrictions (keep :allowed-actions [scope profile-cfg])]
+      (ensure-action! description input restrictions))
+    (approvals/parked-resumption-context
+     (merge (select-keys scope [:workspace-root :working-dir :delegated? :tool-scopes :scopes :telegram-chat-id
+                                :request-attempt-id :user])
+            {:session-id session-id :request-id request-id :tool-step step :tool-call-id tool-call-id
+             :approval-id approval-id :permissions permissions :yolo? false}))))
+
+(defn- error-phase [description error-type]
+  (if (and (= :act (:operation description))
+           (contains? #{nil :timeout :chat-cancelled :mcp-http-error :transport :effect-already-recorded} error-type))
+    :unknown
+    :failed))
+
+(defn- verify-submission! [wait approval tool submitted]
+  (when (and (:tool-name submitted) (not= (keyword (:tool-name submitted)) (:name (tools/describe tool))))
+    (throw (tools/tool-error :approval-invalid "Approval does not match the requested tool"
+                             {:approval-id (:id approval)})))
+  (when (contains? submitted :input)
+    (let [input (:input submitted)
+          normalized (if (= (effect-hash input) (:effect-hash wait))
+                       input
+                       ((:validate-fn tool) input))]
+      (when-not (= (effect-hash normalized) (:effect-hash wait))
+        (throw (tools/tool-error :approval-invalid "Approval does not match the requested input"
+                                 {:approval-id (:id approval)}))))))
+
+(defn resume!
+  "Execute only the recorded call. The registry revalidates before the durable claim."
+  ([system approval-id] (resume! system approval-id {}))
+  ([system approval-id submitted]
+   (let [store (:store system)
+         wait (waits/get-wait store approval-id)
+         approval (approvals/get-request store approval-id)
+         tool-name (some-> (:tool-name approval) keyword)
+         registry (:tool-registry system)
+         tool (tools/get-tool registry tool-name)
+         data-dir (get-in system [:config :iris :data-dir])]
+     (when-not wait
+       (throw (tools/tool-error :approval-not-found "Approval checkpoint not found" {:approval-id approval-id})))
+     (when-not (= :waiting (:phase wait))
+       (throw (tools/tool-error :claim-conflict "Approval effect already has an execution record"
+                                {:approval-id approval-id :phase (:phase wait) :output-ref (:output-ref wait)})))
+     (approvals/validate-approved-request! approval approval-id tool-name (:input approval) (:scope wait))
+     (when-not tool
+       (throw (tools/tool-error :tool-not-found "The approved tool is unavailable" {:tool-name tool-name})))
+     (verify-submission! wait approval tool submitted)
+     (let [description (tools/describe tool)
+           raw-input (:raw-input wait)
+           normalized ((:validate-fn tool) raw-input)
+           context (effective-context system wait description normalized)
+           _ (approvals/validate-approved-request! approval approval-id tool-name normalized context)
+           token (volatile! nil)
+           intent? (volatile! false)
+           claim! (fn [description input]
+                    (chat-service/with-session-mutation!
+                      system (:session-id wait)
+                      #(vreset! token
+                                (waits/claim! store approval-id (effect-hash input)
+                                              (fn [current]
+                                                (approvals/validate-approved-request!
+                                                 current approval-id tool-name normalized context)))))
+                    (effects/start! store context description input)
+                    (vreset! intent? true))
+           context* (cond-> (assoc context :record-tool-intent! claim!)
+                      data-dir (assoc :save-tool-output! #(tool-results/save! data-dir (:session-id wait) %)))
+           execute! (fn []
+                      (try
+                        {:receipt (outcome/result-fields
+                                   tool-name (tools/execute-tool registry tool-name raw-input context*))}
+                        (catch Exception e
+                          {:error e
+                           :receipt (cond-> {:status :error :error-type (:type (ex-data e))}
+                                      (:result (ex-data e)) (assoc :result (:result (ex-data e))))})))
+           {:keys [error receipt]} (execute!)
+           error-type (:error-type receipt)]
+       (when @token
+         (let [settlement (try
+                            (let [receipt (if data-dir
+                                            (tool-results/preserve! data-dir (:session-id wait) receipt)
+                                            receipt)]
+                              (when @intent? (effects/settle! store context description receipt))
+                              {:phase (if (= :ok (:status receipt)) :succeeded (error-phase description error-type))
+                               :output-ref (:output-ref receipt) :error-type error-type})
+                            (catch Exception e
+                              (waits/settle! store approval-id @token {:phase :unknown :error-type :settlement-failed})
+                              (throw (ex-info "Approval effect outcome could not be committed"
+                                              {:type :chat-persistence-failed :approval-id approval-id} e))))]
+           (waits/settle! store approval-id @token settlement)))
+       (if error
+         (throw error)
+         {:tool-name tool-name :input (:input approval) :approval approval
+          :result (:result receipt) :execution (public-state store approval-id)})))))

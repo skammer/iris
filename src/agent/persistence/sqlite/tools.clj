@@ -1,6 +1,7 @@
 (ns agent.persistence.sqlite.tools
   (:require
    [agent.persistence.sqlite.common :as common]
+   [agent.persistence.sqlite.requests :as requests]
    [hugsql.core :as hugsql]))
 
 (declare create-tool-approval-sqlvec
@@ -20,22 +21,32 @@
                        :field :status
                        :value status}))
 
-(defn- row->approval [{:keys [id tool_name status input_json input_hash requested_permissions_json requested_by reason actor decision_reason expires_at created_at decided_at]}]
-  {:id id
-   :tool-name tool_name
-   :status status
-   :input (common/parse-json-string input_json)
-   :input-hash input_hash
-   :requested-permissions (set (map keyword (or (common/parse-json-string requested_permissions_json) [])))
-   :requested-by requested_by
-   :reason reason
-   :actor actor
-   :decision-reason decision_reason
-   :expires-at expires_at
-   :created-at created_at
-   :decided-at decided_at})
+(defn- row->approval [{:keys [id tool_name status input_json input_hash requested_permissions_json requested_by
+                              reason actor decision_reason expires_at created_at decided_at wait_phase wait_session_id
+                              wait_request_id wait_call_id wait_leaf_entry_id wait_output_ref
+                              wait_owner_pid wait_owner_started_at]}]
+  (cond-> {:id id
+           :tool-name tool_name
+           :status status
+           :input (common/parse-json-string input_json)
+           :input-hash input_hash
+           :requested-permissions (set (map keyword (or (common/parse-json-string requested_permissions_json) [])))
+           :requested-by requested_by
+           :reason reason
+           :actor actor
+           :decision-reason decision_reason
+           :expires-at expires_at
+           :created-at created_at
+           :decided-at decided_at}
+    wait_phase (assoc :wait {:phase (if (and (= "claimed" wait_phase) wait_owner_pid
+                                            (requests/process-owner-dead? {:owner_pid wait_owner_pid
+                                                                           :owner_started_at wait_owner_started_at}))
+                                     :unknown (keyword wait_phase))
+                             :session-id wait_session_id :request-id wait_request_id
+                             :tool-call-id wait_call_id :checkpointed? (boolean wait_leaf_entry_id)
+                             :output-ref wait_output_ref})))
 
-(defn create-tool-approval! [store {:keys [tool-name input input-hash requested-permissions requested-by reason expires-at]}]
+(defn create-tool-approval* [conn {:keys [tool-name input input-hash requested-permissions requested-by reason expires-at]}]
   (let [approval {:id (common/uuid-str)
                   :tool_name (common/normalize-name tool-name)
                   :input_json (common/json-string input)
@@ -45,22 +56,21 @@
                   :reason reason
                   :expires_at expires-at
                   :created_at (common/now-str)}]
-    (common/with-connection
-      store
-      (fn [conn]
-        (common/execute! conn (create-tool-approval-sqlvec approval))))
+    (common/execute! conn (create-tool-approval-sqlvec approval))
     (row->approval (assoc approval
                           :status "pending"
                           :actor nil
                           :decision_reason nil
                           :decided_at nil))))
 
+(defn create-tool-approval! [store approval]
+  (common/with-connection store #(create-tool-approval* % approval)))
+
+(defn get-tool-approval* [conn approval-id]
+  (common/select-one conn (get-tool-approval-sqlvec {:id approval-id}) row->approval))
+
 (defn get-tool-approval [store approval-id]
-  (common/with-connection
-    store
-    (fn [conn]
-      (some-> (common/select-one conn (get-tool-approval-sqlvec {:id approval-id}) identity)
-              row->approval))))
+  (common/with-connection store #(get-tool-approval* % approval-id)))
 
 (defn list-tool-approvals
   ([store] (list-tool-approvals store {}))

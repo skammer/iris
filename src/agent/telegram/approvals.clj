@@ -2,6 +2,7 @@
   "Telegram inline-keyboard tool approvals."
   (:require
    [agent.telegram.api :as tg-api]
+   [agent.runtime.approval-wait :as approval-wait]
    [agent.tools.approvals :as tool-approvals]
    [agent.tools.core :as tools]
    [agent.tools.display :as tool-display]
@@ -107,22 +108,24 @@
 
 (defn- execute-approved-tool!
   [system chat-id approval-id actor]
-  (let [{:keys [tool-name input permissions approval]}
-        (tool-approvals/resolve-approved-request (:store system) approval-id)
-        user (or (not-empty (:requested-by approval)) actor "telegram")]
-    {:tool-name tool-name
-     :input input
-     :approval approval
-     :result (tools/execute-tool
-              (:tool-registry system)
-              tool-name
-              input
-              {:permissions permissions
-               :approval-id approval-id
-               :telegram-chat-id chat-id
-               :user user
-               :request-id (str "telegram-approval-" approval-id)
-               :yolo? (true? (get-in system [:config :tools :yolo?]))})}))
+  (if (:wait (tool-approvals/get-request (:store system) approval-id))
+    (approval-wait/resume! system approval-id)
+    (let [{:keys [tool-name input permissions approval]}
+          (tool-approvals/resolve-approved-request (:store system) approval-id)
+          user (or (not-empty (:requested-by approval)) actor "telegram")]
+      {:tool-name tool-name
+       :input input
+       :approval approval
+       :result (tools/execute-tool
+                (:tool-registry system)
+                tool-name
+                input
+                {:permissions permissions
+                 :approval-id approval-id
+                 :telegram-chat-id chat-id
+                 :user user
+                 :request-id (str "telegram-approval-" approval-id)
+                 :yolo? (true? (get-in system [:config :tools :yolo?]))})})))
 
 (defn- ensure-approved-for-run!
   [store approval-id actor]
@@ -216,6 +219,7 @@
         send! (or (:send-message-fn opts)
                   (fn [cid text] (tg-api/send-message! (:bot-token config) cid text)))
         actor* (actor callback-query)]
+    (approval-wait/assert-telegram-scope! (:store system) approval-id chat-id)
     (case action
       :deny
       (let [{:keys [already?]} (ensure-denied! (:store system) approval-id actor*)]
@@ -248,8 +252,11 @@
                        input
                        result))
           (catch Exception e
-            (settle-approval-card! safe-telegram! system config opts callback-query
-                                   (tool-approvals/get-request (:store system) approval-id)
-                                   :failed)
-            (throw e)))
+            (let [approval (tool-approvals/get-request (:store system) approval-id)]
+              (if (and (= :claim-conflict (:type (ex-data e)))
+                       (:wait approval) (not= :waiting (get-in approval [:wait :phase])))
+                (answer-callback! safe-telegram! system config opts callback-query "Already handled.")
+                (do
+                  (settle-approval-card! safe-telegram! system config opts callback-query approval :failed)
+                  (throw e))))))
         :processed))))
