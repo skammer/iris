@@ -433,8 +433,10 @@
         chat-session (sqlite/create-session! store "chat-title")
         cron-session (sqlite/create-session! store "cron-title" {:kind :cron})]
     (try
-      (let [first-message (sqlite/append-message! store (:id chat-session) "user" "first full message")
-            second-message (sqlite/append-message! store (:id cron-session) "assistant" "second full message")
+      (let [first-message (with-redefs [sqlite-common/now-str (constantly "2026-09-06T00:00:01Z")]
+                            (sqlite/append-message! store (:id chat-session) "user" "first full message"))
+            second-message (with-redefs [sqlite-common/now-str (constantly "2026-09-06T00:00:02Z")]
+                             (sqlite/append-message! store (:id cron-session) "assistant" "second full message"))
             tool-message (sqlite/append-message! store (:id chat-session) "tool" "private tool payload")
             rows (sqlite/search-messages store ""
                                          {:since (:created-at first-message)
