@@ -167,6 +167,7 @@
     (chat/submit-turn! system {:messages [{:role "user" :content prompt}]
                                :session-id session-id
                                :request-id request-id
+                               :submission-scope :a2a
                                :on-admit! #(vreset! task (tasks/create-task-on-connection! % task-input))
                                :start! #(= "TASK_STATE_WORKING" (:status (sqlite/mark-task-started! store id)))
                                :settle! #(settle-task! store id %)})

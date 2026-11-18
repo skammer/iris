@@ -264,3 +264,50 @@
           (deliver release true)
           (system/close-system! runtime)
           (.delete database))))))
+
+(deftest steering-joins-the-active-turn-and-preserves-ordinary-fifo
+  (let [database (java.io.File/createTempFile "iris-steering" ".db")
+        store (sqlite/create-store {:path (.getAbsolutePath database)})
+        runtime (assoc (base-system) :store store :chat-service (chat/create-service))
+        session (:id (sqlite/create-session! store "steering"))
+        entered (promise) boundary (promise) injected (promise) finish (promise)
+        started (atom [])
+        opts (fn [id text] {:session-id session :request-id id :messages [{:role "user" :content text}]})]
+    (reset! (:system-ref runtime) runtime)
+    (with-redefs [turn/run-turn! (fn [_ {:keys [request-id take-steering!]}]
+                                  (swap! started conj request-id)
+                                  (when (= "active" request-id)
+                                    (deliver entered true)
+                                    @boundary
+                                    (deliver injected (take-steering!))
+                                    @finish)
+                                  {:content request-id :stop-reason :completed})]
+      (try
+        (let [active (chat/submit-turn! runtime (opts "active" "initial"))]
+          (is (true? (deref entered 3000 false)))
+          (let [ordinary (chat/submit-turn! runtime (opts "fifo-1" "ordinary"))
+                steer-opts (assoc (opts "steer-1" "steering input") :steer? true)
+                steer (chat/submit-turn! runtime steer-opts)
+                trailing (chat/submit-turn! runtime (opts "fifo-2" "trailing"))]
+            (is (identical? steer (chat/submit-turn! runtime steer-opts)))
+            (is (= :steering-scope-conflict
+                   (try (chat/submit-turn! runtime (assoc steer-opts :request-id "other" :permission-profile :cron))
+                        (catch Exception error (:type (ex-data error))))))
+            (deliver boundary true)
+            (is (= "steering input" (get-in (deref injected 3000 nil) [0 :content 0 :text])))
+            (is (= :steered (get-in (deref steer 3000 nil) [:result :stop-reason])))
+            (is (= "active" (get-in (requests/get-request store "steer-1") [:result :steered-into])))
+            (is (= "active" (:active-request-id (chat/session-state runtime session))))
+            (is (= ["active"] @started))
+            (is (= [{:request-id "steer-1" :steered-into "active"}]
+                   (mapv #(select-keys (:metadata %) [:request-id :steered-into])
+                         (sqlite/current-llm-context store session))))
+            (deliver finish true)
+            (is (= ["active" "fifo-1" "fifo-2"]
+                   (mapv #(get-in (deref % 3000 nil) [:result :content]) [active ordinary trailing])))
+            (is (= ["active" "fifo-1" "fifo-2"] @started))))
+        (finally
+          (deliver boundary true)
+          (deliver finish true)
+          (system/close-system! runtime)
+          (.delete database))))))

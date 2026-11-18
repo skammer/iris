@@ -8,6 +8,7 @@
    [:prompt {:optional true} :string]
    [:session_id {:optional true} :string]
    [:request_id {:optional true} [:string {:min 1 :max 128}]]
+   [:steer {:optional true} :boolean]
    [:stream {:optional true} :boolean]])
 
 (def ^:private chat-stop-body

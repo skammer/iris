@@ -23,6 +23,7 @@
                     "message-end"
                     "session-state-changed"
                     "turn-queued"
+                    "turn-steered"
                     "tool-execution-start"
                     "tool-execution-update"
                     "tool-execution-end"}
@@ -63,7 +64,7 @@
       (map? usage) (assoc :usage (openai-style-usage usage)))))
 
 (defn- stream-response
-  [system request {:keys [messages session-id request-id journal-id]}]
+  [system request {:keys [messages session-id request-id journal-id steer?]}]
   (let [stream-id (str "chatcmpl-" (System/currentTimeMillis))
         final-fallback-ms 1000
         llm (config/active-provider-config (get-in system [:config :llm]))
@@ -131,6 +132,8 @@
                                     {:messages messages
                                      :session-id session-id
                                      :request-id journal-id
+                                     :submission-scope :web
+                                     :steer? steer?
                                      :stream? true}))]
          (streaming/send-sse-chunk! ctx
                                     (cond-> {:id stream-id
@@ -189,9 +192,12 @@
               :request-id request-id
               :journal-id (when request-id
                             (str "web:" (security/sha256-hex (security/canonical-json [session-id request-id]))))
+              :steer? (true? (:steer body))
               :stream? (true? (:stream body))}]
     (when (and request-id (or (str/blank? request-id) (str/blank? session-id)))
       (throw (errors/api-error 400 "bad_request" "A non-blank request_id requires session_id")))
+    (when (and (:steer? opts) (nil? request-id))
+      (throw (errors/api-error 400 "bad_request" "Steering requires request_id and session_id")))
     (when (and messages prompt)
       (throw (errors/api-error 400 "bad_request" "Provide either messages or prompt, not both")))
     (cond
@@ -210,12 +216,13 @@
 (defn completions-response
   "Ring-style handler for POST /v1/chat/completions."
   [system request]
-  (let [{:keys [messages session-id request-id journal-id stream?] :as opts}
+  (let [{:keys [messages session-id request-id journal-id stream? steer?] :as opts}
         (normalize-chat-request (h/read-json-body request))]
     (h/ensure-session-exists! system session-id)
     (if stream?
       (stream-response system request opts)
-      (let [result (chat/run! system {:messages messages :session-id session-id :request-id journal-id})]
+      (let [result (chat/run! system {:messages messages :session-id session-id :request-id journal-id
+                                      :submission-scope :web :steer? steer?})]
         (responses/json-response 200
                                  (openai-style-completion system
                                                           session-id

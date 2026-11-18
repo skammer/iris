@@ -336,6 +336,7 @@ from ancestors join session_entries entry on entry.id = ancestors.id
 select id, session_id, parent_id, type, payload_json, created_at
 from session_entries
 where session_id = :session_id
+  and (type <> 'message' or coalesce(json_extract(payload_json, '$."excluded-from-context?"'), 0) = 0)
 order by created_at desc, rowid desc
 limit 1
 
