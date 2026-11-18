@@ -319,3 +319,71 @@
       (is (thrown-with-msg? clojure.lang.ExceptionInfo
                             #"would overwrite"
                             (mcp/register-remote-tools! registry client))))))
+
+(defn- rpc-response [request result]
+  {:status 200
+   :headers {"Content-Type" "application/json"}
+   :body (json/generate-string {:jsonrpc "2.0" :id (:id request) :result result})})
+
+(deftest streamable-response-id-correlation-closes-stream
+  (let [client (mcp/create-http-client {:endpoint-url "https://mcp.example/mcp"})
+        closed? (atom false)
+        request (mcp/json-rpc-request "ping" {} "current")
+        response (str ": comment\n\n"
+                      "data: {\"jsonrpc\":\"2.0\",\"id\":\"prior\",\"result\":{\"wrong\":true}}\n\n"
+                      "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n"
+                      "data: {\"jsonrpc\":\"2.0\",\n"
+                      "data: \"id\":\"current\",\"result\":{\"ok\":true}}\n\n")
+        body (proxy [java.io.ByteArrayInputStream] [(.getBytes response "UTF-8")]
+               (close [] (reset! closed? true)))]
+    (with-redefs [http/post (fn [_ _] {:status 200 :headers {"Content-Type" "text/event-stream"} :body body})]
+      (is (= {:ok true} (mcp/rpc! client request)))
+      (is @closed?))
+    (with-redefs [http/post (fn [_ _] (rpc-response {:id "prior"} {:wrong true}))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"ID does not match"
+                            (mcp/rpc! client request))))))
+
+(deftest mcp-catalog-follows-cursors-and-rejects-cycles
+  (let [client (mcp/create-http-client {:endpoint-url "https://mcp.example/mcp"})
+        requested (atom [])]
+    (with-redefs [http/post (fn [_ request]
+                              (let [body (json/parse-string (:body request) true)
+                                    cursor (get-in body [:params :cursor])]
+                                (swap! requested conj cursor)
+                                (rpc-response body
+                                              (case cursor
+                                                nil {:tools [{:name "first"}] :nextCursor "more"}
+                                                "more" {:tools [{:name "second"}] :nextCursor ""}))))]
+      (is (= ["first" "second"] (mapv :name (mcp/list-tools! client))))
+      (is (= [nil "more"] @requested)))
+    (with-redefs [http/post (fn [_ request]
+                              (rpc-response (json/parse-string (:body request) true)
+                                            {:tools [] :nextCursor "loop"}))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"repeated a pagination cursor"
+                            (mcp/list-tools! client))))))
+
+(deftest mcp-tool-returned-errors-retain-content-and-invalidate-on-catalog-change
+  (let [collector (telemetry/create-collector)
+        client (mcp/create-http-client {:endpoint-url "https://mcp.example/mcp" :telemetry collector})
+        result {:isError true :content [{:type "text" :text "remote denied"}]
+                :structuredContent {:reason "disabled"}}
+        called (atom 0)]
+    (with-redefs [http/post (fn [_ request]
+                              (let [body (json/parse-string (:body request) true)]
+                                (case (:method body)
+                                  "tools/list" (rpc-response body {:tools [remote-echo-tool]})
+                                  "tools/call" (do
+                                                 (swap! called inc)
+                                                 {:status 200
+                                                  :headers {"Content-Type" "text/event-stream"}
+                                                  :body (str "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n"
+                                                             "data: " (json/generate-string {:jsonrpc "2.0" :id (:id body)
+                                                                                             :result result})
+                                                             "\n\n")}))))]
+      (let [registry (mcp/register-remote-tools! (tools/create-registry) client)
+            run #(tools/execute-tool registry :remote_echo {:message "test"} {:permissions #{:mcp-call}})]
+        (is (= result (run)))
+        (is (= 1 (get-in @(:state collector) [:mcp :errors])))
+        (is (false? (:healthy (tools/health-check (tools/get-tool registry :remote_echo)))))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"catalog changed" (run)))
+        (is (= 1 @called))))))

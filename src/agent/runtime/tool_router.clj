@@ -1,7 +1,8 @@
 (ns agent.runtime.tool-router
   "Small-model tool schema reducer."
   (:require
-   [clojure.set]
+   [agent.tools.bundles :as bundles]
+   [clojure.set :as set]
    [clojure.string :as str]))
 
 (def ^:private respond-tool
@@ -21,6 +22,11 @@
    :sensitive false})
 
 (def ^:private all-categories #{:respond :read :write :run :search :web :plan :messaging})
+
+(def ^:private discovery-companions #{:respond :return_result :tool_result_read :tool_search})
+
+(def ^:private default-core-tools
+  (into (set/union bundles/coding-tools bundles/read-only-tools) (keys bundles/legacy-aliases)))
 
 (defn- tool-name [tool]
   (keyword (:name tool)))
@@ -78,20 +84,31 @@
       categories)))
 
 (defn route-tools
-  [{:keys [tools profile messages]}]
-  (let [tools* (cond-> (vec (or tools []))
-                 (:respond-tool? profile) (conj respond-tool))
+  [{:keys [tools profile messages active-tools]}]
+  (let [discovery? (:tool-discovery? profile)
+        tools* (cond-> (vec (or tools []))
+                 (:respond-tool? profile) (conj respond-tool)
+                 (not discovery?) (->> (remove #(= :tool_search (tool-name %))) vec))
         categories (set (or (:tool-categories profile)
                             (when (:tool-routing? profile)
                               (infer-categories messages))
                             all-categories))
-	        selected (if (:tool-routing? profile)
-	                   (filterv (fn [tool]
-	                              (or (contains? #{:respond :return_result} (tool-name tool))
-	                                  (seq (clojure.set/intersection categories
-	                                                                 (classify-tool tool)))))
-	                            tools*)
-                   tools*)]
-    {:tools selected
-     :allowed-tools (set (map tool-name selected))
-     :categories categories}))
+        enabled-tools (into discovery-companions
+                            (map keyword)
+                            (concat (get profile :core-tools default-core-tools) active-tools))
+        selected (cond
+                   discovery?
+                   (filterv #(contains? enabled-tools (tool-name %)) tools*)
+
+                   (:tool-routing? profile)
+                   (filterv (fn [tool]
+                              (or (contains? #{:respond :return_result} (tool-name tool))
+                                  (seq (set/intersection categories (classify-tool tool)))))
+                            tools*)
+
+                   :else tools*)]
+    (cond-> {:tools selected
+             :allowed-tools (set (map tool-name selected))
+             :categories categories}
+      discovery? (assoc :discoverable-tools
+                        (filterv #(not (contains? enabled-tools (tool-name %))) tools*)))))

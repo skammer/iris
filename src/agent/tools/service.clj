@@ -13,6 +13,7 @@
    [agent.tools.approvals :as tool-approvals]
    [agent.tools.bundles :as bundles]
    [agent.tools.common.cron :as cron-tool]
+   [agent.tools.common.discovery :as discovery]
    [agent.tools.common.fs :as fs-tool]
    [agent.tools.common.homeassistant :as homeassistant-tool]
    [agent.tools.common.http :as http-tool]
@@ -254,6 +255,9 @@
                                                    :result result}}))
                                      hook)})]
      (cond-> registry
+       true
+       (tools/register-tool (discovery/create-search-tool))
+
        data-dir
        (tools/register-tool (tool-results/create-read-tool data-dir))
 

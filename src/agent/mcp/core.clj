@@ -9,10 +9,14 @@
    [clj-http.client :as http]
    [clojure.string :as str])
   (:import
+   (java.io BufferedReader InputStream InputStreamReader Reader StringReader)
    (java.net URI)
+   (java.nio.charset StandardCharsets)
    (java.util UUID)))
 
 (def default-protocol-version "2025-06-18")
+(def ^:private max-catalog-pages 100)
+(def ^:private max-catalog-tools 2048)
 
 (defn- random-id [] (str (UUID/randomUUID)))
 
@@ -48,6 +52,7 @@
    :capabilities capabilities
    :timeout-ms timeout-ms
    :session-id nil
+   :catalog-revision (atom 0)
    :telemetry telemetry})
 
 (defn- header-value [response header-name]
@@ -66,6 +71,7 @@
                   "Mcp-Method" (:method request)}
                  (:headers client))
     (:session-id client) (assoc "Mcp-Session-Id" (:session-id client))
+    (:negotiated-protocol-version client) (assoc "Mcp-Protocol-Version" (:negotiated-protocol-version client))
     (mcp-name request) (assoc "Mcp-Name" (str (mcp-name request)))))
 
 (defn json-rpc-request
@@ -82,51 +88,78 @@
            :method method}
     (some? params) (assoc :params params)))
 
-(defn- parse-json-body [body]
+(defn- invalid-response! [request reason details]
+  (throw (tools/tool-error :mcp-invalid-response reason
+                           (assoc details :method (:method request) :request-id (:id request)))))
+
+(defn- response-reader ^BufferedReader [body]
   (cond
-    (nil? body) nil
-    (map? body) body
-    (string? body) (when-not (str/blank? body)
-                     (json/parse-string body true))
-    :else body))
+    (instance? BufferedReader body) body
+    (instance? Reader body) (BufferedReader. body)
+    (instance? InputStream body) (BufferedReader. (InputStreamReader. body StandardCharsets/UTF_8))
+    (string? body) (BufferedReader. (StringReader. body))))
 
-(defn- sse-data-events [body]
-  (let [lines (str/split-lines (or body ""))
-        [events current] (reduce (fn [[events current] line]
-                                   (cond
-                                     (str/blank? line)
-                                     [(cond-> events (seq current) (conj current)) []]
+(defn- catalog-notification! [client body]
+  (when (and (= "2.0" (:jsonrpc body))
+             (= "notifications/tools/list_changed" (:method body))
+             (not (contains? body :id)))
+    (when-let [revision (:catalog-revision client)]
+      (swap! revision inc))))
 
-                                     (str/starts-with? line "data:")
-                                     [events (conj current (str/trim (subs line 5)))]
+(defn- response-id? [request body]
+  (and (map? body) (not (contains? body :method))
+       (= (:id request) (:id body))
+       (or (contains? body :id) (not (contains? request :id)))))
 
-                                     :else [events current]))
-                                 [[] []]
-                                 lines)]
-    (cond-> events (seq current) (conj current))))
+(defn- parse-sse-response [client request ^BufferedReader reader]
+  (loop [data []]
+    (let [line (.readLine reader)]
+      (cond
+        (or (nil? line) (empty? line))
+        (let [body (when (seq data) (json/parse-string (str/join "\n" data) true))]
+          (catalog-notification! client body)
+          (if (response-id? request body)
+            body
+            (when (some? line) (recur []))))
 
-(defn- parse-response-body [response]
+        (str/starts-with? line "data:")
+        (recur (conj data (str/replace-first (subs line 5) #"^ " "")))
+
+        :else (recur data)))))
+
+(defn- parse-response-body [client request response reader]
   (let [content-type (or (header-value response "Content-Type") "")]
-    (if (str/includes? (str/lower-case content-type) "text/event-stream")
-      (when-let [event (first (sse-data-events (:body response)))]
-        (parse-json-body (str/join "\n" event)))
-      (parse-json-body (:body response)))))
+    (try
+      (cond
+        (and reader (str/includes? (str/lower-case content-type) "text/event-stream"))
+        (parse-sse-response client request reader)
 
-(defn- response->result! [request response]
-  (when-not (<= 200 (:status response 0) 299)
-    (throw (ex-info "MCP HTTP request failed"
-                    {:type :mcp-http-error
-                     :status (:status response)
-                     :method (:method request)
-                     :body (:body response)})))
-  (when-not (= 202 (:status response))
-    (let [body (parse-response-body response)]
-      (when-let [error (:error body)]
-        (throw (ex-info (or (:message error) "MCP JSON-RPC error")
-                        {:type :mcp-json-rpc-error
-                         :method (:method request)
-                         :error error})))
-      (:result body))))
+        reader (json/parse-stream reader true)
+
+        (map? (:body response)) (:body response))
+      (catch com.fasterxml.jackson.core.JsonProcessingException e
+        (invalid-response! request "MCP response contains invalid JSON" {:cause (.getMessage e)})))))
+
+(defn- response->result! [client request response]
+  (with-open [reader (response-reader (:body response))]
+    (when-not (<= 200 (:status response 0) 299)
+      (let [prefix (char-array 8192)
+            n (if reader (.read reader prefix) -1)]
+        (throw (tools/tool-error :mcp-http-error "MCP HTTP request failed"
+                                 {:status (:status response)
+                                  :method (:method request)
+                                  :body (when (pos? n) (String. prefix 0 n))}))))
+    (let [body (when-not (= 202 (:status response)) (parse-response-body client request response reader))]
+      (when (or body (contains? request :id))
+        (when-not (response-id? request body)
+          (invalid-response! request "MCP response ID does not match the request" {:response-id (:id body)}))
+        (when-not (and (= "2.0" (:jsonrpc body))
+                       (not= (contains? body :result) (contains? body :error)))
+          (invalid-response! request "MCP response must contain one result or error" {}))
+        (when-let [error (:error body)]
+          (throw (tools/tool-error :mcp-json-rpc-error (or (:message error) "MCP JSON-RPC error")
+                                   {:method (:method request) :error error})))
+        (:result body)))))
 
 (defn- post-request! [client request]
   (http/post (:endpoint-url client)
@@ -135,7 +168,7 @@
               :socket-timeout (:timeout-ms client)
               :connection-timeout (:timeout-ms client)
               :throw-exceptions false
-              :as :text}))
+              :as :stream}))
 
 (defn- with-mcp-telemetry [client request f]
   (let [start-ns (System/nanoTime)
@@ -148,7 +181,7 @@
                           attrs)))]
     (try
       (let [result (f)]
-        (record! {:success? true})
+        (record! {:success? (not (and (= "tools/call" (:method request)) (true? (:isError result))))})
         result)
       (catch Exception e
         (record! {:success? false :error e})
@@ -157,7 +190,7 @@
 (defn rpc!
   [client request]
   (with-mcp-telemetry client request
-    #(response->result! request (post-request! client request))))
+    #(response->result! client request (post-request! client request))))
 
 (defn initialize!
   [client]
@@ -169,10 +202,11 @@
         [response result] (with-mcp-telemetry client request
                             (fn []
                               (let [response (post-request! client request)]
-                                [response (response->result! request response)])))
+                                [response (response->result! client request response)])))
         client* (assoc client
                        :server-info (:serverInfo result)
                        :server-capabilities (:capabilities result)
+                       :negotiated-protocol-version (:protocolVersion result)
                        :session-id (header-value response "Mcp-Session-Id"))]
     (try
       (rpc! client* (json-rpc-notification "notifications/initialized" nil))
@@ -184,7 +218,26 @@
 
 (defn list-tools!
   [client]
-  (vec (:tools (rpc! client (json-rpc-request "tools/list" {})))))
+  (loop [cursor nil seen #{} catalog [] pages 0]
+    (let [request (json-rpc-request "tools/list" (cond-> {} cursor (assoc :cursor cursor)))]
+      (when (>= pages max-catalog-pages)
+        (throw (tools/tool-error :mcp-catalog-limit "MCP tool catalog exceeds the page limit"
+                                 {:max-pages max-catalog-pages})))
+      (let [{page :tools next-cursor :nextCursor} (rpc! client request)]
+        (when-not (and (vector? page)
+                       (every? #(and (map? %) (string? (:name %)) (not (str/blank? (:name %)))) page))
+          (invalid-response! request "MCP tools/list returned invalid entries" {}))
+        (when (> (+ (count catalog) (count page)) max-catalog-tools)
+          (throw (tools/tool-error :mcp-catalog-limit "MCP tool catalog exceeds the entry limit"
+                                   {:max-tools max-catalog-tools})))
+        (when-not (or (nil? next-cursor) (string? next-cursor))
+          (invalid-response! request "MCP tools/list returned an invalid cursor" {}))
+        (when (contains? seen next-cursor)
+          (invalid-response! request "MCP tools/list repeated a pagination cursor" {}))
+        (let [catalog* (into catalog page)]
+          (if (seq next-cursor)
+            (recur next-cursor (conj seen next-cursor) catalog* (inc pages))
+            catalog*))))))
 
 (defn call-tool!
   [client tool-name arguments]
@@ -297,20 +350,30 @@
 (defn create-remote-tool
   [client mcp-tool & opts]
   (let [description (apply mcp-tool->description mcp-tool opts)
-        remote-name (:name mcp-tool)]
+        remote-name (:name mcp-tool)
+        revision (:catalog-revision client)
+        expected-revision (or (:catalog-snapshot client) (some-> revision deref))
+        current? #(= expected-revision (some-> revision deref))]
     (tools/create-tool
      {:description description
       :execute-fn (fn [input _context]
+                    (when-not (current?)
+                      (throw (tools/tool-error :mcp-catalog-stale "MCP tool catalog changed. Reload the catalog before calling this tool."
+                                               {:remote-name remote-name})))
                     (call-tool! client remote-name input))
-      :health-fn (fn [] {:healthy true
+      :health-fn (fn [] {:healthy (current?)
                          :details {:transport (:transport client)
                                    :endpoint-url (:endpoint-url client)
                                    :remote-name remote-name}})})))
 
 (defn register-remote-tools!
   [registry client & opts]
-  (let [remote-tools (mapv #(apply create-remote-tool client % opts)
-                           (list-tools! client))
+  (let [revision (some-> (:catalog-revision client) deref)
+        catalog (list-tools! client)
+        _ (when (not= revision (some-> (:catalog-revision client) deref))
+            (throw (tools/tool-error :mcp-catalog-stale "MCP tool catalog changed during discovery" {})))
+        client* (assoc client :catalog-snapshot revision)
+        remote-tools (mapv #(apply create-remote-tool client* % opts) catalog)
         names (mapv (comp :name tools/describe) remote-tools)
         duplicate-name (first (keep (fn [[tool-name count]]
                                       (when (> count 1) tool-name))

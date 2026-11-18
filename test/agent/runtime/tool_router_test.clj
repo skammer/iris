@@ -44,3 +44,14 @@
                            :tool-routing? false}
                  :messages []})]
     (is (= #{:fs_read :fs_list :fs_write :shell :http :telegram_send_document :respond} (:allowed-tools routed)))))
+
+(deftest deferred-tools-activate-only-from-authorized-catalog
+  (let [catalog (conj tools {:name :tool_search} {:name :tool_result_read})
+        opts {:tools catalog :profile {:tool-discovery? true :core-tools [:fs_read]}}
+        initial (tool-router/route-tools opts)
+        resumed (tool-router/route-tools (assoc opts :active-tools [:http "foreign"]))]
+    (is (= #{:fs_read :tool_search :tool_result_read} (:allowed-tools initial)))
+    (is (= #{:fs_read :http :tool_search :tool_result_read} (:allowed-tools resumed)))
+    (is (contains? (set (map :name (:discoverable-tools initial))) :http))
+    (is (not (contains? (set (map :name (:discoverable-tools resumed))) :http)))
+    (is (not (contains? (:allowed-tools (tool-router/route-tools {:tools catalog})) :tool_search)))))
