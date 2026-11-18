@@ -200,3 +200,23 @@
                (mapv :id (take 3 (sqlite/branch-path store sid)))))
         (is (= ["Context summary for compacted earlier conversation:\nvalid summary" "retain"]
                (mapv :content (sqlite/current-llm-context store sid))))))))
+
+(deftest branch-edits-wait-until-request-ownership-ends
+  (with-store
+    (fn [store]
+      (let [sid (:id (sqlite/create-session! store "owned branch"))
+            older (sqlite/append-entry! store sid :message {:role "user" :content "older"})
+            latest (sqlite/append-entry! store sid :message {:role "user" :content "active"})
+            runtimes (atom {sid {:active {:request-id "running"}}})
+            system {:store store
+                    :chat-service {:manager-lock (Object.)
+                                   :accepting? (atom true)
+                                   :stopping? (atom false)
+                                   :session-runtimes runtimes}}]
+        (doseq [mutate [#(sessions/select-leaf! system sid (:id older) {:branch-summary? true})
+                        #(sessions/append-entry! system sid {:type :custom :payload {}})
+                        #(sessions/compact! system sid)]]
+          (is (= :session-busy (try (mutate) (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))
+        (is (= (:id latest) (:id (sqlite/leaf-entry store sid))))
+        (reset! runtimes {})
+        (is (= (:id older) (get-in (sessions/select-leaf! system sid (:id older) {}) [:entry :id])))))))
