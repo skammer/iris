@@ -1,7 +1,9 @@
 (ns agent.api.chat-flow-test
   (:require
-   [agent.api.test-support :refer [->TestProvider free-port http-get http-post http-post-form http-post-legacy message-text sse-data-lines started-test-system temp-db-path]]
+   [agent.api.test-support :refer [->TestProvider eventually free-port http-get http-post http-post-form http-post-legacy message-text sse-data-lines started-test-system temp-db-path]]
    [agent.api :as api]
+   [agent.chat :as chat]
+   [agent.runtime.context-pack :as context-pack]
    [cheshire.core :as json]
    [clojure.java.io :as io]
    [clojure.string :as str]
@@ -29,6 +31,42 @@
         (is (= 400 (:status (submit (dissoc request :session_id)))))
         (is (= 400 (:status (submit (-> request (dissoc :request_id) (assoc :steer true)))))))
       (finally
+        (api/stop-server! server)
+        (io/delete-file path true)))))
+
+(deftest api-steering-repacks-input-arriving-during-context-preparation
+  (let [path (temp-db-path)
+        port (free-port)
+        base-url (str "http://127.0.0.1:" port)
+        messages* (atom nil)
+        {:keys [system server]} (started-test-system path port
+                                                    #(assoc-in % [:memory :notes :extractor :enabled] false)
+                                                    (->TestProvider messages*))
+        session-id (-> (http-post (str base-url "/v1/sessions") {:title "steering"})
+                       :body (json/parse-string true) :id)
+        prepare (promise) release (promise) blocked? (atom false)
+        pack-context context-pack/pack-context
+        submit (fn [fields]
+                 (http-post (str base-url "/v1/chat/completions") (assoc fields :session_id session-id)))]
+    (try
+      (with-redefs [context-pack/pack-context (fn [input]
+                                                (when (compare-and-set! blocked? false true)
+                                                  (deliver prepare true)
+                                                  @release)
+                                                (pack-context input))]
+        (let [active (future (submit {:request_id "active" :prompt "initial prompt"}))]
+          (is (true? (deref prepare 3000 false)))
+          (let [steered (future (submit {:request_id "steering" :prompt "important adjustment" :steer true}))]
+            (is (eventually #(= 1 (:queued-count (chat/session-state system session-id)))))
+            (deliver release true)
+            (is (= 200 (:status (deref active 5000 nil))))
+            (let [response (deref steered 5000 nil)]
+              (is (= 200 (:status response)))
+              (is (= "Steering added to the active request."
+                     (-> response :body (json/parse-string true) (get-in [:choices 0 :message :content])))))
+            (is (some #(= "important adjustment" (message-text %)) @messages*)))))
+      (finally
+        (deliver release true)
         (api/stop-server! server)
         (io/delete-file path true)))))
 
