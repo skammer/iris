@@ -197,12 +197,16 @@
              (ui/session-detail-fragment system session_id)))))))
 
 (defn session-detail [system request]
-  (let [session-id (-> request :parameters :query :session_id)]
+  (let [{:keys [session_id offset sidebar client_id]} (-> request :parameters :query)]
+    (when (and (not (str/blank? client_id))
+               (= session_id (history-session system client_id)))
+      (set-history-session! system client_id nil))
     (responses/html-response 200
-                             (str (ui/sessions-fragment system session-id {:offset (-> request :parameters :query :offset)})
-                                  (ui/session-detail-fragment system session-id)
+                             (str (when-not (= "keep" sidebar)
+                                    (ui/sessions-fragment system session_id {:offset offset}))
+                                  (ui/session-detail-fragment system session_id)
                                   (ui/router-state-fragment
-                                   (ui/session-route-path system session-id))))))
+                                   (ui/session-route-path system session_id))))))
 
 (defn session-messages [system request]
   (let [query (-> request :parameters :query)
@@ -224,7 +228,8 @@
 
 (defn- transcript-changed-event? [event session-id]
   (and (= "session" (:entity-type event)) (= session-id (:entity-id event))
-       (contains? #{"agent-start" "message-end" "message.updated" "turn-queued" "user-answer-wait-settled"}
+       (contains? #{"agent-start" "message-end" "message.updated" "session.entry.appended"
+                    "turn-queued" "user-answer-wait-settled"}
                   (:event-type event))))
 
 (defn- branch-changed-event? [event session-id]
@@ -260,11 +265,19 @@
        (= session-id (:entity-id event))
        (= "session.title.updated" (:event-type event))))
 
+(defn- session-changed-since? [store session-id snapshot-id]
+  (let [current-id (sqlite/latest-event-id store)]
+    (or (< current-id snapshot-id)
+        (and (< snapshot-id current-id)
+             (seq (sqlite/list-events store {:entity-type :session :entity-id session-id
+                                             :after-id snapshot-id :limit 1}))))))
+
 (defn session-live-response
   [system request]
   (let [query (-> request :parameters :query)
         session-id (:session_id query)
         client-id (:client_id query)
+        snapshot-id (:snapshot_id query)
         broker-instance (or (:event-bus system) (:broker system))]
     (h/ensure-session-exists! system session-id)
 	    (streaming/managed-response
@@ -283,23 +296,23 @@
              ch (:channel subscription)
              heartbeat-ms 5000
              seen-drops (atom 0)
+             refresh! (fn [transcript?]
+                        (streaming/send-datastar-patch!
+                         ctx (str (ui/session-title-fragments system session-id)
+                                  (when (and transcript?
+                                             (not= session-id (history-session system client-id))
+                                             (not (owns-chat-stream? system client-id session-id)))
+                                    (ui/session-messages-fragment system session-id))
+                                  (ui/session-status-fragment system session-id))))
              resync! (fn [dropped]
                        (when (> dropped @seen-drops)
                          (reset! seen-drops dropped)
-                         (streaming/send-datastar-patch!
-                          ctx (str (ui/session-title-fragments system session-id)
-                                   (when (and (not= session-id (history-session system client-id))
-                                              (not (owns-chat-stream? system client-id session-id)))
-                                     (ui/session-messages-fragment system session-id))
-                                   (ui/session-status-fragment system session-id)))))]
-         ;; Reconnect only the live subscription, retaining the composer.
-         (when (= "true" (:resync query))
-           (streaming/send-datastar-patch!
-            ctx (str (ui/session-title-fragments system session-id)
-                     (when (and (not= session-id (history-session system client-id))
-                                (not (owns-chat-stream? system client-id session-id)))
-                       (ui/session-messages-fragment system session-id))
-                     (ui/session-status-fragment system session-id))))
+                         (refresh! true)))]
+         ;; Subscribe before checking the SSR cursor. Older events are covered by
+         ;; the snapshot check and later events are already queued in ch.
+         (when (or (= "true" (:resync query)) (some? snapshot-id))
+           (refresh! (or (= "true" (:resync query))
+                         (session-changed-since? (:store system) session-id snapshot-id))))
          ;; Coalesce token bursts into at most 20 paints/s. A fixed deadline
          ;; prevents continuous input from postponing delivery indefinitely.
          (loop [pending nil]

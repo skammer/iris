@@ -206,3 +206,46 @@
                   ui/session-detail-fragment (fn [& _] (throw (ex-info "Composer replaced" {})))]
       (handler/session-live-response system {:parameters {:query {:session_id "session" :resync "true"}}})
       (is (= ["title|messages|status"] @patches)))))
+
+(deftest initial-live-connection-checks-for-missed-session-events-after-subscribing
+  (doseq [[current-id missed-events expected] [[4 [] "title|status"]
+                                                 [5 [] "title|status"]
+                                                 [5 [{:id 5}] "title|messages|status"]
+                                                 [3 [] "title|messages|status"]]]
+    (let [system {:store :store :ui-state (ui-state/create-state)}
+          channel (async/chan)
+          subscribed? (atom false)
+          patches (atom [])]
+      (async/close! channel)
+      (with-redefs [sqlite/session-exists? (constantly true)
+                    sqlite/latest-event-id (fn [_]
+                                             (is @subscribed?)
+                                             current-id)
+                    sqlite/list-events (fn [_ opts]
+                                         (is (= {:entity-type :session :entity-id "session"
+                                                 :after-id 4 :limit 1} opts))
+                                         missed-events)
+                    streaming/managed-response (fn [_ _ f] (f :ctx))
+                    streaming/subscribe! (fn [& _] (reset! subscribed? true) {:channel channel})
+                    streaming/open? (constantly true)
+                    streaming/send-datastar-patch! (fn [_ html] (swap! patches conj html) true)
+                    ui/session-title-fragments (fn [& _] "title|")
+                    ui/session-messages-fragment (fn [& _] "messages|")
+                    ui/session-status-fragment (fn [& _] "status")]
+        (handler/session-live-response system {:parameters {:query {:session_id "session" :snapshot_id 4}}})
+        (is (= [expected] @patches))))))
+
+(deftest switching-within-sidebar-page-returns-only-the-chat-and-route
+  (let [requests (atom [])]
+    (with-redefs [ui/sessions-fragment (fn [_ sid opts]
+                                        (swap! requests conj [sid opts])
+                                        "sidebar|")
+                  ui/session-detail-fragment (fn [_ _] "detail|")
+                  ui/session-route-path (fn [_ sid] (str "/chat/" sid))
+                  ui/router-state-fragment (fn [path] path)]
+      (is (= "detail|/chat/selected"
+             (:body (handler/session-detail {} {:parameters {:query {:session_id "selected" :sidebar "keep"}}}))))
+      (is (empty? @requests))
+      (is (= "sidebar|detail|/chat/selected"
+             (:body (handler/session-detail {} {:parameters {:query {:session_id "selected" :offset "50"}}}))))
+      (is (= [["selected" {:offset "50"}]] @requests)))))

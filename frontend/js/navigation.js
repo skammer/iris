@@ -6,6 +6,7 @@ const createUiClientId = () => {
 };
 
 window.irisUiClientId = window.irisUiClientId || createUiClientId();
+window.irisRouteController = new AbortController();
 
 let chatStreamController = new AbortController();
 window.irisChatStreamController = chatStreamController;
@@ -33,6 +34,14 @@ const syncRouterState = () => {
   if (!path) return;
   syncRoute(path, !routerInitialized);
   routerInitialized = true;
+  const links = [...document.querySelectorAll("#sessions-panel .session-link")];
+  const selected = links.find(link => link.dataset.route === path);
+  if (!selected) return;
+  for (const link of links) {
+    link.classList.toggle("session-link--active", link === selected);
+    if (link === selected) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
 };
 
 class IrisRouterState extends HTMLElement {
@@ -90,6 +99,8 @@ document.addEventListener("click", (event) => {
   if (route instanceof HTMLElement) {
     const path = route.dataset.route;
     if (path) {
+      window.irisRouteController.abort();
+      window.irisRouteController = new AbortController();
       syncRoute(path);
       if (route.matches(".session-link")) {
         const workspace = route.closest(".chat-workspace");

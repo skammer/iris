@@ -192,10 +192,11 @@
      join session_entries entry on entry.id = active_entries.id and entry.type = 'message'
      join messages m on m.id = cast(json_extract(entry.payload_json, '$.\"message-id\"') as integer)
                     and m.session_id = entry.session_id
+     where entry.session_id = ?
    ) ")
 
 (defn- timeline-query [session-id leaf-id sql & params]
-  (into [(str branch-timeline-sql sql) session-id leaf-id session-id] params))
+  (into [(str branch-timeline-sql sql) session-id leaf-id session-id session-id] params))
 
 (defn- row->branch-message [{:keys [payload_json session_id] :as row}]
   (let [message (row->message row)
@@ -224,10 +225,10 @@
                     join session_entries summary on summary.id = active.id and summary.type = 'compaction'
                     join active_entries cut on cut.id = json_extract(summary.payload_json, '$.\"first-kept-entry-id\"')
                     join session_entries retained on retained.id = cut.id and retained.rowid < summary.rowid
-                    where retained.parent_id is not null
+                    where summary.session_id = ? and retained.parent_id is not null
                       and json_type(summary.payload_json, '$.summary') = 'text'
                       and trim(json_extract(summary.payload_json, '$.summary')) <> '') as compacted"
-          session-id session-id)
+          session-id session-id session-id)
          identity)]
     {:leaf-id leaf-id :label label :branched? (= 1 branched) :compacted? (= 1 compacted)}))
 

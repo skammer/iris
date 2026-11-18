@@ -18,12 +18,24 @@ const repl=code=>execFileSync(process.execPath,[require.resolve('./nrepl-eval.cj
   await p.getByRole('button',{name:'Next sessions'}).click();
   await p.waitForFunction(()=>document.querySelector('.session-pagination')?.textContent.includes('51–100'));
   assert.equal(await p.locator('.session-link').count(),51);
-  await p.locator('.session-link').nth(1).click();
+  const firstOnPage = p.locator('.session-link').nth(1);
+  const firstRoute = await firstOnPage.getAttribute('data-route');
+  await firstOnPage.click();
+  await p.waitForFunction(route=>document.getElementById('router-state')?.dataset.routePath===route,firstRoute);
+  assert.equal(await p.locator('.session-link').count(),50);
   await p.waitForFunction(()=>document.querySelector('.chat-sessions-toggle')?.getAttribute('aria-expanded')==='false');
+  await p.locator('.chat-sessions-toggle').click();
+  const nextOnPage = p.locator('.session-link').nth(2);
+  const nextRoute = await nextOnPage.getAttribute('data-route');
+  const compactSwitch = p.waitForResponse(r=>r.url().includes('/ui/session-detail?')&&r.url().includes('sidebar=keep'));
+  await nextOnPage.click();
+  const compactResponse = await compactSwitch;
+  assert.doesNotMatch(await compactResponse.text(),/id="sessions-panel"/);
+  await p.waitForFunction(route=>document.querySelector('.session-link[aria-current=page]')?.dataset.route===route,nextRoute);
   await p.locator('.chat-sessions-toggle').click();
   assert.match(await p.locator('.session-pagination').textContent(),/51–100/);
   await p.evaluate(()=>document.activeElement?.blur());
-  await p.waitForResponse(r=>r.url().includes('/ui/sessions?')&&r.url().includes('offset=50'),{timeout:20000});
+  await p.waitForResponse(r=>r.url().includes('/ui/sessions?')&&r.url().includes('offset=50')&&r.url().includes(`session_id=${nextRoute.split('/').pop()}`),{timeout:20000});
   assert.match(await p.locator('.session-pagination').textContent(),/51–100/);
   const project=p.locator('#create-session-form input[name=project_id]');
   await project.fill('review-project-119');
@@ -39,7 +51,7 @@ const repl=code=>execFileSync(process.execPath,[require.resolve('./nrepl-eval.cj
   assert.match(await p.locator('.session-pagination').textContent(),/51–100/);
   await p.screenshot({path:'target/ui-review/session-pages-390.png'});
   assert.deepEqual(errors,[]);
-  console.log('50-row pages; selected row; 15s refresh; prefix autocomplete; title update preserves draft and page: passed.');
+  console.log('50-row pages; in-page switch without sidebar replacement; selected row; 15s refresh; project autocomplete; title update preserves draft and page: passed.');
  } finally {
   repl(`(when (bound? #'review-page-sessions) (doseq [session review-page-sessions] (agent.persistence.sqlite.common/with-connection review-store #(agent.persistence.sqlite.common/execute! % ["delete from sessions where id = ?" (:id session)]))))`);
   await b.close();

@@ -48,19 +48,25 @@
                                                                     :offset (if (= kind active-kind) offset 0)})]))
          page-sessions (get sessions-by-kind active-kind)
          active-id (or (:id selected-session) (some-> page-sessions first :id))
-         sessions (if (and selected-session (not-any? #(= active-id (:id %)) page-sessions))
+         pinned? (and selected-session (not-any? #(= active-id (:id %)) page-sessions))
+         sessions (if pinned?
                     (cons selected-session page-sessions)
                     page-sessions)
-         page-url (fn [offset*]
-                    (str "/ui/sessions?session_id=" (ui-render/url-encode active-id) "&offset=" offset*))]
+         page-request (fn [offset*]
+                        (str "@get('/ui/sessions?offset=" offset* "&session_id=' + encodeURIComponent("
+                             "document.getElementById('session-detail-panel')?.dataset.sessionId || ''), "
+                             "{requestCancellation: window.irisRouteController})"))
+         switch-request (fn [id offset* keep-sidebar?]
+                          (str "@get('/ui/session-detail?session_id=" (ui-render/url-encode id)
+                               "&offset=" offset*
+                               (when keep-sidebar? "&sidebar=keep")
+                               "&client_id=' + window.irisUiClientId, {requestCancellation: window.irisRouteController})"))]
      (ui-render/render
       [:aside#sessions-panel.panel.sessions-sidebar
        {"data-on-interval__duration.15s"
-        (str "document.hidden || el.contains(document.activeElement) || @get('/ui/sessions"
-             (when active-id
-               (str "?session_id=" (ui-render/url-encode active-id)))
-             (when (pos? offset) (str "&offset=" offset))
-             "')")}
+        (str "document.hidden || el.contains(document.activeElement) || "
+             "window.location.pathname !== document.getElementById('router-state')?.dataset.routePath || "
+             (page-request offset))}
        ;; datastar-fetch events are dispatched on document for EVERY fetch on
        ;; the page; evt.detail.el identifies the initiator. Guarding on it is
        ;; the only way a reset doesn't fire for unrelated polls and patches.
@@ -97,8 +103,7 @@
              :disabled (nil? target-id)
              "data-route" (when target-id
                             (ui-routes/route-path {:tab :chat :session-id target-id}))
-             "data-on:click" (when target-id
-                               (str "@get('/ui/session-detail?session_id=" target-id "')"))}
+             "data-on:click" (when target-id (switch-request target-id 0 false))}
             [:span (str label " " (get counts kind))]])]]
        (if (seq sessions)
          [:div.session-list
@@ -109,7 +114,7 @@
               :class (when (= id active-id) "session-link--active")
               :aria-current (when (= id active-id) "page")
              "data-route" (ui-routes/route-path {:tab :chat :session-id id})
-             "data-on:click" (str "@get('/ui/session-detail?session_id=" id "&offset=" offset "')")}
+             "data-on:click" (switch-request id offset (not pinned?))}
              (session-title-node session false)
              [:div.session-meta {:title created-at}
               (str (when-let [project-id (:project-id metadata)]
@@ -123,10 +128,10 @@
        (when (> (get counts active-kind) 50)
          [:nav.session-pagination {:aria-label "Session pages"}
           [:button {:type "button" :disabled (zero? offset) :aria-label "Previous sessions"
-                    "data-on:click" (str "@get('" (page-url (max 0 (- offset 50))) "')")} "←"]
+                    "data-on:click" (page-request (max 0 (- offset 50)))} "←"]
           [:span (str (inc offset) "–" (+ offset (count page-sessions)) " / " (get counts active-kind))]
           [:button {:type "button" :disabled (>= (+ offset 50) (get counts active-kind)) :aria-label "Next sessions"
-                    "data-on:click" (str "@get('" (page-url (+ offset 50)) "')")} "→"]])]))))
+                    "data-on:click" (page-request (+ offset 50))} "→"]])]))))
 
 (defn- session-target [system session-id]
   (let [store (:store system)]
@@ -163,6 +168,13 @@
 
 (declare session-messages-fragment)
 
+(defn- session-live-request [session-id initial?]
+  (str "@get('/ui/session/live?session_id=" (ui-render/url-encode session-id)
+       (if initial? "&snapshot_id=' + el.dataset.snapshotId + '" "&resync=true")
+       "&client_id=' + window.irisUiClientId, "
+       "{requestCancellation: window.irisChatStreamController, openWhenHidden: true, "
+       "retry: 'always', retryMaxCount: 10, retryMaxWaitMs: 10000})"))
+
 (defn session-detail-fragment [system session-id]
   (let [session (session-target system session-id)]
     (ui-render/render
@@ -170,14 +182,14 @@
        [:section#session-detail-panel.panel
         [:h2 "Transcript"]
         [:div.empty "Create session to start chatting."]]
-       (let [state (chat/session-state system (:id session))
+       (let [snapshot-id (sqlite/latest-event-id (:store system))
+             state (chat/session-state system (:id session))
              [stop-node status-node] (chat-status-nodes state)]
          [:agent-chat-panel#session-detail-panel.panel
           {:data-session-id (:id session)
-           "data-init" (str "@get('/ui/session/live?session_id=" (:id session)
-                            "&resync=true&client_id=' + window.irisUiClientId, {requestCancellation: window.irisChatStreamController, openWhenHidden: true, retry: 'always', retryMaxCount: 10, retryMaxWaitMs: 10000})")
-           "data-on:iris-reconnect" (str "@get('/ui/session/live?session_id=" (:id session)
-                                         "&resync=true&client_id=' + window.irisUiClientId, {requestCancellation: window.irisChatStreamController, openWhenHidden: true, retry: 'always', retryMaxCount: 10, retryMaxWaitMs: 10000})")}
+           :data-snapshot-id snapshot-id
+           "data-init" (session-live-request (:id session) true)
+           "data-on:iris-reconnect" (session-live-request (:id session) false)}
           [:div.chat-titlebar
            (session-title-node session true)
            [:form.session-project-form

@@ -83,7 +83,15 @@
    [:resync {:optional true} :string]
    [:session_id schemas/NonBlankString]
    [:client_id {:optional true} :string]
-   [:offset {:optional true} :string]])
+   [:offset {:optional true} :string]
+   [:sidebar {:optional true} [:enum "keep"]]])
+
+(def ^:private session-live-query
+  [:map
+   [:resync {:optional true} :string]
+   [:snapshot_id {:optional true} :int]
+   [:session_id schemas/NonBlankString]
+   [:client_id {:optional true} :string]])
 
 (def ^:private session-messages-query
   [:map
@@ -129,7 +137,7 @@
    ["/ui/session-messages" {:get {:handler/id :ui-session-messages
                                   :parameters {:query session-messages-query}}}]
    ["/ui/session/live" {:get {:handler/id :ui-session-live
-                              :parameters {:query session-id-query}}}]
+                              :parameters {:query session-live-query}}}]
    ["/ui/chat" {:post {:handler/id :ui-chat}}]
    ["/ui/chat/cancel-question" {:post {:handler/id :ui-chat-cancel-question}}]
    ["/ui/chat/tool-detail" {:get {:handler/id :ui-chat-tool-detail

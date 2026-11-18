@@ -106,10 +106,9 @@
       (let [_first-session (sqlite/create-session! store "first")
             selected-session (sqlite/create-session! store "selected")
             html (ui/sessions-fragment {:store store} (:id selected-session))]
-        (is (str/includes? html
-                           (str "@get(&apos;/ui/sessions?session_id="
-                                (:id selected-session)
-                                "&apos;)")))
+        (is (str/includes? html "/ui/sessions?offset=0&amp;session_id="))
+        (is (str/includes? html "dataset.sessionId"))
+        (is (str/includes? html "&amp;sidebar=keep"))
         (is (str/includes? html "session-link--active"))
         (is (str/includes? html "aria-current=\"page\""))
         (is (str/includes? html "selected")))
@@ -137,8 +136,7 @@
           (is (str/includes? cron-html "session-kind-tab--active"))
           (is (str/includes? cron-html
                              (str "/ui/session-detail?session_id=" (:id chat-session))))
-          (is (str/includes? cron-html
-                             (str "/ui/sessions?session_id=" (:id cron-session))))))
+          (is (str/includes? cron-html "/ui/sessions?offset=0&amp;session_id="))))
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))

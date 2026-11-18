@@ -103,17 +103,30 @@
 (defn active-tool-detail-messages [system session-id message-id call-id]
   (session-store/active-tool-detail-messages (:store system) session-id message-id call-id))
 
+(defn- notify-session-mutation! [system session-id event-type payload]
+  (when (:event-sink system)
+    (try
+      (events/log-event! system {:event-type event-type
+                                 :entity-type :session
+                                 :entity-id session-id
+                                 :payload payload})
+      (catch Exception ex
+        (logging/log-error! :session/mutation-event-failed ex {:session-id session-id
+                                                              :event-type event-type})))))
+
 (defn append-entry!
   [system session-id {:keys [id parent-id type payload select-leaf?]}]
   (chat-service/with-session-mutation!
    system session-id
-   #(sqlite/append-entry! (:store system)
-                           session-id
-                           {:id id
-                            :parent-id parent-id
-                            :type type
-                            :payload (or payload {})
-                            :select-leaf? (not (false? select-leaf?))})))
+   (fn []
+     (let [entry (sqlite/append-entry! (:store system) session-id
+                                       {:id id
+                                        :parent-id parent-id
+                                        :type type
+                                        :payload (or payload {})
+                                        :select-leaf? (not (false? select-leaf?))})]
+       (notify-session-mutation! system session-id :session.entry.appended {:entry-id (:id entry)})
+       entry))))
 
 (defn list-entries
   [system session-id]
@@ -128,14 +141,7 @@
   (sqlite/session-tree (:store system) session-id))
 
 (defn- notify-branch-changed! [system session-id leaf-id]
-  (when (:event-sink system)
-    (try
-      (events/log-event! system {:event-type :session.branch.changed
-                                 :entity-type :session
-                                 :entity-id session-id
-                                 :payload {:leaf-id leaf-id}})
-      (catch Exception ex
-        (logging/log-error! :session/branch-event-failed ex {:session-id session-id})))))
+  (notify-session-mutation! system session-id :session.branch.changed {:leaf-id leaf-id}))
 
 (defn select-leaf!
   [system session-id entry-id {:keys [branch-summary?]}]

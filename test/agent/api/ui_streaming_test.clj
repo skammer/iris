@@ -1,6 +1,6 @@
 (ns agent.api.ui-streaming-test
   (:require
-   [agent.api.test-support :refer [free-port http-post http-post-form http-post-multipart started-test-system temp-db-path]]
+   [agent.api.test-support :refer [free-port http-get http-post http-post-form http-post-multipart started-test-system temp-db-path]]
    [agent.api :as api]
    [agent.persistence.sqlite :as sqlite]
    [agent.ui :as ui]
@@ -116,3 +116,44 @@
             (.disconnect connection))
           (is (await-state #(not (contains? @streams client-id))))))
       (finally (api/stop-server! server) (sqlite/close-store! (:store system)) (io/delete-file path true)))))
+
+(defn- first-live-patch [url]
+  (let [connection (.openConnection (URL. url))]
+    (.setReadTimeout connection 3000)
+    (try
+      (with-open [reader (io/reader (.getInputStream connection))]
+        (->> (line-seq reader)
+             (drop-while #(not= "event: datastar-patch-elements" %))
+             rest
+             (take-while (complement str/blank?))
+             (str/join "\n")))
+      (finally (.disconnect connection)))))
+
+(deftest ui-live-reuses-the-ssr-transcript-and-catches-up-after-an-entry-append
+  (let [path (temp-db-path)
+        port (free-port)
+        base-url (str "http://127.0.0.1:" port)
+        {:keys [system server]} (started-test-system path port identity)
+        sid (:id (sqlite/create-session! (:store system) "snapshot"))]
+    (try
+      (sqlite/append-message! (:store system) sid "user" "visible at initial render")
+      (let [detail (http-get (str base-url "/ui/session-detail?session_id=" sid "&sidebar=keep"))
+            snapshot (second (re-find #"data-snapshot-id=\"(\d+)\"" (:body detail)))
+            live-url (str base-url "/ui/session/live?session_id=" sid "&snapshot_id=" snapshot)]
+        (is (= 200 (:status detail)))
+        (is (some? snapshot))
+        (is (str/includes? (:body detail) "visible at initial render"))
+        (is (not (str/includes? (:body detail) "sessions-panel")))
+        (let [initial (first-live-patch live-url)]
+          (is (str/includes? initial "chat-status"))
+          (is (not (str/includes? initial "session-messages-panel"))))
+        (is (= 201 (:status (http-post (str base-url "/v1/sessions/" sid "/entries")
+                                       {:type "message"
+                                        :payload {:role "user" :content "arrived during handoff"}}))))
+        (let [catchup (first-live-patch live-url)]
+          (is (str/includes? catchup "session-messages-panel"))
+          (is (str/includes? catchup "arrived during handoff"))))
+      (finally
+        (api/stop-server! server)
+        (sqlite/close-store! (:store system))
+        (io/delete-file path true)))))
