@@ -18,6 +18,7 @@
    [agent.api.handlers.tool-approvals :as tool-approvals]
    [agent.api.handlers.tools :as tools]
    [agent.api.handlers.ui :as ui]
+   [agent.api.handlers.workflows :as workflows]
    [agent.api.helpers :as h]
    [agent.api.middleware :as middleware]
    [agent.api.responses :as responses]
@@ -127,6 +128,9 @@
    :set-session-project (fn [r] (sessions/set-project (sys) r (path-param r :session-id)))
    :list-session-messages (fn [r] (sessions/list-messages (sys) r (path-param r :session-id)))
    :get-chat-request (fn [r] (chat/request-response (sys) r (path-param r :session-id) (path-param r :request-id)))
+   :list-request-workflows (fn [r] (workflows/list-workflows (sys) (path-param r :session-id) (path-param r :request-id)))
+   :resume-request-workflow (fn [r] (workflows/resume-workflow (sys) (path-param r :session-id)
+                                                            (path-param r :request-id) (path-param r :workflow-id)))
    :append-session-entry (fn [r] (sessions/append-entry (sys) r (path-param r :session-id)))
    :list-session-entries (fn [r] (sessions/list-entries (sys) r (path-param r :session-id)))
    :session-current-path (fn [r] (sessions/current-path (sys) r (path-param r :session-id)))

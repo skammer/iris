@@ -9,7 +9,8 @@
    [agent.api.routes.root :as root]
    [agent.api.routes.sessions :as sessions]
    [agent.api.routes.tools :as tools]
-   [agent.api.routes.ui :as ui]))
+   [agent.api.routes.ui :as ui]
+   [agent.api.routes.workflows :as workflows]))
 
 (def routes
   (vec (mapcat identity
@@ -18,6 +19,7 @@
                 a2a/routes
                 sessions/routes
                 chat/routes
+                workflows/routes
                 cron/routes
                 providers/routes
                 tools/routes

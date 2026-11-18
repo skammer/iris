@@ -57,9 +57,28 @@
 (defn get-request [store request-id]
   (common/with-connection store #(get-request* % request-id)))
 
+(declare process-owner-dead?)
+
+(defn ^:no-doc recovery-owns-session?
+  ([conn session-id] (recovery-owns-session? conn session-id nil))
+  ([conn session-id except-workflow]
+   (boolean
+    (some (complement process-owner-dead?)
+          (common/select-many
+           conn
+           ["SELECT p.owner_pid,p.owner_started_at
+             FROM chat_workflows w
+             JOIN chat_workflow_phases p ON p.workflow_id=w.id AND p.phase='result'
+             JOIN chat_requests r ON r.request_id=w.request_id
+             WHERE w.session_id=? AND p.status='running' AND r.phase IN ('unknown','failed')
+               AND (? IS NULL OR w.id<>?)"
+            session-id except-workflow except-workflow] identity)))))
+
 (defn session-pending? [store session-id]
   (and (durable-store? store)
-       (common/with-connection store #(boolean (common/select-one % (session-pending-sqlvec {:session_id session-id}) identity)))))
+       (common/with-connection store
+         #(or (boolean (common/select-one % (session-pending-sqlvec {:session_id session-id}) identity))
+              (recovery-owns-session? % session-id)))))
 
 (defn verify-admission! [request session-id input-hash]
   (when-not (and (= session-id (:session-id request)) (= input-hash (:input-hash request)))
@@ -78,8 +97,27 @@
                                                 (assoc owner :session_id session-id :request_id request-id
                                                              :input_hash input-hash :now (common/now-str)))))
             request (verify-admission! (get-request* conn request-id) session-id input-hash)]
+        (when (and created? (recovery-owns-session? conn session-id))
+          (throw (ex-info "Workflow recovery owns this session" {:type :session-busy :session-id session-id})))
         (when (and created? on-admit!) (on-admit! conn))
         (assoc request :new? created?))))))
+
+(defn resume-unstarted! [store owner session-id request-id fingerprint validate!]
+  (common/with-transaction
+   store
+   (fn [conn]
+     (let [{:keys [owner_id owner_pid owner_started_at]} owner
+           resumed? (pos? (common/execute! conn ["UPDATE chat_requests SET phase='admitted', owner_id=?, owner_pid=?,
+                                                  owner_started_at=?, result_json=NULL, error=NULL, settled_at=NULL
+                                                  WHERE request_id=? AND session_id=? AND input_hash=?
+                                                  AND phase='interrupted' AND attempt_id IS NULL"
+                                                 owner_id owner_pid owner_started_at request-id session-id fingerprint]))
+           request (verify-admission! (get-request* conn request-id) session-id fingerprint)]
+       (when resumed?
+         (when (recovery-owns-session? conn session-id)
+           (throw (ex-info "Workflow recovery owns this session" {:type :session-busy :session-id session-id})))
+         (validate! conn))
+       (assoc request :new? resumed?)))))
 
 (defn activate! [store owner session-id request-id]
   (common/with-transaction
@@ -96,7 +134,7 @@
 
 (defn- settlement [{:keys [error result]}]
   (let [summary (select-keys result [:request-id :content :stop-reason :cancelled? :error? :usage
-                                    :approvals :result-submitted? :stream? :guardrail? :approval?])]
+                                    :approvals :result-submitted? :stream? :guardrail? :approval? :user-answer-wait])]
     (cond
       error {:phase :failed :error (.getMessage ^Throwable error)}
       (:cancelled? result) {:phase :cancelled :result summary}

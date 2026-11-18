@@ -161,6 +161,7 @@
                     :note-llm-provider note-provider
                     :magi-service (magi/create-service
                                    cfg {:default-provider llm-provider
+                                        :store store
                                         :tool-registry-fn #(some-> @system-ref :tool-registry)})
                     :memory-service (system-health/with-component-health health-registry :memory
                                       #(create-memory-service (:memory cfg) (:tools cfg)

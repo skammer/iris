@@ -105,7 +105,8 @@
                       (first (:results
                               (runtime-tools/execute-batch!
                                registry [call]
-                               {:permissions #{:filesystem-read}
+                               {:permissions (set (filter #{:filesystem-read}
+                                                          (get config :permissions #{:filesystem-read})))
                                 :allowed-tools allowed-tools
                                 :workspace-root (:workspace-root config)
                                 :user (str "magi:" (name role))
