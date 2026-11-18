@@ -3,8 +3,9 @@
   (:require
    [agent.channels.core :as channels]
    [agent.cron.store :as store]
-   [clojure.string :as str])
-  (:import (java.time Instant)))
+   [agent.logging :as logging]
+   [agent.persistence.sqlite.requests :as requests]
+   [clojure.string :as str]))
 
 (def policies #{:never :always :agent})
 
@@ -56,36 +57,43 @@
     (when (str/blank? content*)
       (throw (ex-info "notification content must be non-blank"
                       {:type :validation-failed :field :content})))
-    (let [saved (store/update-notification! (:store system) run-id :staged {:content content*})]
+    (let [saved (or (store/stage-notification! (:store system) run-id {:content content*})
+                    (throw (ex-info "cron notification can no longer be staged"
+                                    {:type :notification-state-conflict :run-id run-id})))]
       (emit! system :cron.notification.staged run-id {:content-chars (count content*)})
       saved)))
 
 (defn deliver! [system run-id target content]
-  (let [adapter-name (some-> (:adapter target) keyword)
-        adapter (channels/get-adapter (:channel-adapter-registry system) adapter-name)]
-    (when-not adapter
-      (throw (ex-info "notification adapter is unavailable"
-                      {:type :notification-adapter-unavailable :adapter adapter-name})))
-    (store/update-notification! (:store system) run-id :pending {:content content :target target})
-    (try
-      (channels/send-channel-message!
-       adapter
-       (channels/create-send-message content (:recipient target)
-                                     :metadata {:format :markdown :source :cron :run-id run-id}))
-      (store/update-notification! (:store system) run-id :succeeded
-                                  {:content content :target target})
-      (emit! system :cron.notification.succeeded run-id {:adapter adapter-name})
-      (catch Exception e
-        (store/update-notification! (:store system) run-id :failed
-                                    {:content content :target target :error (.getMessage e)})
-        (emit! system :cron.notification.failed run-id
-               {:adapter adapter-name :error (.getMessage e)})
-        (throw e)))))
+  (let [db (:store system)
+        adapter-name (some-> (:adapter target) keyword)
+        adapter (channels/get-adapter (:channel-adapter-registry system) adapter-name)
+        payload {:content content :target target}]
+    (if adapter
+      (let [owner (requests/new-owner)]
+        (when (store/prepare-notification! db run-id :pending (assoc payload :delivery-owner owner))
+          (let [error (try
+                        (channels/send-channel-message!
+                         adapter
+                         (channels/create-send-message content (:recipient target)
+                                                       :metadata {:format :markdown :source :cron :run-id run-id
+                                                                  :delivery-id run-id}))
+                        nil
+                        (catch Exception e e))
+                status (if error :unknown :succeeded)
+                payload (cond-> payload error (assoc :error (.getMessage ^Throwable error)))]
+            (when (store/settle-notification! db run-id (:owner_id owner) status payload)
+              (emit! system (if error :cron.notification.unknown :cron.notification.succeeded)
+                     run-id (assoc (select-keys payload [:error]) :adapter adapter-name)))
+            (when error (throw error)))))
+      (let [message "Notification adapter is unavailable"]
+        (when (store/prepare-notification! db run-id :failed (assoc payload :error message))
+          (emit! system :cron.notification.failed run-id {:adapter adapter-name :error message}))))))
 
 (defn dispatch-success! [system run output]
   (let [{:keys [policy target]} (get-in run [:snapshot :notification])
         policy* (some-> policy keyword)
-        staged (some-> (store/get-run (:store system) (:id run)) :notification :content)
+        db (:store system)
+        staged (some-> (store/get-run db (:id run)) :notification :content)
         content (case policy*
                   :always output
                   :agent staged
@@ -93,11 +101,9 @@
     (cond
       (and content target) (deliver! system (:id run) target
                                      (str "**Cron · " (get-in run [:snapshot :name]) "**\n\n" content))
-      (= :never policy*) (store/update-notification! (:store system) (:id run) :not-configured nil)
-      (= :agent policy*) (do
-                           (emit! system :cron.notification.suppressed (:id run) {:reason :not-requested})
-                           (store/update-notification! (:store system) (:id run) :suppressed nil))
-      :else (store/update-notification! (:store system) (:id run) :not-requested nil))))
+      (= :never policy*) (store/prepare-notification! db (:id run) :not-configured nil)
+      :else (when (store/prepare-notification! db (:id run) :suppressed nil)
+              (emit! system :cron.notification.suppressed (:id run) {:reason :not-requested})))))
 
 (defn dispatch-error! [system run error-message]
   (let [{:keys [target notify-on-error]} (get-in run [:snapshot :notification])]
@@ -105,8 +111,24 @@
       (deliver! system (:id run) target
                 (str "**Cron failed · " (get-in run [:snapshot :name]) "**\n\n"
                      "Run: `" (:id run) "`\n"
-                     "Time: " (Instant/now) "\n"
+                     "Time: " (or (:finished-at run) (:scheduled-for run)) "\n"
                      "Error: " error-message))
-      (do
-        (emit! system :cron.notification.suppressed (:id run) {:reason :error-notification-disabled})
-        (store/update-notification! (:store system) (:id run) :suppressed nil)))))
+      (when (store/prepare-notification! (:store system) (:id run) :suppressed nil)
+        (emit! system :cron.notification.suppressed (:id run) {:reason :error-notification-disabled})))))
+
+(defn recover-deliveries! [system limit]
+  (let [db (:store system)]
+    (doseq [{:keys [id notification]} (store/pending-notifications db)
+            :let [owner (:delivery-owner notification)]
+            :when (requests/process-owner-dead? owner)]
+      (let [message "Iris stopped during delivery. Verify the recipient before resending."]
+        (when (store/settle-notification! db id (:owner_id owner) :unknown
+                                          (assoc (dissoc notification :delivery-owner) :error message))
+          (emit! system :cron.notification.unknown id {:error message}))))
+    (doseq [run (store/ready-notifications db limit)]
+      (try
+        (if (= :succeeded (:status run))
+          (dispatch-success! system run (:output run))
+          (dispatch-error! system run (:error run)))
+        (catch Exception error
+          (logging/log-error! :agent.cron/notification-failed error {:run-id (:id run)}))))))

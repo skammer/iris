@@ -16,12 +16,12 @@
    (java.util UUID)
    (java.util.concurrent Executors ScheduledExecutorService TimeUnit)))
 
-(defrecord CronService [system-ref store config owner-id running? scheduler workers health])
+(defrecord CronService [system-ref store config owner-id running? scheduler workers delivery-scheduler health])
 
 (defn create-service [system-ref store config]
   (let [max-concurrency (long (or (:max-concurrency config) 2))]
     (->CronService system-ref store config (str (UUID/randomUUID)) (atom false)
-                   (atom nil) (atom nil)
+                   (atom nil) (atom nil) (atom nil)
                    (atom {:last-tick nil :last-error nil :next-wake nil
                           :worker-count max-concurrency}))))
 
@@ -258,23 +258,40 @@
 
 (defn start! [service]
   (when (and service (:enabled (:config service)) (compare-and-set! (:running? service) false true))
+    (runner/recover-settled-output! (:store service) (:config service))
     (store/abandon-stale! (:store service)
                           (str (.minusSeconds (now) (long (:run-timeout-seconds (:config service))))))
     (let [workers (Executors/newFixedThreadPool (int (:max-concurrency (:config service))))
-          scheduler (Executors/newSingleThreadScheduledExecutor)]
+          scheduler (Executors/newSingleThreadScheduledExecutor)
+          delivery-scheduler (Executors/newSingleThreadScheduledExecutor)
+          interval (long (:poll-interval-seconds (:config service)))]
       (reset! (:workers service) workers)
       (reset! (:scheduler service) scheduler)
+      (reset! (:delivery-scheduler service) delivery-scheduler)
       (.scheduleWithFixedDelay ^ScheduledExecutorService scheduler
-                               ^Runnable #(tick! service) 0
-                               (long (:poll-interval-seconds (:config service))) TimeUnit/SECONDS)))
+                               ^Runnable #(tick! service) 0 interval TimeUnit/SECONDS)
+      (.scheduleWithFixedDelay
+       ^ScheduledExecutorService delivery-scheduler
+       ^Runnable (fn []
+                   (when (running? service)
+                     (try
+                       (notification/recover-deliveries! (current-system service) 32)
+                       (catch Throwable error
+                         (logging/log-error! :agent.cron/delivery-recovery-failed error {})))))
+       0 interval TimeUnit/SECONDS)))
   service)
 
 (defn stop! [service]
   (when (and service (compare-and-set! (:running? service) true false))
     (some-> @(:scheduler service) .shutdownNow)
     (some-> @(:workers service) .shutdownNow)
+    (when-let [scheduler @(:delivery-scheduler service)]
+      (.shutdownNow ^ScheduledExecutorService scheduler)
+      (.awaitTermination ^ScheduledExecutorService scheduler 1 TimeUnit/SECONDS))
     (reset! (:scheduler service) nil)
     (reset! (:workers service) nil)
+    (reset! (:delivery-scheduler service) nil)
+    (runner/recover-settled-output! (:store service) (:config service))
     (store/abandon-active! (:store service) (:owner-id service)))
   service)
 

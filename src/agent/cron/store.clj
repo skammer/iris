@@ -244,9 +244,9 @@
 
 (defn mark-run-started! [store run-id]
   (let [now (db/now-str)]
-    (db/with-connection store
-      #(db/execute! % ["UPDATE cron_runs SET status='running',started_at=? WHERE id=? AND status='claimed'" now run-id]))
-    (get-run store run-id)))
+    (when (pos? (db/with-connection store
+                  #(db/execute! % ["UPDATE cron_runs SET status='running',started_at=? WHERE id=? AND status='claimed'" now run-id])))
+      (get-run store run-id))))
 
 (defn finish-run! [store run-id status {:keys [output error usage notification-status]}]
   (let [now (db/now-str)
@@ -268,11 +268,45 @@
       (throw (ex-info "cron run is not active" {:type :run-not-active :run-id run-id})))
     (get-run store run-id)))
 
-(defn update-notification! [store run-id status notification]
+(defn stage-notification! [store run-id notification]
+  (when (pos? (db/with-connection store
+                #(db/execute! % ["UPDATE cron_runs SET notification_status='staged',notification_json=?
+                                  WHERE id=? AND status='running' AND notification_status='not-requested'"
+                                 (json notification) run-id])))
+    (get-run store run-id)))
+
+(defn prepare-notification! [store run-id status notification]
+  (pos? (db/with-connection store
+          #(db/execute! % ["UPDATE cron_runs SET notification_status=?,notification_json=?
+                            WHERE id=? AND status IN ('succeeded','failed','cancelled')
+                              AND notification_status IN ('not-requested','staged')"
+                           (name status) (json notification) run-id]))))
+
+(defn settle-notification! [store run-id delivery-id status notification]
+  (pos? (db/with-connection store
+          #(db/execute! % ["UPDATE cron_runs SET notification_status=?,notification_json=?
+                            WHERE id=? AND notification_status='pending'
+                              AND json_extract(notification_json, '$.\"delivery-owner\".owner_id') IS ?"
+                           (name status) (json notification) run-id delivery-id]))))
+
+(defn pending-notifications [store]
   (db/with-connection store
-    #(db/execute! % ["UPDATE cron_runs SET notification_status=?,notification_json=? WHERE id=?"
-                     (name status) (json notification) run-id]))
-  (get-run store run-id))
+    #(mapv row->run (db/select-many % ["SELECT * FROM cron_runs WHERE notification_status='pending'"] identity))))
+
+(defn ready-notifications [store limit]
+  (db/with-connection store
+    #(mapv row->run (db/select-many % ["SELECT * FROM cron_runs WHERE status IN ('succeeded','failed','cancelled')
+                                        AND notification_status IN ('not-requested','staged') ORDER BY finished_at LIMIT ?"
+                                       (long limit)] identity))))
+
+(defn recoverable-results [store]
+  (db/with-connection store
+    #(db/select-many % ["SELECT run.*, request.result_json AS chat_result
+                        FROM cron_runs run JOIN chat_requests request
+                        ON request.request_id=run.request_id AND request.session_id=run.session_id
+                        WHERE run.status IN ('claimed','running') AND request.phase='completed'
+                          AND json_extract(request.result_json, '$.\"result-submitted?\"')=1"]
+                     (fn [row] {:run (row->run row) :result (parse-json (:chat_result row))}))))
 
 (defn abandon-active! [store owner-id]
   (let [now (db/now-str)]
