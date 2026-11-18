@@ -1,8 +1,10 @@
 (ns agent.runtime.doom-loop
   "Per-run repeated tool-call guard."
   (:require
+   [agent.mcp.result :as mcp-result]
    [agent.security :as security]
    [agent.tools.bundles :as bundles]
+   [agent.tools.core :as tools]
    [agent.tools.outcome :as outcome]
    [clojure.string :as str]))
 
@@ -52,8 +54,8 @@
     (symbol? value) [:symbol (namespace value) (name value)]
     :else value))
 
-(defn canonical-input [input]
-  (pr-str (canonical-value (if (map? input) (dissoc input :purpose "purpose") input))))
+(defn canonical-input [input mcp?]
+  (pr-str (canonical-value (tools/effect-input {:source (if mcp? :mcp :builtin)} input))))
 
 (defn normalize-tool-name [tool-name]
   (cond
@@ -62,21 +64,22 @@
     :else (str tool-name)))
 
 (defn fingerprint
-  [{:keys [tool-name input]}]
-  (security/sha256-hex (pr-str [(bundles/canonical-name (normalize-tool-name tool-name))
-                                (canonical-input input)])))
+  [{:keys [tool-name input mcp?]}]
+  (let [name (normalize-tool-name tool-name)]
+    (security/sha256-hex (pr-str [(if mcp? name (bundles/canonical-name name))
+                                 (canonical-input input mcp?)]))))
 
 (defn tool-calls
-  [step]
+  [step mcp-tool-names]
   (->> (:directives step)
        (keep (fn [directive]
                (when (= :tool-call (some-> (:type directive) keyword))
                  (let [{:keys [tool-name input]} (:payload directive)
-                       call {:tool-name (normalize-tool-name tool-name)
-                             :input input}]
+                       mcp? (contains? mcp-tool-names (keyword tool-name))
+                       call {:tool-name (normalize-tool-name tool-name) :input input :mcp? mcp?}]
                    (assoc call
                           :fingerprint (fingerprint call)
-                          :canonical-input (canonical-input input))))))))
+                          :canonical-input (canonical-input input mcp?))))))))
 
 (defn record-call
   [state config call]
@@ -91,8 +94,8 @@
      :detection :identical-call
      :call call}))
 
-(defn- step-signature [step]
-  (->> (tool-calls step)
+(defn- step-signature [calls]
+  (->> calls
        (map :fingerprint)
        sort
        vec))
@@ -109,10 +112,10 @@
                  :sequence pattern})))
           (range 1 (inc max-period)))))
 
-(defn- record-step [state config step]
+(defn- record-step [state config calls]
   (let [{:keys [sequence-threshold sequence-window-size max-sequence-length]}
         (normalize-config config)
-        signature (step-signature step)]
+        signature (step-signature calls)]
     (if (empty? signature)
       {:state state :detected? false}
       (let [recent (conj (vec (:recent-steps state)) signature)
@@ -125,55 +128,57 @@
           repeated (merge repeated))))))
 
 (defn check-step
-  [state config step]
+  [state config step mcp-tool-names]
   (if-not (enabled? config)
     {:state state :detected? false}
-    (let [call-check (reduce (fn [{:keys [state detected?] :as acc} call]
+    (let [calls (tool-calls step mcp-tool-names)
+          call-check (reduce (fn [{:keys [state detected?] :as acc} call]
                                (if detected?
                                  acc
                                  (record-call state config call)))
                              {:state state :detected? false}
-                             (tool-calls step))]
+                             calls)]
       (if (:detected? call-check)
         call-check
-        (record-step (:state call-check) config step)))))
+        (record-step (:state call-check) config calls)))))
 
 
 (defn- successful-result? [receipt]
   (let [result (:result receipt)]
     (and (contains? #{:ok :completed :succeeded} (keyword (:status receipt)))
          (contains? receipt :result)
-         (not (outcome/returned-error (:tool-name receipt) result))
-         (not (and (map? result)
-                   (or (:isError result)
-                       (:error result)
-                       (and (number? (:exit result)) (not (zero? (:exit result))))
-                       (and (number? (:status result)) (>= (:status result) 400))
-                       (contains? #{:error :failed :denied "error" "failed" "denied"}
-                                  (:status result))))))))
+         (or (mcp-result/receipt? receipt)
+             (and (not (outcome/returned-error (:tool-name receipt) result))
+                  (not (and (map? result)
+                            (or (:error result)
+                                (and (number? (:exit result)) (not (zero? (:exit result))))
+                                (and (number? (:status result)) (>= (:status result) 400))
+                                (contains? #{:error :failed :denied "error" "failed" "denied"}
+                                           (:status result))))))))))
 
-(defn- outcome-value [tool-name result]
-  (case (normalize-tool-name tool-name)
-    "http" (if (and (map? result) (contains? result :status))
-             (select-keys result [:status :body])
-             result)
-    ("shell" "bash") (if (and (map? result) (contains? result :exit))
-                       (select-keys result [:exit :stdout :stderr :stdout-truncated? :stderr-truncated?])
-                       result)
-    result))
+(defn- outcome-value [{:keys [tool-name result] :as receipt}]
+  (if (mcp-result/receipt? receipt)
+    (dissoc (mcp-result/recoverable result) :isError)
+    (case (normalize-tool-name tool-name)
+      "http" (if (and (map? result) (contains? result :status))
+               (select-keys result [:status :body])
+               result)
+      ("shell" "bash") (if (and (map? result) (contains? result :exit))
+                         (select-keys result [:exit :stdout :stderr :stdout-truncated? :stderr-truncated?])
+                         result)
+      result)))
 
 (defn observe-results
   "Credit changed successful results as progress. Never let changing error text
    or receipt telemetry reset the guard. Kernel receipts follow directive order."
-  [state step receipts]
+  [state step receipts mcp-tool-names]
   (let [observations (keep (fn [[directive receipt]]
                              (when (and (= :tool-call (some-> (:type directive) keyword))
                                         (successful-result? receipt))
-                               [(fingerprint (:payload directive))
-                                (security/sha256-hex
-                                 (pr-str (canonical-value
-                                          (outcome-value (get-in directive [:payload :tool-name])
-                                                         (:result receipt)))))]))
+                               (let [call (:payload directive)
+                                     mcp? (contains? mcp-tool-names (keyword (:tool-name call)))]
+                                 [(fingerprint (assoc call :mcp? mcp?))
+                                  (security/sha256-hex (pr-str (canonical-value (outcome-value receipt))))])))
                            (map vector (:directives step) receipts))
         changed (set (keep (fn [[key value]]
                              (when (and (contains? (:outcomes state) key)

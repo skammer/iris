@@ -51,13 +51,13 @@
 
 (defn- batch-result->receipt [result]
   (let [receipt (assoc (select-keys result [:tool-name :input :tool-call-id :result :status
-                                           :output-ref :diagnostics :error-type :reason])
+                                           :result-kind :output-ref :diagnostics :error-type :reason])
                        :directive :tool-call)]
     (if (= :ok (:status result))
       receipt
       (case (:error-type result)
         :approval-required
-        (cond-> (assoc receipt :status :approval-required)
+        (cond-> (with-meta (assoc receipt :status :approval-required) (meta result))
           (get-in result [:error-data :approval-id])
           (assoc :approval-id (get-in result [:error-data :approval-id])))
 

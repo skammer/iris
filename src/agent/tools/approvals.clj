@@ -36,6 +36,18 @@
 (defn input-hash [input]
   (security/sha256-hex (security/canonical-json input)))
 
+(defn approval-input-hash
+  "Bind an MCP approval to the current tool contract and the exact JSON arguments."
+  [description input]
+  (if-let [contract (:mcp-contract description)]
+    (security/sha256-hex (security/canonical-wire-json ["mcp-approval" contract input]))
+    (input-hash input)))
+
+(defn- matches-input? [approval input context]
+  (= (approval-input-hash context input)
+     (or (:input-hash approval)
+         (when-not (:mcp-contract context) (input-hash (:input approval))))))
+
 (defn default-expires-at
   "ISO instant when a newly minted approval expires, per
    [:tools :approvals :ttl-seconds] (default 900)."
@@ -52,11 +64,11 @@
     (.isAfter (Instant/now) (Instant/parse expires-at))))
 
 (defn create-request!
-  [store {:keys [tool-name input requested-permissions requested-by reason expires-at]}]
+  [store {:keys [tool-name input requested-permissions requested-by reason expires-at] :as request}]
   (sqlite/create-tool-approval! store
                                 {:tool-name tool-name
                                  :input input
-                                 :input-hash (input-hash input)
+                                 :input-hash (approval-input-hash request input)
                                  :requested-permissions (or requested-permissions
                                                             (granted-permissions tool-name input))
                                  :requested-by requested-by
@@ -234,7 +246,13 @@
 
 (defn request-with-magi!
   [store opts request tool-description context]
-  (let [approval (create-request! store request)]
+  (let [request* (cond-> request
+                   (:mcp-contract tool-description)
+                   (assoc :mcp-contract (:mcp-contract tool-description))
+                   (and (= :mcp (:source tool-description))
+                        (nil? (:requested-permissions request)))
+                   (assoc :requested-permissions (:required-permissions tool-description)))
+        approval (create-request! store request*)]
     (log-requested! (:event-sink opts) approval)
     (evaluate-magi-for-approval! store opts approval tool-description (:input request) context)))
 
@@ -245,9 +263,7 @@
    (and approval
         (= "approved" (:status approval))
         (= (name tool-name) (:tool-name approval))
-        (= (input-hash input)
-           (or (:input-hash approval)
-               (input-hash (:input approval))))
+        (matches-input? approval input context)
         (not (expired? (:expires-at approval)))
         (let [requested-by (:requested-by approval)
               user (:user context)]
@@ -297,9 +313,7 @@
             {:approval-id approval-id
              :expected-tool (:tool-name approval)
              :actual-tool (name tool-name)})))
-  (when-not (= (input-hash input)
-               (or (:input-hash approval)
-                   (input-hash (:input approval))))
+  (when-not (matches-input? approval input context)
     (throw (approval-invalid
             "Approval request does not match input"
             {:approval-id approval-id})))
@@ -389,7 +403,8 @@
                   (:approval-sensitive? tool))
           (let [approval-id (:approval-id context)
                 approval (when approval-id (get-request store approval-id))]
-            (if (valid-approval? approval tool-name input context)
+            (if (valid-approval? approval tool-name input
+                                 (assoc context :mcp-contract (:mcp-contract tool)))
               (if (and (:wait approval)
                        (not (identical? parked-resumption (::resumption context))))
                 (approval-block "Parked approval requires its original session checkpoint" approval-id)

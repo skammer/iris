@@ -1,8 +1,10 @@
 (ns agent.tools.common.tool-results
   "Durable, session-scoped recovery for tool output removed from model context."
-  (:require [agent.persistence.sqlite.common :as db]
+  (:require [agent.mcp.result :as mcp-result]
+            [agent.persistence.sqlite.common :as db]
             [agent.runtime.messages :as messages]
             [agent.tools.core :as tools]
+            [cheshire.core :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str])
@@ -146,11 +148,13 @@
   (if (and data-dir session-id (nil? (:output-ref receipt))
            (not= "tool_result_read" (some-> (:tool-name receipt) name)))
     (try
-      (let [text (messages/full-tool-output-content receipt)]
-        (if (> (count text) 2000)
-          (assoc receipt :output-ref (save! data-dir session-id policy (merge receipt metadata)
-                                           #(.write ^java.io.Writer % ^String text)))
-          receipt))
+      (let [raw? (messages/raw-mcp-artifact? receipt)
+            write! (if raw?
+                     #(json/generate-stream (mcp-result/recoverable (:result receipt)) %)
+                     (let [text (messages/full-tool-output-content receipt)]
+                       (when (> (count text) 2000) #(.write ^java.io.Writer % ^String text))))]
+        (cond-> receipt write!
+          (assoc :output-ref (save! data-dir session-id policy (merge receipt metadata) write!))))
       (catch Exception e
         (update receipt :diagnostics (fnil conj []) {:code (or (:type (ex-data e)) :artifact-write-failed)})))
     receipt)))

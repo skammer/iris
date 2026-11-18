@@ -237,9 +237,14 @@
          ;; {:name "github"
          ;;  :url "https://example.com/mcp"
          ;;  :headers {"Authorization" "Bearer ..."}
-         ;;  :timeout-ms 30000}
-         ;; :headers and :timeout-ms are optional. Unreachable servers are
-         ;; skipped at startup; their tools are simply not registered.
+         ;;  :timeout-ms 30000
+         ;;  :catalog-ttl-ms 60000
+         ;;  :max-response-bytes 4194304
+         ;;  :tool-policy {"get_issue" {:operation :read :bundles #{:coding :read-only} :magi? true}
+         ;;                "add_comment" {:operation :act :bundles #{:coding}}}}
+         ;; Grant :mcp-call in the relevant tool permission profiles. Tools
+         ;; without a read policy require approval. Unreachable servers can
+         ;; recover in the background after startup.
          :mcp {:enabled false
                :servers []}
          ;; Per-channel rendering of tool calls and results.

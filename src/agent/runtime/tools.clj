@@ -3,9 +3,11 @@
    and approval policy, runs tools sequentially or in parallel, and returns
    receipts/events the loop can feed back to the model."
   (:require
+   [agent.mcp.result :as mcp-result]
    [agent.runtime.calls :as calls]
    [agent.runtime.cancel :as cancel]
    [agent.runtime.events :as runtime-events]
+   [agent.runtime.messages :as messages]
    [agent.tools.core :as tools]
    [agent.tools.outcome :as outcome]
    [agent.util :as util]
@@ -41,6 +43,8 @@
              :input (:input preflight)
              :terminate? false}
       (:result data) (assoc :result (:result data))
+      (and (= :approval-required (:type data)) (get-in preflight [:description :mcp-contract]))
+      (vary-meta assoc :mcp-contract (get-in preflight [:description :mcp-contract]))
       (get-in data [:result :output-ref]) (assoc :output-ref (get-in data [:result :output-ref]))
       (or (:reason data) message)
       (assoc :reason (or (:reason data) message)))))
@@ -78,10 +82,15 @@
   {:role "tool"
    :tool-call-id (:tool-call-id result)
    :name (some-> (:tool-name result) name)
-   :content (if (= :ok (:status result))
+   :content (cond
+              (mcp-result/receipt? result) (messages/tool-output-content result)
+
+              (= :ok (:status result))
               (or (:result-text result)
                   (get-in result [:result :result-text])
                   (util/result-content (:result result)))
+
+              :else
               (or (get-in result [:result :result-text])
                   (util/result-content
                    (cond-> {:error (:error result)
@@ -179,6 +188,7 @@
         execution (assoc (:context preflight) :tool-call-id (:tool-call-id preflight))
         context* (assoc execution
                         :preflighted? true
+                        :preflight-tool (:tool preflight)
                         :record-tool-intent!
                         (when (some? (:tool-step execution))
                           (when-let [record! (:record-tool-intent! opts)]
@@ -214,7 +224,8 @@
                                   :tool-call-id (:tool-call-id preflight)
                                   :tool-name (:tool-name preflight)
                                   :input (:input preflight)
-                                  :terminate? (true? (:terminate raw-result))
+                                  :terminate? (and (not (mcp-result/wrapped? raw-result))
+                                                   (true? (:terminate raw-result)))
                                   :duration-ms (util/duration-ms start)})
                   override (when-let [after (:after-tool-call opts)]
                              (try

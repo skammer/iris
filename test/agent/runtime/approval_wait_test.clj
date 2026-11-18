@@ -1,5 +1,6 @@
 (ns agent.runtime.approval-wait-test
   (:require
+   [agent.mcp.result :as mcp-result]
    [agent.persistence.sqlite :as sqlite]
    [agent.persistence.sqlite.common :as db]
    [agent.persistence.sqlite.effects :as effects]
@@ -34,6 +35,29 @@
    :tool-name :write :input {:value "reviewed" :purpose "verify fixture"}
    :scope {:permission-profile :chat :permissions #{:filesystem-write}
            :allowed-tools #{:write} :telegram-chat-id 1234}})
+
+(defn- mcp-system [store contract execute]
+  {:store store
+   :config {:tools {:permissions {:chat #{:mcp-call}}}}
+   :tool-registry
+   (tools/register-tool
+    (tools/create-registry {:approval-check (approvals/create-policy-hook {:store store})})
+    (tools/create-tool
+     {:description (assoc (tools/create-tool-description
+                          :remote_mutate "Change an external fixture" :source :mcp
+                          :source-details {:bundles #{:coding}} :operation :act
+                          :sensitive true :required-permissions #{:mcp-call}
+                          :input-schema [:map-of :any :any])
+                          :mcp-contract contract)
+      :coerce-fn identity
+      :execute-fn execute}))})
+
+(defn- mcp-call [session-id]
+  (-> (parked-call session-id)
+      (assoc :tool-name :remote_mutate :mcp-contract "original-target"
+             :input {:config/path nil :purpose "required argument"})
+      (assoc :scope {:permission-profile :chat :permissions #{:mcp-call} :tool-bundle :coding
+                     :allowed-tools #{:remote_mutate}})))
 
 (defn- checkpoint! [store session-id]
   (sqlite/append-message! store session-id "assistant" "Tool approval required."
@@ -127,6 +151,52 @@
           (is (= :unknown (:phase (waits/public-state store approval-id))))
           (is (= :claim-conflict (error-type #(waits/resume! system approval-id))))
           (is (= 1 @calls))
+          (finally (sqlite/close-store! store)))))))
+
+(deftest mcp-checkpoint-binds-the-exact-input-target-and-bundle
+  (with-db
+    (fn [path]
+      (let [store (sqlite/create-store {:path path})
+            calls (atom [])
+            session-id (:id (sqlite/create-session! store "remote checkpoint"))
+            execute (fn [input context]
+                      (swap! calls conj [input (keyword (:tool-bundle context))])
+                      (mcp-result/wrap {:content [{:type "text" :text "finished"}]}))
+            system (mcp-system store "original-target" execute)
+            changed (mcp-system store "different-target" execute)
+            call (mcp-call session-id)]
+        (try
+          (is (= :approval-invalid (error-type #(waits/park! changed call))))
+          (let [approval-id (:id (waits/park! system call))]
+            (checkpoint! store session-id)
+            (approvals/approve! store approval-id "operator" nil)
+            (is (= :approval-invalid (error-type #(waits/resume! changed approval-id))))
+            (doseq [input [(assoc (:input call) :purpose "different")
+                           (dissoc (:input call) :config/path)
+                           {:path nil :purpose "required argument"}]]
+              (is (= :approval-invalid (error-type #(waits/resume! system approval-id {:input input})))))
+            (is (empty? @calls))
+            (is (= :succeeded (get-in (waits/resume! system approval-id) [:execution :phase])))
+            (is (= [[(:input call) :coding]] @calls)))
+          (finally (sqlite/close-store! store)))))))
+
+(deftest post-dispatch-mcp-failure-settles-as-unknown
+  (with-db
+    (fn [path]
+      (let [store (sqlite/create-store {:path path})
+            session-id (:id (sqlite/create-session! store "uncertain remote checkpoint"))
+            system (mcp-system store "original-target"
+                               (fn [_ _]
+                                 (throw (tools/tool-error :mcp-invalid-response "Result was invalid"
+                                                          {:effect-outcome :unknown}))))
+            approval-id (:id (waits/park! system (mcp-call session-id)))]
+        (try
+          (checkpoint! store session-id)
+          (approvals/approve! store approval-id "operator" nil)
+          (is (= :mcp-invalid-response (error-type #(waits/resume! system approval-id))))
+          (is (= :unknown (:phase (waits/public-state store approval-id))))
+          (is (= "unknown" (:phase (first (effects/list-for-request store session-id "req-1")))))
+          (is (= :claim-conflict (error-type #(waits/resume! system approval-id))))
           (finally (sqlite/close-store! store)))))))
 
 (deftest expiry-is-rechecked-before-claim

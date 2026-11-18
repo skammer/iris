@@ -1,10 +1,12 @@
 (ns agent.runtime.tool-results-test
   (:require [agent.chat.history :as history]
+            [agent.mcp.result :as mcp-result]
             [agent.persistence.sqlite :as sqlite]
             [agent.runtime.messages :as messages]
             [agent.runtime.context-pack :as pack]
             [agent.runtime.schema :as schema]
             [agent.tools.common.tool-results :as results]
+            [agent.tools.outcome :as outcome]
             [cheshire.core :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -17,8 +19,32 @@
          (finally (doseq [file (reverse (file-seq dir))] (io/delete-file file true))))))
 
 (defn- receipt [text]
-  {:status :ok :tool-name :inventory_list
-   :result {:content [{:type "text" :text text}]}})
+  (assoc (outcome/result-fields
+          :inventory_list (mcp-result/wrap {:content [{:type "text" :text text}]}))
+         :tool-name :inventory_list))
+
+(deftest unsupported-mcp-media-are-recoverable-in-the-raw-artifact
+  (with-dir
+    (fn [dir]
+      (let [audio {:type "audio" :mimeType "audio/wav" :data "c291bmQ="}
+            resource {:type "resource" :resource {:uri "private://report" :text "viewable"}}
+            value {:content [(assoc audio :_meta {:secret "block"})
+                             (assoc-in resource [:resource :_meta] {:secret "resource"})]
+                   :structuredContent {:items [1 2] :_meta "application data"}
+                   :_meta {:secret "result"}}
+            receipt (assoc (outcome/result-fields :inventory_list (mcp-result/wrap value))
+                           :tool-name :inventory_list)
+            saved (results/preserve! dir "session-a" receipt)
+            id (:output-ref saved)
+            output (messages/tool-output-content saved)
+            page (results/read-result dir "session-a" {:result_id id})]
+        (is (str/includes? output "MCP audio omitted"))
+        (is (str/includes? output id))
+        (is (not (str/includes? output "c291bmQ=")))
+        (is (= value (:result saved)))
+        (is (= {:content [audio resource] :structuredContent (:structuredContent value)}
+               (json/parse-string (:content page) true)))
+        (is (:eof page))))))
 
 (deftest ordinary-json-is-complete-and-recoverable-after-compaction
   (with-dir

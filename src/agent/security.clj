@@ -1,7 +1,8 @@
 (ns agent.security
   "Small security/integrity primitives shared across API and control-plane code."
   (:require
-   [cheshire.core :as json])
+   [cheshire.core :as json]
+   [clojure.walk :as walk])
   (:import
    (java.security MessageDigest)))
 
@@ -40,3 +41,9 @@
    map values dropped. Not a wire format — do not parse this back."
   [value]
   (json/generate-string (canonical-value value)))
+
+(defn canonical-wire-json
+  "Canonical JSON for a wire contract, preserving member spelling and nulls."
+  [value]
+  (let [wire (json/parse-string (json/generate-string value))]
+    (json/generate-string (walk/postwalk #(if (map? %) (into (sorted-map) %) %) wire))))

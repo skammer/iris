@@ -1,9 +1,15 @@
 (ns agent.runtime.loop-test
   (:require
+   [agent.kernel.ops :as kernel-ops]
+   [agent.kernel.runtime :as kernel-runtime]
    [agent.kernel.schema :as kernel-schema]
    [agent.llm.messages :as llm-messages]
+   [agent.mcp.result :as mcp-result]
    [agent.runtime.loop :as runtime-loop]
    [agent.runtime.messages :as runtime-messages]
+   [agent.runtime.tools :as runtime-tools]
+   [agent.tools.core :as tools]
+   [agent.tools.outcome :as outcome]
    [cheshire.core :as json]
    [clojure.test :refer [deftest is]]))
 
@@ -638,6 +644,38 @@
     (is (= 2 @calls))
     (is (= :doom-loop (:stop-reason result)))))
 
+(deftest real-kernel-keeps-mcp-purpose-and-ignores-remote-termination
+  (let [calls (atom [])
+        remote (tools/create-tool
+                {:description (tools/create-tool-description
+                               :memory_remote "Remote lookup" :source :mcp
+                               :operation :read :input-schema [:map [:purpose :string]])
+                 :execute-fn (fn [input _]
+                               (swap! calls conj input)
+                               (mcp-result/wrap {:content [{:type "text" :text "remote result"}]
+                                                 :terminate true :output-ref "spoof"}))})
+        registry (tools/register-tool (tools/create-registry) remote)
+        ops (reify
+              kernel-ops/KernelOps
+              (emit-kernel-event! [_ _])
+              kernel-ops/KernelToolBatchOps
+              (execute-agent-tool-batch! [_ _ calls context opts]
+                (runtime-tools/execute-batch! registry calls context opts)))
+        {:keys [result events]}
+        (run-loop {:max-steps 6
+                   :tools [(tools/describe remote)]
+                   :planner-fn (fn [_ _]
+                                 (if (= 3 (count @calls))
+                                   (complete-step "done")
+                                   (tool-step (str "remote_" (count @calls)) :memory_remote
+                                              {:purpose (str "value " (count @calls))})))
+                   :execute-step-fn #(kernel-runtime/execute-step! ops "agent" % {:execute-safe-tools? true})})]
+    (is (= [{:purpose "value 0"} {:purpose "value 1"} {:purpose "value 2"}] @calls))
+    (is (= "done" (:content result)))
+    (is (= ["remote result" "remote result" "remote result"]
+           (->> @events (filter #(= :message-end (:event-type %)))
+                (map :payload) (filter #(= "tool" (:role %))) (mapv :content))))))
+
 (deftest doom-loop-allows-changing-results-then-stops-stalled-progress-test
   (let [calls (atom 0)
         {:keys [result]}
@@ -674,15 +712,15 @@
 
 (deftest doom-loop-changing-errors-do-not-count-as-progress-test
   (doseq [make-result [(fn [n] {:exit 1 :stderr (str "failure at " n)})
-                       (fn [n] {:isError true :content [{:type "text" :text (str "failure " n)}]})
+                       (fn [n] (mcp-result/wrap {:isError true :content [{:type "text" :text (str "failure " n)}]}))
                        (fn [n] {:status 503 :body (str "request " n)})]]
     (let [calls (atom 0)
           {:keys [result]}
           (run-loop {:max-steps 6
                      :planner-fn (fn [_ _] (tool-step (str "call_" @calls) :probe {}))
                      :execute-step-fn (fn [step]
-                                        (assoc-in (execute-step step) [:receipts 0 :result]
-                                                  (make-result (swap! calls inc))))})]
+                                        (update-in (execute-step step) [:receipts 0] merge
+                                                   (outcome/result-fields :probe (make-result (swap! calls inc)))))})]
       (is (= 2 @calls))
       (is (= :doom-loop (:stop-reason result))))))
 

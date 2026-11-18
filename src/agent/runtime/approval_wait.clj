@@ -11,8 +11,14 @@
    [agent.tools.outcome :as outcome]
    [clojure.set :as set]))
 
-(defn- effect-hash [input]
-  (approvals/input-hash (dissoc input :purpose "purpose")))
+(defn- effect-hash [description input]
+  (approvals/approval-input-hash description (tools/effect-input description input)))
+
+(defn- verify-contract! [description expected approval-id]
+  (when (or (not= expected (:mcp-contract description))
+            (and (= :mcp (:source description)) (nil? expected)))
+    (throw (tools/tool-error :approval-invalid "The approved MCP tool contract has changed"
+                             {:approval-id approval-id}))))
 
 (defn- profile-config [system profile]
   (get-in system [:config :tools :profiles profile]))
@@ -23,31 +29,39 @@
 
 (defn park!
   "Keep the approved input and the original execution authority together."
-  [system {:keys [tool-name input raw-input scope approval-id reason session-id request-id step tool-call-id]}]
+  [system {:keys [tool-name input raw-input scope approval-id reason session-id request-id step tool-call-id
+                  mcp-contract]}]
   (let [profile (or (:permission-profile scope) :chat)
         user (or (:user scope) session-id)
         tool-name (keyword tool-name)
-        scope* (assoc (select-keys scope [:allowed-tools :allowed-actions :workspace-root :working-dir :delegated?
-                                          :tool-scopes :scopes :request-attempt-id :telegram-chat-id])
-                      :permission-profile profile :user user
-                      :permissions (set (or (:permissions scope) (profile-permissions system profile)))
-                      :policy-revision (security/sha256-hex
-                                        (security/canonical-json
-                                         (select-keys (get-in system [:config :tools]) [:permissions :profiles :policy]))))
-        expected-input-hash (approvals/input-hash input)
+        description (some-> (tools/get-tool (:tool-registry system) tool-name) tools/describe)
+        expected-contract (or mcp-contract (:mcp-contract description))
+        _ (verify-contract! description expected-contract approval-id)
+        scope* (cond-> (assoc (select-keys scope [:allowed-tools :allowed-actions :workspace-root :working-dir :delegated?
+                                                 :tool-scopes :scopes :request-attempt-id :telegram-chat-id :tool-bundle])
+                              :permission-profile profile :user user
+                              :permissions (set (or (:permissions scope) (profile-permissions system profile)))
+                              :policy-revision (security/sha256-hex
+                                                (security/canonical-json
+                                                 (select-keys (get-in system [:config :tools]) [:permissions :profiles :policy]))))
+                 expected-contract (assoc :mcp-contract expected-contract))
+        expected-input-hash (approvals/approval-input-hash description input)
+        effect (effect-hash description input)
+        required (cond-> (approvals/granted-permissions tool-name input)
+                   expected-contract (into (:required-permissions description)))
         {:keys [approval created?]}
         (waits/park! (:store system)
                      {:session-id session-id :request-id request-id :step step :tool-call-id tool-call-id
-                      :effect-hash (effect-hash input) :raw-input (or raw-input input)
+                      :effect-hash effect :raw-input (or raw-input input)
                       :scope scope* :approval-id approval-id}
                      {:tool-name tool-name :input input :input-hash expected-input-hash
-                      :requested-permissions (approvals/granted-permissions tool-name input)
+                      :requested-permissions required
                       :requested-by user :reason reason :expires-at (approvals/default-expires-at system)}
                      (fn [approval duplicate?]
                        (when-not (and (= (name tool-name) (:tool-name approval))
                                       (= user (:requested-by approval))
                                       (if duplicate?
-                                        (= (effect-hash input) (effect-hash (:input approval)))
+                                        (= effect (effect-hash description (:input approval)))
                                         (= expected-input-hash (:input-hash approval))))
                          (throw (tools/tool-error :approval-invalid "Approval does not match the parked call"
                                                   {:approval-id approval-id})))))]
@@ -100,26 +114,27 @@
       (ensure-action! description input restrictions))
     (approvals/parked-resumption-context
      (merge (select-keys scope [:workspace-root :working-dir :delegated? :tool-scopes :scopes :telegram-chat-id
-                                :request-attempt-id :user])
+                                :request-attempt-id :user :tool-bundle :mcp-contract])
             {:session-id session-id :request-id request-id :tool-step step :tool-call-id tool-call-id
              :approval-id approval-id :permissions permissions :yolo? false}))))
 
-(defn- error-phase [description error-type]
+(defn- error-phase [description {:keys [error-type error-data]}]
   (if (and (= :act (:operation description))
-           (contains? #{nil :timeout :chat-cancelled :mcp-http-error :transport :effect-already-recorded} error-type))
+           (or (= :unknown (:effect-outcome error-data))
+               (contains? #{nil :timeout :chat-cancelled :mcp-http-error :transport :effect-already-recorded} error-type)))
     :unknown
     :failed))
 
-(defn- verify-submission! [wait approval tool submitted]
-  (when (and (:tool-name submitted) (not= (keyword (:tool-name submitted)) (:name (tools/describe tool))))
+(defn- verify-submission! [wait approval tool description submitted]
+  (when (and (:tool-name submitted) (not= (keyword (:tool-name submitted)) (:name description)))
     (throw (tools/tool-error :approval-invalid "Approval does not match the requested tool"
                              {:approval-id (:id approval)})))
   (when (contains? submitted :input)
     (let [input (:input submitted)
-          normalized (if (= (effect-hash input) (:effect-hash wait))
+          normalized (if (= (effect-hash description input) (:effect-hash wait))
                        input
                        ((:validate-fn tool) input))]
-      (when-not (= (effect-hash normalized) (:effect-hash wait))
+      (when-not (= (effect-hash description normalized) (:effect-hash wait))
         (throw (tools/tool-error :approval-invalid "Approval does not match the requested input"
                                  {:approval-id (:id approval)}))))))
 
@@ -143,8 +158,9 @@
      (approvals/validate-approved-request! approval approval-id tool-name (:input approval) (:scope wait))
      (when-not tool
        (throw (tools/tool-error :tool-not-found "The approved tool is unavailable" {:tool-name tool-name})))
-     (verify-submission! wait approval tool submitted)
      (let [description (tools/describe tool)
+           _ (verify-contract! description (get-in wait [:scope :mcp-contract]) approval-id)
+           _ (verify-submission! wait approval tool description submitted)
            raw-input (:raw-input wait)
            normalized ((:validate-fn tool) raw-input)
            context (effective-context system wait description normalized)
@@ -155,14 +171,14 @@
                     (chat-service/with-session-mutation!
                       system (:session-id wait)
                       #(vreset! token
-                                (waits/claim! store approval-id (effect-hash input)
+                                (waits/claim! store approval-id (effect-hash description input)
                                               (fn [current]
                                                 (approvals/validate-approved-request!
                                                  current approval-id tool-name normalized context)))))
                     (effects/start! store context description input)
                     (vreset! intent? true))
            artifact-context (assoc context :tool-name tool-name)
-           context* (cond-> (assoc context :record-tool-intent! claim!)
+           context* (cond-> (assoc context :record-tool-intent! claim! :preflight-tool tool)
                       data-dir (assoc :save-tool-output! #(tool-results/save! data-dir (:session-id wait)
                                                                             storage-policy artifact-context %)))
            execute! (fn []
@@ -171,7 +187,8 @@
                                    tool-name (tools/execute-tool registry tool-name raw-input context*))}
                         (catch Exception e
                           {:error e
-                           :receipt (cond-> {:status :error :error-type (:type (ex-data e))}
+                           :receipt (cond-> {:status :error :error-type (:type (ex-data e))
+                                             :error-data (select-keys (ex-data e) [:status :effect-outcome])}
                                       (:result (ex-data e)) (assoc :result (:result (ex-data e))))})))
            {:keys [error receipt]} (execute!)
            error-type (:error-type receipt)]
@@ -181,7 +198,7 @@
                                             (tool-results/preserve! data-dir (:session-id wait) storage-policy artifact-context receipt)
                                             receipt)]
                               (when @intent? (effects/settle! store context description receipt))
-                              {:phase (if (= :ok (:status receipt)) :succeeded (error-phase description error-type))
+                              {:phase (if (= :ok (:status receipt)) :succeeded (error-phase description receipt))
                                :output-ref (:output-ref receipt) :error-type error-type})
                             (catch Exception e
                               (waits/settle! store approval-id @token {:phase :unknown :error-type :settlement-failed})

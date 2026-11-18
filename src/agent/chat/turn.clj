@@ -302,9 +302,11 @@
         chat-profile* (or chat-profile (config/chat-profile config))
         chosen-bundle (or tool-bundle (:tool-bundle chat-profile*))
         bundle-tools (when chosen-bundle
-                       (or (bundles/tool-names chosen-bundle)
-                           (throw (ex-info "Unknown tool bundle" {:type :invalid-tool-bundle
-                                                                 :bundle chosen-bundle}))))
+                       (into (or (bundles/tool-names chosen-bundle)
+                                 (throw (ex-info "Unknown tool bundle" {:type :invalid-tool-bundle
+                                                                       :bundle chosen-bundle})))
+                             (bundles/mcp-tool-names (tools/list-tools (:tool-registry system))
+                                                     chosen-bundle)))
         allowed (some->> allowed-tools (map keyword) set)
         discovery? (true? (:tool-discovery? chat-profile*))
         optional (if discovery? (set (map keyword (:optional-tools chat-profile*))) #{})
@@ -435,8 +437,11 @@
                                 (and (not= :cron_notify (:name %))
                                      (not (or (contains? bundles/coding-tools (:name %))
                                               (contains? bundles/read-only-tools (:name %)))))))
-                     (filter #(or (not discovery?)
+                     (filter #(or (and (not discovery?) (not= :mcp (:source %)))
                                   (and (set/subset? (set (:required-permissions %)) permissions)
+                                       (or (not tool-bundle)
+                                           (not= :mcp (:source %))
+                                           (bundles/mcp-permitted? % tool-bundle))
                                        (not (when policy
                                               (:block (policy {:tool % :context tool-context})))))))
                      (mapv restrict-description))))
@@ -481,6 +486,7 @@
                                                 {:session-id session-id :request-id request-id
                                                  :step tool-step :tool-call-id tool-call-id
                                                  :tool-name tool-name :input input :raw-input raw-input
+                                                 :mcp-contract (:mcp-contract (meta receipt))
                                                  :approval-id approval-id
                                                  :reason (approval-reason (keyword tool-name) input)
                                                  :scope (chat-kernel-ops/chat-tool-context
@@ -549,7 +555,7 @@
                             {:magi-context (magi-context env)
                              :workspace-root workspace-root
                              :permission-profile (:permission-profile env)}
-                            (select-keys env [:allowed-tools :allowed-actions]))
+                            (select-keys env [:allowed-tools :allowed-actions :tool-bundle]))
         tool-context (cond-> tool-context
                        answer-channel
                        (assoc :park-user-answer!

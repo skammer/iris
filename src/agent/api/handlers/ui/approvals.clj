@@ -2,13 +2,15 @@
   "Tool approval review and execution handlers."
   (:require
    [agent.api.errors :as errors]
+   [agent.api.handlers.tool-approvals :as approval-api]
+   [agent.api.handlers.tools :as api-tools]
+   [agent.api.handlers.ui.params :as params]
    [agent.api.helpers :as h]
    [agent.api.responses :as responses]
    [agent.runtime.approval-wait :as approval-wait]
    [agent.tools.approvals :as tool-approvals]
    [agent.tools.core :as tools]
-   [agent.ui :as ui]
-   [agent.api.handlers.ui.params :as params]))
+   [agent.ui :as ui]))
 
 (defn list-tool-approvals [system request]
   (let [limit (params/request-ui-limit request)]
@@ -35,12 +37,25 @@
         actor (or (:actor body) "operator")
         reason (:reason body)
         updated (case status
-                  :approved (tool-approvals/approve! (:store system) approval-id actor reason)
+                  :approved (do (approval-api/check-direct-mcp-approval! system approval-id)
+                                (tool-approvals/approve! (:store system) approval-id actor reason))
                   :denied (tool-approvals/deny! (:store system) approval-id actor reason))]
     (tool-approvals/log-decision! (:event-sink system) updated status actor reason)
     (responses/html-response 200
                              (ui/tool-approvals-fragment
                               (tool-approvals/list-review-records (:store system) {:limit 20})))))
+
+(defn- direct-approval-context [system approval tool-name input permissions]
+  (let [context {:permissions permissions
+                 :approval-id (:id approval)
+                 :approval-reason (:decision-reason approval)
+                 :user (or (not-empty (:requested-by approval)) "ui")
+                 :activity (:activity input)}
+        source (some-> (tools/get-tool (:tool-registry system) tool-name) tools/describe :source)]
+    (if (or (= :mcp source) (contains? permissions :mcp-call))
+      (merge context (select-keys (api-tools/execution-context system :api tool-name input context)
+                                  [:permissions :preflight-tool]))
+      context)))
 
 (defn tool-approval-run [system _request approval-id]
   (let [approval (tool-approvals/get-request (:store system) approval-id)
@@ -52,11 +67,8 @@
                        {:result (tools/execute-tool (:tool-registry system)
                                                     tool-name
                                                     input
-                                                    {:permissions permissions
-                                                     :approval-id approval-id
-                                                     :approval-reason (:decision-reason approval)
-                                                     :user (or (not-empty (:requested-by approval)) "ui")
-                                                     :activity (:activity input)})}))]
+                                                    (direct-approval-context system approval tool-name
+                                                                             input permissions))}))]
         (responses/html-response
          200
          (str (ui/tool-approvals-fragment

@@ -30,7 +30,7 @@
         captured (set (map keyword (:permissions scope)))
         effective (set/intersection captured (permissions system profile) (set caller-permissions))]
     (merge (select-keys scope [:allowed-tools :allowed-actions :workspace-root
-                               :working-dir :delegated? :tool-scopes])
+                               :working-dir :delegated? :tool-scopes :tool-bundle])
            {:session-id (:session_id row) :request-id (:request_id row)
             :tool-step (:step row) :tool-call-id (:call_id row)
             :permission-profile profile :permissions effective :user (:session_id row)
@@ -63,10 +63,12 @@
                  (let [{:keys [claim-id execution]}
                        (chat-service/with-session-mutation!
                         system session-id
-                        #(effects/claim-recovery! store row (:recovery-policy actual) validated))]
+                        #(effects/claim-recovery! store row
+                                                  (assoc (:recovery-policy actual) :mcp-contract (:mcp-contract actual))
+                                                  validated))]
                    (vreset! active-claim claim-id)
                    execution))
-        context (cond-> (assoc context :record-tool-intent! claim!)
+        context (cond-> (assoc context :record-tool-intent! claim! :preflight-tool tool)
                   data-dir (assoc :save-tool-output! #(results/save! data-dir session-id storage-policy artifact-context %)))]
     (verify-action! context tool-name normalized)
     (let [{:keys [error receipt]}
@@ -75,7 +77,7 @@
                                              (tools/execute-tool (assoc registry :event-sink nil) tool-name input context))}
             (catch Exception e
               {:error e :receipt {:status :error :error-type (:type (ex-data e))
-                                  :error-data (select-keys (ex-data e) [:status])}}))
+                                  :error-data (select-keys (ex-data e) [:status :effect-outcome])}}))
           receipt (if @active-claim
                     (effects/settle-recovery! store row @active-claim description
                                               (if data-dir

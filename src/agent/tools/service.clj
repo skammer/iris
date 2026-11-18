@@ -5,7 +5,7 @@
   (:require
    [agent.logging :as logging]
    [agent.magi.core :as magi]
-   [agent.mcp.core :as mcp]
+   [agent.mcp.registry :as mcp]
    [agent.runtime.trace :as runtime-trace]
    [agent.restart-handoff :as restart-handoff]
    [agent.telemetry :as telemetry]
@@ -29,8 +29,7 @@
    [agent.tools.common.web :as web-tool]
    [agent.tools.core :as tools]
    [agent.wasm.bundles :as wasm-bundles]
-   [clojure.set :as set]
-   [clojure.string :as str]))
+   [clojure.set :as set]))
 
 (defn- normalize-tool-name [tool]
   (cond
@@ -163,43 +162,13 @@
     :health-fn
     (fn [] {:healthy true})}))
 
-(defn- mcp-tool-name-prefix [server-name]
-  (str (str/replace (str server-name) #"[^a-zA-Z0-9_-]" "_") "__"))
+(defn- attach-mcp [registry previous config event-sink telemetry]
+  (or (mcp/reuse registry previous config)
+      (mcp/attach registry config event-sink telemetry)))
 
-(defn- register-mcp-server-tools
-  [registry server telemetry-collector]
-  (let [client (-> (mcp/create-http-client
-                    (cond-> {:endpoint-url (:url server)
-                             :headers (:headers server)
-                             :telemetry telemetry-collector}
-                      (:timeout-ms server) (assoc :timeout-ms (:timeout-ms server))))
-                   mcp/initialize!)]
-    (mcp/register-remote-tools! registry client
-                                :name-prefix (mcp-tool-name-prefix (:name server)))))
+(defn start-mcp! [registry] (mcp/start! registry))
 
-(defn- register-mcp-tools
-  "Register tools from each configured MCP server. A server that fails to
-   initialize or list tools is logged and skipped so registry construction
-   never fails because of a remote peer."
-  [registry mcp-cfg event-sink telemetry-collector]
-  (reduce
-   (fn [registry* server]
-     (try
-       (register-mcp-server-tools registry* server telemetry-collector)
-       (catch Exception e
-         (logging/log-error! :agent.tools/mcp-server-skipped e
-                             {:mcp/server (:name server)
-                              :mcp/url (:url server)})
-         (when event-sink
-           (event-sink {:event-type :mcp-server-skipped
-                        :entity-type :tool
-                        :entity-id (str (:name server))
-                        :payload {:server (:name server)
-                                  :url (:url server)
-                                  :error (.getMessage e)}}))
-         registry*)))
-   registry
-   (:servers mcp-cfg)))
+(defn close-mcp! [registry] (mcp/close! registry))
 
 (defn create-tool-registry
   "Build the production tool registry from a dependency map:
@@ -207,7 +176,7 @@
     :skills-registry :channel-adapters-cfg :system-control :observer :trace}"
   [{:keys [cfg data-dir event-sink store memory-service skills-registry channel-adapters-cfg cron-service
            system-control observer trace magi-service note-llm-provider llm-provider
-           user-profile-service telegram-reply-keyboards]
+           user-profile-service telegram-reply-keyboards previous-registry]
     telemetry-collector :telemetry}]
    (let [http-cfg (get cfg :http)
          web-cfg (get cfg :web)
@@ -337,7 +306,7 @@
        (tools/register-tool (magi-tool/create-magi-tool magi-service))
 
        (and (:enabled mcp-cfg) (seq (:servers mcp-cfg)))
-       (register-mcp-tools mcp-cfg event-sink telemetry-collector))))
+       (attach-mcp previous-registry mcp-cfg event-sink telemetry-collector))))
 
 (defn list-tools
   [system]

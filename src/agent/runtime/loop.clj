@@ -6,6 +6,7 @@
   (:require
    [agent.defaults :as defaults]
    [agent.llm.messages :as llm-messages]
+   [agent.mcp.result :as mcp-result]
    [agent.planner :as planner]
    [agent.runtime.calls :as calls]
    [agent.runtime.cancel :as cancel]
@@ -32,6 +33,7 @@
           (cond
             (= :completed (keyword (:status receipt))) receipt
             (and (= :ok (keyword (:status receipt)))
+                 (not (mcp-result/receipt? receipt))
                  (true? (get-in receipt [:result :terminate])))
             (assoc receipt :result (get-in receipt [:result :content]))))
         receipts))
@@ -471,6 +473,7 @@
 (defn- newly-activated-tools [receipts]
   (into []
         (comp (filter #(and (= :tool_search (keyword (:tool-name %)))
+                            (not (mcp-result/receipt? %))
                             (= :ok (:status %))))
               (mapcat #(get-in % [:result :activate-tools])))
         receipts))
@@ -492,10 +495,10 @@
 (defn- execute-turn!
   [{:keys [env event-sink base request-id doom-loop-config* execute-step-fn cancellation-token
            chat-profile* approval-fn tool-output-max-chars delta-emitted? emit-delta!
-           discard-pending-deltas! flush-pending-deltas! user-answer-enabled?]}
+           discard-pending-deltas! flush-pending-deltas! user-answer-enabled? mcp-tool-names]}
    {:keys [step-no doom-loop-state trace final-messages nudge-state] :as turn}
    {:keys [executable-step step* llm-response planner-visible-messages usage* allowed-tools]}]
-  (let [doom-check (doom-loop/check-step doom-loop-state doom-loop-config* executable-step)
+  (let [doom-check (doom-loop/check-step doom-loop-state doom-loop-config* executable-step mcp-tool-names)
         doom-loop-state* (:state doom-check)]
     (if (:detected? doom-check)
       (do
@@ -507,9 +510,11 @@
             receipts (:receipts executed)
             wait (when user-answer-enabled?
                    (some (fn [receipt]
-                           (when (and (= :ok (:status receipt)) (user-answer/tool-names (keyword (:tool-name receipt))))
+                           (when (and (= :ok (:status receipt))
+                                      (not (mcp-result/receipt? receipt))
+                                      (user-answer/tool-names (keyword (:tool-name receipt))))
                              (get-in receipt [:result :user-answer-wait]))) receipts))
-            doom-loop-state* (doom-loop/observe-results doom-loop-state* executable-step receipts)
+            doom-loop-state* (doom-loop/observe-results doom-loop-state* executable-step receipts mcp-tool-names)
             post-verdict (nudge/check-after-exec chat-profile* nudge-state {:receipts receipts})
             trace-entry {:step step-no :directives (:directives step*) :receipts receipts}
             trace* (conj trace trace-entry)]
@@ -623,6 +628,7 @@
         chat-profile* (cond-> (nudge/normalize-profile chat-profile)
                         result-tool? (assoc :respond-tool? false))
         tools (cond-> (vec tools) result-tool? (conj result-tool/tool))
+        mcp-tool-names (into #{} (comp (filter #(= :mcp (keyword (:source %)))) (map (comp keyword :name))) tools)
         fallback-messages (atom messages*)
         planning-step (volatile! 0)
         delta-emitted? (atom false)
@@ -655,6 +661,7 @@
                                  (swap! pending-deltas conj chunk)
                                  (emit-delta! chunk)))))
         ctx (merge opts {:env env :base base :agent-id* agent-id* :tools tools
+                         :mcp-tool-names mcp-tool-names
                          :planner-fn planner-fn :context-pack-fn context-pack-fn
                          :chat-profile* chat-profile* :doom-loop-config* doom-loop-config*
                          :tool-output-max-chars tool-output-max-chars

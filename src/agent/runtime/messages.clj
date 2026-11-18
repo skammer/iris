@@ -3,6 +3,7 @@
   (:require
    [agent.defaults :as defaults]
    [agent.llm.messages :as llm-messages]
+   [agent.mcp.result :as mcp-result]
    [agent.runtime.schema :as runtime-schema]
    [agent.util :as util]
    [cheshire.core :as json]
@@ -46,67 +47,76 @@
       :approval-required (str "Memory tool approval required: " (:reason receipt))
       (str "Memory tool failed: " (or (:reason receipt) (:error-type receipt) "unknown error")))))
 
-(defn- mcp-result-text [receipt]
-  (when (map? (:result receipt))
-    (let [{:keys [content isError] :as result} (:result receipt)]
-      (when (and (or (contains? #{:ok :completed} (keyword (:status receipt)))
-                      (= :mcp-tool-error (:error-type receipt)))
-                 (not (contains? result :structuredContent))
-                 (sequential? content) (seq content)
-                 (every? #(and (= "text" (:type %)) (string? (:text %))) content))
-        (str (when isError "MCP tool error: ") (str/join "\n" (map :text content)))))))
-
 (defn- receipt-result-text [receipt]
   (or (:result-text receipt)
-      (get-in receipt [:result :result-text])
-      (mcp-result-text receipt)))
+      (get-in receipt [:result :result-text])))
+
+(defn- tool-output-view [receipt]
+  (if (mcp-result/receipt? receipt)
+    (mcp-result/render (:result receipt))
+    {:text (if (str/starts-with? (or (some-> (:tool-name receipt) name) "") "memory")
+             (memory-tool-output-content receipt Long/MAX_VALUE)
+             (or (receipt-result-text receipt)
+                 (json/generate-string
+                  (select-keys receipt [:status :tool-name :result :reason :error-type :input]))))
+     :images (when (= :ok (:status receipt))
+               (filter #(= :image (:type %)) (get-in receipt [:result :content-blocks])))}))
 
 (defn full-tool-output-content
   "Render the complete model-facing result, before any size policy."
   [receipt]
-  (if (str/starts-with? (or (some-> (:tool-name receipt) name) "") "memory")
-    (memory-tool-output-content receipt Long/MAX_VALUE)
-    (or (receipt-result-text receipt)
-        (json/generate-string
-         (select-keys receipt [:status :tool-name :result :reason :error-type :input])))))
+  (:text (tool-output-view receipt)))
+
+(defn raw-mcp-artifact? [receipt]
+  (and (mcp-result/receipt? receipt) (mcp-result/raw-artifact? (:result receipt))))
 
 (defn output-reference-text [reference]
   (str "Full result saved. Read with tool_result_read using result_id=" reference
        " and offset=0; follow next_offset until eof=true. Do not repeat the original tool call."))
 
+(defn- bounded-output [{:keys [output-ref] :as receipt} text tool-output-max-chars]
+  (cond
+    (and output-ref (not (mcp-result/receipt? receipt)) (get-in receipt [:result :output-ref]))
+    (str (output-reference-text output-ref) "\n"
+         (let [limit (max 0 (- tool-output-max-chars 200))
+               start (max 0 (- (count text) limit))
+               start (if (and (< start (count text))
+                              (Character/isLowSurrogate (.charAt ^String text start)))
+                       (inc start)
+                       start)]
+           (str (when (pos? start) "[Showing the end of the preview.]\n")
+                (subs text start))))
+
+    (and output-ref (> (count text) tool-output-max-chars))
+    (let [end (min 2000 tool-output-max-chars)
+          end (if (and (pos? end) (Character/isLowSurrogate (.charAt ^String text end)))
+                (dec end) end)]
+      (str (output-reference-text output-ref)
+           (when-not (raw-mcp-artifact? receipt) (str "\nTotal characters: " (count text)))
+           "\nPreview (incomplete):\n" (subs text 0 end)))
+
+    (and output-ref (raw-mcp-artifact? receipt))
+    (str text "\n\n" (output-reference-text output-ref))
+
+    :else text))
+
 (defn tool-output-content
   ([receipt] (tool-output-content receipt defaults/tool-output-max-chars))
   ([receipt tool-output-max-chars]
-   (let [text (full-tool-output-content receipt)]
-     (cond
-       (and (:output-ref receipt) (get-in receipt [:result :output-ref]))
-       (str (output-reference-text (:output-ref receipt)) "\n"
-            (let [limit (max 0 (- tool-output-max-chars 200))
-                  start (max 0 (- (count text) limit))
-                  start (if (and (< start (count text))
-                                 (Character/isLowSurrogate (.charAt ^String text start)))
-                          (inc start)
-                          start)]
-              (str (when (pos? start) "[Showing the end of the preview.]\n")
-                   (subs text start))))
-
-       (and (:output-ref receipt) (> (count text) tool-output-max-chars))
-       (str (output-reference-text (:output-ref receipt))
-            "\nTotal characters: " (count text) "\nPreview (incomplete):\n"
-            (subs text 0 (min 2000 tool-output-max-chars)))
-
-       :else text))))
+   (bounded-output receipt (full-tool-output-content receipt) tool-output-max-chars)))
 
 (defn- tool-output-message [tool-call receipt tool-output-max-chars]
-  {:role "tool"
-   :content (into [(cond-> {:type :tool-result
-                            :tool-call-id (:id tool-call)
-                            :name (:name tool-call)
-                            :status (:status receipt)
-                            :content (tool-output-content receipt tool-output-max-chars)}
-                     (:output-ref receipt) (assoc :output-ref (:output-ref receipt)))]
-                  (when (= :ok (:status receipt))
-                    (filter #(= :image (:type %)) (get-in receipt [:result :content-blocks]))))})
+  (let [{:keys [text images]} (tool-output-view receipt)]
+    {:role "tool"
+     :content (into [(cond-> {:type :tool-result
+                              :tool-call-id (:id tool-call)
+                              :name (:name tool-call)
+                              :status (:status receipt)
+                              :content (bounded-output receipt text tool-output-max-chars)}
+                       (:output-ref receipt) (assoc :output-ref (:output-ref receipt))
+                       (and (mcp-result/receipt? receipt) (nil? (:output-ref receipt)))
+                       (assoc :raw (:result receipt)))]
+                    images)}))
 
 (defn tool-protocol-messages
   ([request-id content tool-calls receipts]
@@ -159,11 +169,12 @@
         grouped (group-by #(contains? pending-set (tool-result-id %)) blocks)
         valid (vec (get grouped true))
         removed (count (get grouped false))
+        images (when (zero? removed) (filter #(= :image (:type %)) (:content message)))
         consumed (set (map tool-result-id valid))
         pending* {:ids (apply disj pending-set consumed)
                   :order (vec (remove #(contains? consumed (:id %)) (:order pending)))}]
     [(cond-> acc
-       (seq valid) (update :messages conj (assoc message :content valid))
+       (seq valid) (update :messages conj (assoc message :content (into valid images)))
        (pos? removed) (update-in [:repairs :removed-tool-results] (fnil + 0) removed))
      pending*]))
 

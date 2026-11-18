@@ -20,6 +20,7 @@
           :session-id session-id
           :request-id request-id
           :request-attempt-id (:request-attempt-id extra-context)
+          :tool-bundle (:tool-bundle extra-context)
           :delegated? (true? (:delegated? extra-context))
           :permission-profile (or (:permission-profile extra-context) :chat)
           :workspace-root (:workspace-root extra-context)

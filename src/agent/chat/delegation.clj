@@ -101,12 +101,14 @@
         (throw (tools/validation-error "Delegation requires a session, workspace and nonblank task" {})))
       (when (and (= "coding" bundle) (not= :coding (keyword parent-bundle)))
         (throw (tools/tool-error :tool-blocked "Coding delegation requires a Coding parent" {})))
-      (let [requested (bundles/tool-names bundle)
+      (let [mcp-tools (bundles/mcp-tool-names (tools/list-tools (:tool-registry system)) bundle)
+            requested (into (bundles/tool-names bundle) mcp-tools)
             child-tools (if permitted-tools (set/intersection requested permitted-tools) requested)
             child-permissions (set/intersection (set permissions)
-                                                (if (= "coding" bundle)
-                                                  #{:filesystem-read :filesystem-write :shell-exec}
-                                                  #{:filesystem-read}))]
+                                                (cond-> (if (= "coding" bundle)
+                                                          #{:filesystem-read :filesystem-write :shell-exec}
+                                                          #{:filesystem-read})
+                                                  (some child-tools mcp-tools) (conj :mcp-call)))]
         (when (or (empty? child-tools) (empty? child-permissions))
           (throw (tools/tool-error :tool-blocked "No delegated workspace capability" {})))
         (let [input {:task task :bundle bundle}
