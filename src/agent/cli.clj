@@ -338,8 +338,8 @@
         (try
           (some-> @nrepl-server nrepl/stop!)
           (catch Exception e
-            (logging/log-error! :agent.cli.lifecycle/nrepl-stop-failed e {})))
-        (system/close-system! system)))))
+            (logging/log-error! :agent.cli.lifecycle/nrepl-stop-failed e {}))
+          (finally (system/close-system! system)))))))
 
 (defn- register-shutdown-hook!
   [shutdown!]
@@ -350,7 +350,14 @@
 
 (defn- run-serve!
   [config-path]
-  (let [system (system/start-api! (create-system! config-path))
+  (let [ready (create-system! config-path)
+        system (try
+                 (system/start-api! ready)
+                 (catch Throwable error
+                   (try
+                     (system/close-system! ready)
+                     (catch Throwable close-error (.addSuppressed error close-error)))
+                   (throw error)))
         nrepl-server (atom nil)
         shutdown! (serve-shutdown! system nrepl-server)
         {:keys [host port]} (:api (:config system))]
