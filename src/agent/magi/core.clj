@@ -5,6 +5,7 @@
    [agent.llm.core :as llm]
    [agent.llm.service :as llm-service]
    [agent.magi.file-review :as file-review]
+   [agent.runtime.cancel :as cancel]
    [agent.util :as util]
    [cheshire.core :as json]
    [clojure.java.io :as io]
@@ -258,6 +259,7 @@
 
 (defn classify [service request]
   (let [payload (-> request
+                    (dissoc :execution-context)
                     (update :context compact-context (max-context-chars service)))
         raw (invoke-json (get-in service [:providers :filter])
                          :filter
@@ -266,9 +268,10 @@
                          filter-schema
                          (timeout-ms service))
         normalized (normalize-filter-output raw)]
-    (-> normalized
-        (update :context #(merge (:context payload) (or % {})))
-        (assoc :file-review? (true? (:file-review? request))))))
+    (with-meta (-> normalized
+                   (update :context #(merge (:context payload) (or % {})))
+                   (assoc :file-review? (true? (:file-review? request))))
+      {::execution-context (:execution-context request)})))
 
 (defn- agent-payload [filter-result]
   {:kind (name (:kind filter-result))
@@ -289,7 +292,7 @@
               :payload (agent-payload filter-result)
               :schema agent-schema
               :timeout-ms (timeout-ms service)
-              :config (file-review-config service)
+              :config (merge (file-review-config service) (::execution-context (meta filter-result)))
               :tool-registry-fn (:tool-registry-fn service)})]
         (assoc (normalize-agent-output output)
                :file-review {:trace trace
@@ -305,31 +308,34 @@
       {:response :error
        :comment (.getMessage e)})))
 
-(defn- timed-agent [service role filter-result]
-  (let [task (future (ask-agent service role filter-result))
-        result (deref task (agent-timeout-ms service filter-result) ::timeout)]
+(defn- participant! [service role filter-result]
+  (let [stopped (atom false)
+        parent-token (-> filter-result meta ::execution-context :cancellation-token)]
+    {:stopped stopped
+     :future (future (ask-agent service role
+                                (vary-meta filter-result assoc-in [::execution-context :cancellation-token]
+                                           #(or @stopped (cancel/cancelled? parent-token)))))}))
+
+(defn- await-participant [{:keys [stopped future]} timeout-ms]
+  (let [result (deref future timeout-ms ::timeout)]
     (if (= ::timeout result)
       (do
-        (future-cancel task)
-        {:response :error
-         :comment "timeout"})
+        (reset! stopped true)
+        (future-cancel future)
+        {:response :error :comment "timeout"})
       result)))
+
+(defn- timed-agent [service role filter-result]
+  (await-participant (participant! service role filter-result) (agent-timeout-ms service filter-result)))
 
 (defn ask-triumvirate [service filter-result]
   (let [role-timeout-ms (agent-timeout-ms service filter-result)
+        deadline (+ (System/nanoTime) (* 1000000 role-timeout-ms))
         run-one (fn [role] [role (timed-agent service role filter-result)])]
     (if (= :parallel (normalize-keyword (get-in service [:config :execution])))
-      (let [tasks (mapv (fn [role] [role (future (ask-agent service role filter-result))])
-                        participant-order)]
-        (into {}
-              (map (fn [[role task]]
-                     [role (let [result (deref task role-timeout-ms ::timeout)]
-                             (if (= ::timeout result)
-                               (do
-                                 (future-cancel task)
-                                 {:response :error
-                                  :comment "timeout"})
-                               result))]))
+      (let [tasks (mapv (fn [role] [role (participant! service role filter-result)]) participant-order)]
+        (into {} (map (fn [[role task]]
+                        [role (await-participant task (max 0 (quot (- deadline (System/nanoTime)) 1000000)))]))
               tasks))
       (into {} (map run-one participant-order)))))
 
@@ -445,9 +451,9 @@
 
 (defn- tool-family [tool-name]
   (case tool-name
-    :shell :shell
+    (:shell :bash) :shell
     (:fs_read :fs_write :fs_create :fs_replace :fs_list :fs_search
-     :fs_delete :fs_mkdir) :fs
+     :fs_delete :fs_mkdir :read :grep :find :ls :write :edit) :fs
     (:memory_recall :vault_search :scratchpad_read :scratchpad_search
      :scratchpad_replace :memory_propose_update :memory_extract_session :message_search :message_get) :memory
     nil))

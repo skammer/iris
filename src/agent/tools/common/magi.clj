@@ -53,6 +53,7 @@
       (assoc (magi/decide magi-service
                           {:question (:question input)
                            :file-review? (true? (:file-review input))
+                           :execution-context (select-keys context [:workspace-root :cancellation-token])
                            :kind (or (:kind input) :yes-no)
                            :context (:context input)
                            :expected-response (or (:expected-response input) :permit)
