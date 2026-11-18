@@ -6,7 +6,15 @@
    [agent.chat.history :as history]
    [agent.chat.service :as service]
    [agent.chat.util :as chat-util]
+   [agent.logging :as logging]
    [agent.runtime.compaction :as compaction]))
+
+(defn- publish-observation! [event f]
+  (try
+    (f)
+    (catch Exception e
+      (logging/log-error! :agent.chat/event-publication-failed e
+                          (select-keys event [:event-type :entity-id :request-id])))))
 
 (defn loop-event-sink
   [system subscribers]
@@ -18,13 +26,14 @@
           (when required?
             (throw (ex-info "Required chat persistence failed"
                             {:type :chat-persistence-failed :operation operation} e)))
-          (chat-util/emit-operation-failed! system
-                                           (:entity-id event)
-                                           (:request-id event)
-                                           operation
-                                           e
-                                           {:trigger-event-type (:event-type event)}))))
-    (chat-util/emit! system event)))
+          (publish-observation!
+           event #(chat-util/emit-operation-failed! system
+                                                    (:entity-id event)
+                                                    (:request-id event)
+                                                    operation
+                                                    e
+                                                    {:trigger-event-type (:event-type event)})))))
+    (publish-observation! event #(chat-util/emit! system event))))
 
 (defn- content-block-thinking [content-blocks]
   (not-empty

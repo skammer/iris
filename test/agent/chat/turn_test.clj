@@ -400,6 +400,29 @@
       (finally
         (io/delete-file path true)))))
 
+(deftest final-message-publication-failure-keeps-the-durable-answer
+  (let [path (harness/temp-db-path)
+        requests (atom [])
+        provider (chat-test/->PlannerProvider (atom ["Persisted answer."]) requests)
+        system (test-system path provider no-extractor)
+        session (sessions/create-session! system "Observer failure")
+        prior-sink (:event-sink system)
+        modified (assoc system :event-sink
+                        (fn [event]
+                          (if (and (= :message-end (:event-type event)) (get-in event [:payload :final?]))
+                            (throw (ex-info "observer disconnected" {}))
+                            (when prior-sink (prior-sink event)))))]
+    (try
+      (let [result (turn/run-turn! modified {:session-id (:id session)
+                                             :messages [{:role "user" :content "Finish the task"}]})]
+        (is (= :completed (:stop-reason result)))
+        (is (= ["Finish the task" "Persisted answer."]
+               (mapv :content (sqlite/list-messages (:store system) (:id session)))))
+        (is (= 1 (count (invoke-requests @requests)))))
+      (finally
+        (sqlite/close-store! (:store system))
+        (io/delete-file path true)))))
+
 (deftest run-turn-fallback-recovers-when-planner-throws-test
   (let [path (harness/temp-db-path)
         ;; First invoke (the planner step) throws; the second invoke is the
