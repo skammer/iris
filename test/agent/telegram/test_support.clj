@@ -13,15 +13,17 @@
    throws, no agent-end is emitted — the runner must treat the error itself as
    terminal."
   [handler]
-  (fn [system {:keys [session-id] :as opts}]
+  (fn [system {:keys [session-id request-id on-admitted!] :as opts}]
     (let [bus (or (:event-bus system) (:broker system))
           emit! (fn [event-type payload]
                   (doseq [message (broker/event->messages
                                    {:event-type (name event-type)
                                     :entity-type "session"
                                     :entity-id session-id
+                                    :request-id request-id
                                     :payload payload})]
                     (broker/publish! bus message)))
+          _ (when on-admitted! (on-admitted!))
           result (handler opts emit!)]
       (emit! :agent-end {:stop-reason (or (:stop-reason result) :completed)})
       result)))

@@ -7,6 +7,7 @@
    [:messages {:optional true} [:vector {:min 1} schemas/ChatMessage]]
    [:prompt {:optional true} :string]
    [:session_id {:optional true} :string]
+   [:request_id {:optional true} [:string {:min 1 :max 128}]]
    [:stream {:optional true} :boolean]])
 
 (def ^:private chat-stop-body

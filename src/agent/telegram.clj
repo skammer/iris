@@ -172,6 +172,8 @@
         saw-delta? (atom false)
         finalized? (atom false)
         suppress-approval-final? (atom false)
+        request-id (:request-id opts)
+        admission (:admission opts)
         finalize! (:finalize! stream-controls)
         flush-tool-calls! (:flush! tool-call-controls)]
     (try
@@ -179,11 +181,14 @@
         (try
           (async/>!! result-ch
                      {:result (chat/run! system
-                                         {:session-id session-id
-                                          :messages messages
-                                          :context {:telegram-chat-id chat-id}
-                                          :stream? true})})
+                                         (cond-> {:session-id session-id
+                                                  :request-id request-id
+                                                  :messages messages
+                                                  :context {:telegram-chat-id chat-id}
+                                                  :stream? true}
+                                           admission (assoc :on-admitted! #(deliver admission {:ok true}))))})
           (catch Throwable t
+            (when admission (deliver admission {:error t}))
             (async/>!! result-ch {:error t}))))
       (loop [result-value nil
              terminal? false
@@ -209,7 +214,9 @@
               (recur result-value true nil)
 
               (= port ch)
-              (let [event (:payload value)
+              (let [event (let [event (:payload value)]
+                            (when (or (nil? request-id) (= request-id (:request-id event)))
+                              event))
                     payload (:payload event)]
                 (when (and event
                            (session-event? event session-id "message-update")
@@ -371,11 +378,16 @@
   [system config opts chat chat-id session-id user-text]
   (let [active-tasks (:active-tasks opts)
         task-id (str (java.util.UUID/randomUUID))
+        admission (when (:wait-for-admission? opts) (promise))
+        opts (assoc opts :admission admission)
         registered (promise)
         task (future
                @registered
                (try
                  (run-chat! system config opts chat chat-id session-id user-text)
+                 (catch Throwable error
+                   (when admission (deliver admission {:error error}))
+                   (throw error))
                  (finally
                    (swap! active-tasks
                           (fn [tasks]
@@ -386,7 +398,14 @@
                                        :future task
                                        :session-id session-id})
     (deliver registered true)
+    (when admission
+      (when-let [error (:error @admission)] (throw error)))
     task))
+
+(defn- update-request-id [config update]
+  (when-let [update-id (:update_id update)]
+    (let [bot-id (second (re-find #"^(\d+):" (or (:bot-token config) "")))]
+      (str "telegram:" (or bot-id "default") ":" update-id))))
 
 (defn process-update!
   [system config {:keys [send-message-fn] :as opts} update]
@@ -516,11 +535,12 @@
                     (when-let [invoked (seq (tg-commands/invoked-skill-names system (or text "")))]
                       (send! chat-id (str "Skills: "
                                           (str/join ", " (map #(str "/" %) invoked)))))
-                    (if (:async-chat? opts)
-                      (run-chat-async! system config opts chat chat-id
-                                       (:session-id mapping) content)
-                      (run-chat! system config opts chat chat-id
-                                 (:session-id mapping) content)))
+                    (let [opts (assoc opts :request-id (update-request-id config update))]
+                      (if (:async-chat? opts)
+                        (run-chat-async! system config opts chat chat-id
+                                         (:session-id mapping) content)
+                        (run-chat! system config opts chat chat-id
+                                   (:session-id mapping) content))))
                   :processed))))))
 
       :else nil)))
@@ -585,17 +605,19 @@
         store (:store system*)]
     (sqlite/upsert-channel-inbox-update! store :telegram update-id update)
     (try
-      (process-update! system* config opts update)
-      (sqlite/mark-channel-inbox-update! store :telegram update-id :processed nil)
+      (when-not (= "processed" (:status (sqlite/get-channel-inbox-update store :telegram update-id)))
+        (process-update! system* config (assoc opts :wait-for-admission? true) update)
+        (sqlite/mark-channel-inbox-update! store :telegram update-id :processed nil))
       (sqlite/save-channel-offset! store :telegram next-offset)
       (reset! last-offset next-offset)
       (catch Exception e
         ;; Advance past the poisoned update: the row is preserved as :failed in
         ;; channel_inbox for replay/inspection, and the poller must not refetch
         ;; it forever (head-of-line blocking for the whole channel).
-        (sqlite/mark-channel-inbox-update! store :telegram update-id :failed (.getMessage e))
-        (sqlite/save-channel-offset! store :telegram next-offset)
-        (reset! last-offset next-offset)
+        (when-not (contains? #{:chat-draining :chat-service-stopped :chat-overloaded} (:type (ex-data e)))
+          (sqlite/mark-channel-inbox-update! store :telegram update-id :failed (.getMessage e))
+          (sqlite/save-channel-offset! store :telegram next-offset)
+          (reset! last-offset next-offset))
         (throw e)))))
 
 (defn start!
