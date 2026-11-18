@@ -10,7 +10,7 @@
    (java.nio.charset StandardCharsets)
    (java.security MessageDigest)))
 
-(def latest-schema-version 19)
+(def latest-schema-version 22)
 
 (def ^:private metadata-table "schema_migration_meta")
 
@@ -109,6 +109,21 @@
     :id "019-invocation-contracts"
     :name "invocation-contracts"
     :up-resource "agent/persistence/sqlite/migrations/019-invocation-contracts.up.sql"
+    :irreversible? true}
+   {:version 20
+    :id "020-user-answer-waits"
+    :name "user-answer-waits"
+    :up-resource "agent/persistence/sqlite/migrations/020-user-answer-waits.up.sql"
+    :irreversible? true}
+   {:version 21
+    :id "021-workflow-phases"
+    :name "workflow-phases"
+    :up-resource "agent/persistence/sqlite/migrations/021-workflow-phases.up.sql"
+    :irreversible? true}
+   {:version 22
+    :id "022-effect-recovery"
+    :name "effect-recovery"
+    :up-resource "agent/persistence/sqlite/migrations/022-effect-recovery.up.sql"
     :irreversible? true}])
 
 (defn descriptor-by-version [version]
