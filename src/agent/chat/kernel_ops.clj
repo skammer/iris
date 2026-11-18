@@ -6,6 +6,7 @@
    [agent.kernel.ops :as kernel-ops]
    [agent.runtime.calls :as runtime-calls]
    [agent.runtime.tools :as runtime-tools]
+   [agent.tools.common.tool-results :as tool-results]
    [agent.tools.core :as tools]))
 
 (defn- profile-permissions [system profile]
@@ -17,6 +18,8 @@
          {:user (or session-id "chat")
           :session-id session-id
           :request-id request-id
+          :workspace-root (:workspace-root extra-context)
+          :working-dir (:working-dir extra-context)
           :permissions (or (:permissions extra-context)
                            (profile-permissions system (or (:permission-profile extra-context) :chat)))
           :yolo? (true? (get-in system [:config :tools :yolo?]))}
@@ -62,12 +65,12 @@
                            (enforce-action! tool-name* input context*)
                            (assoc call :context context*)))
                        calls)]
-      (runtime-tools/execute-batch! (:tool-registry system)
-                                    calls*
-                                    {}
-                                    (select-keys opts [:mode
-                                                       :tool-execution-modes
-                                                       :max-parallelism
-                                                       :cancellation-token
-                                                       :event-sink
-                                                       :cancelled?])))))
+      (let [data-dir (get-in system [:config :iris :data-dir])]
+        (runtime-tools/execute-batch! (:tool-registry system)
+                                      calls*
+                                      {}
+                                      (cond-> (select-keys opts [:mode :tool-execution-modes :max-parallelism
+                                                                 :cancellation-token :event-sink :cancelled?])
+                                        (and data-dir session-id)
+                                        (assoc :save-tool-output! (fn [_ write!] (tool-results/save! data-dir session-id write!))
+                                               :preserve-result! (fn [_ receipt] (tool-results/preserve! data-dir session-id receipt)))))))))

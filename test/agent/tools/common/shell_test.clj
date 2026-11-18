@@ -1,6 +1,11 @@
 (ns agent.tools.common.shell-test
   (:require
+   [agent.runtime.messages :as messages]
+   [agent.runtime.tools :as runtime-tools]
    [agent.tools.common.shell :as shell-tool]
+   [agent.tools.common.tool-results :as results]
+   [clojure.java.io :as io]
+   [clojure.string :as str]
    [agent.tools.core :as tools]
    [clojure.test :refer [deftest is]]))
 
@@ -181,3 +186,32 @@
       (is (= 0 (:exit result)))
       (is (= "hello" (:stdout result))))
     (.delete root)))
+
+(deftest bash-tail-and-durable-output
+  (let [root (temp-dir)
+        root-path (.getPath root)
+        reg (tools/register-tool (tools/create-registry {:approval-check (constantly {:allow true})})
+                                 (shell-tool/create-bash-tool {:roots [root-path]
+                                                               :working-dir root-path
+                                                               :max-output-bytes 8}))
+        receipt (fn [input]
+                  (first (:results
+                          (runtime-tools/execute-batch!
+                           reg [{:tool-name :bash :input input}]
+                           {:permissions #{:shell-exec}}
+                           {:save-tool-output! (fn [_ write!] (results/save! root-path "session" write!))}))))]
+    (try
+      (let [output (receipt {:command "printf HEAD1234REALTAIL"})
+            failed (receipt {:command "exit 3"})
+            timed-out (receipt {:command "printf partial; sleep 4" :timeout 0.2})
+            read-ref #(results/read-result root-path "session" {:result_id (:output-ref %)})]
+        (is (= :ok (:status output)))
+        (is (= "REALTAIL" (get-in output [:result :stdout])))
+        (is (= "HEAD1234REALTAIL" (:content (read-ref output))))
+        (is (str/includes? (messages/tool-output-content output) (:output-ref output)))
+        (is (= :process-exit (:error-type failed)))
+        (is (= 3 (get-in failed [:result :exit])))
+        (is (= :timeout (:error-type timed-out)))
+        (is (= "partial" (get-in timed-out [:result :stdout]))))
+      (finally
+        (doseq [file (reverse (file-seq root))] (io/delete-file file true))))))

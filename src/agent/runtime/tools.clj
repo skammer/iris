@@ -7,6 +7,7 @@
    [agent.runtime.cancel :as cancel]
    [agent.runtime.events :as runtime-events]
    [agent.tools.core :as tools]
+   [agent.tools.outcome :as outcome]
    [agent.util :as util]
    [clojure.set :as set])
   (:import
@@ -39,6 +40,8 @@
              :error-data (dissoc data :preflight)
              :input (:input preflight)
              :terminate? false}
+      (:result data) (assoc :result (:result data))
+      (get-in data [:result :output-ref]) (assoc :output-ref (get-in data [:result :output-ref]))
       (or (:reason data) message)
       (assoc :reason (or (:reason data) message)))))
 
@@ -77,10 +80,12 @@
               (or (:result-text result)
                   (get-in result [:result :result-text])
                   (util/result-content (:result result)))
-              (util/result-content
-               (cond-> {:error (:error result)
-                        :type (some-> (:error-type result) name)}
-                 (:reason result) (assoc :reason (:reason result)))))})
+              (or (get-in result [:result :result-text])
+                  (util/result-content
+                   (cond-> {:error (:error result)
+                            :type (some-> (:error-type result) name)}
+                     (:reason result) (assoc :reason (:reason result))
+                     (contains? result :result) (assoc :result (:result result))))))})
 
 (defn- allowed-tool? [context tool-name]
   (let [allowed (set (map normalize-tool-name (:allowed-tools context)))]
@@ -160,6 +165,9 @@
         ;; execute-tool still enforces approval and runs its registry hooks.
         context* (assoc (:context preflight)
                         :preflighted? true
+                        :cancellation-token (cancel/cancellation-token opts)
+                        :save-tool-output! (when-let [save! (:save-tool-output! opts)]
+                                             #(save! (:context preflight) %))
                         :on-tool-update (update-fn sink preflight)
                         :tool-update! (update-fn sink preflight))]
     (event! sink
@@ -170,24 +178,30 @@
              :source-index (:source-index preflight)})
     (try
       (let [raw-result (tools/execute-tool registry (:tool-name preflight) (:input preflight) context*)
-            result* {:source-index (:source-index preflight)
-                     :tool-call-id (:tool-call-id preflight)
-                     :tool-name (:tool-name preflight)
-                     :status :ok
-                     :input (:input preflight)
-                     :result raw-result
-                     :terminate? (true? (:terminate raw-result))
-                     :duration-ms (util/duration-ms start)}
+            result* (merge (outcome/result-fields (:tool-name preflight) raw-result)
+                           {:source-index (:source-index preflight)
+                            :tool-call-id (:tool-call-id preflight)
+                            :tool-name (:tool-name preflight)
+                            :input (:input preflight)
+                            :terminate? (true? (:terminate raw-result))
+                            :duration-ms (util/duration-ms start)})
             override (when-let [after (:after-tool-call opts)]
-                       (after (assoc preflight
-                                     :context context*
-                                     :result result*
-                                     :duration-ms (:duration-ms result*))))
+                       (try
+                         (after (assoc preflight
+                                       :context context*
+                                       :result result*
+                                       :duration-ms (:duration-ms result*)))
+                         (catch Exception e
+                           {:diagnostics [{:code :after-tool-call-failed :message (.getMessage e)}]})))
             result (cond-> result*
                      (contains? override :result) (assoc :result (:result override))
                      (contains? override :status) (assoc :status (:status override))
                      (contains? override :terminate?) (assoc :terminate? (:terminate? override))
-                     (contains? override :terminate) (assoc :terminate? (:terminate override)))]
+                     (contains? override :terminate) (assoc :terminate? (:terminate override))
+                     (:diagnostics override) (assoc :diagnostics (:diagnostics override)))
+            result (if-let [preserve! (:preserve-result! opts)]
+                     (preserve! context* result)
+                     result)]
         (event! sink
                 :tool-execution-end
                 (event-base (assoc result :context context*))
@@ -195,7 +209,10 @@
         result)
       (catch Exception e
         (let [result (assoc (error-result preflight e)
-                            :duration-ms (util/duration-ms start))]
+                            :duration-ms (util/duration-ms start))
+              result (if-let [preserve! (:preserve-result! opts)]
+                       (preserve! context* result)
+                       result)]
           (event! sink
                   :tool-execution-end
                   (event-base (assoc result :context context*))
