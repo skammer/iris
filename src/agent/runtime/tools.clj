@@ -183,8 +183,9 @@
                             (fn [description input]
                               (cancel/throw-if-cancelled! opts)
                               (try
-                                (record! execution description input)
-                                (vreset! intent? true)
+                                (let [recorded (record! execution description input)]
+                                  (vreset! intent? true)
+                                  recorded)
                                 (catch Exception e
                                   (if (= :effect-already-recorded (:type (ex-data e)))
                                     (throw e)
@@ -194,7 +195,7 @@
 
                         :cancellation-token (cancel/cancellation-token opts)
                         :save-tool-output! (when-let [save! (:save-tool-output! opts)]
-                                             #(save! (:context preflight) %))
+                                             #(save! (assoc execution :tool-name (:tool-name preflight)) %))
                         :on-tool-update (update-fn sink preflight)
                         :tool-update! (update-fn sink preflight))]
     (event! sink

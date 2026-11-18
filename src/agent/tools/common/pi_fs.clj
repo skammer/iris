@@ -621,6 +621,7 @@
        :operation operation
        :parallel-safe? read?
        :timeout-ms timeout-ms)
+      :recovery-fn (when read? (constantly {:strategy :repeat-read :contract "workspace-read/v1"}))
       :execute-fn (fn [input context]
                     (fs/ensure-permission! context (if read? :read :write))
                     (try

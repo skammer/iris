@@ -302,7 +302,7 @@
       :else (constantly false))))
 
 (defn create-tool
-  [{:keys [description execute-fn validate-fn health-fn coerce-fn]}]
+  [{:keys [description execute-fn validate-fn health-fn coerce-fn recovery-fn resume-fn]}]
   (when-not (:malli-schema description)
     (throw (validation-error "tool description must include Malli input-schema"
                              {:tool-name (:name description)})))
@@ -314,11 +314,25 @@
         validator (if validate-fn
                     (fn [input] (validate-fn (base-validator (coerce* input))))
                     (fn [input] (base-validator (coerce* input))))]
-    (->BasicTool description
-                 execute-fn
-                 validator
-                 (or health-fn (fn [] {:healthy true}))
-                 (sensitive-fn description))))
+    (cond-> (->BasicTool description
+                         execute-fn
+                         validator
+                         (or health-fn (fn [] {:healthy true}))
+                         (sensitive-fn description))
+      recovery-fn (assoc :recovery-fn recovery-fn)
+      resume-fn (assoc :resume-fn resume-fn))))
+
+(defn recovery-policy [tool input]
+  (when-let [policy-fn (:recovery-fn tool)]
+    (let [{:keys [strategy contract window-seconds] :as policy} (policy-fn (effect-input input))]
+      (when (and (string? contract) (<= 1 (count contract) 200)
+                 (not ((:sensitive-fn tool) input))
+                 (case strategy
+                   :repeat-read (= :read (:operation (describe tool)))
+                   :idempotent (and (integer? window-seconds) (pos? window-seconds))
+                   :resume (some? (:resume-fn tool))
+                   false))
+        policy))))
 
 (defn create-execution-context
   ([] (create-execution-context {}))
@@ -482,15 +496,21 @@
                                                      :blocked
                                                      {:reason (.getMessage e)})
                                      (throw e)))
-               context** (cond-> context*
+               approved-context (cond-> context*
                            (:approval-id approval-decision)
                            (assoc :approval-id (:approval-id approval-decision))
 
                            (:reason approval-decision)
-                           (assoc :approval-reason (:reason approval-decision)))]
-           (when-let [record! (:record-tool-intent! context**)]
-             (record! tool-description (effect-input validated-input)))
-           (let [run-hook (fn [details]
+                           (assoc :approval-reason (:reason approval-decision)))
+               recorded (when-let [record! (:record-tool-intent! approved-context)]
+                            (record! (if-let [policy (recovery-policy tool validated-input)]
+                                       (assoc tool-description :recovery-policy policy)
+                                       tool-description)
+                                     (effect-input validated-input)))
+                 context** (merge (dissoc approved-context :effect-key :checkpoint-tool-effect! :effect-resume)
+                                  (select-keys (when (map? recorded) recorded)
+                                                        [:effect-key :checkpoint-tool-effect! :effect-resume]))
+                 run-hook (fn [details]
                             (when-let [postprocess (:after-execute registry)]
                               (try
                                 (postprocess (merge (hook-context tool-description validated-input context**)
@@ -498,7 +518,9 @@
                                 (catch Exception _ nil))))
                  result (try
                           (execute-effect! registry tool-name validated-input context**
-                                           #((:execute-fn tool) (effect-input validated-input) context**))
+                                           #(if (contains? context** :effect-resume)
+                                              ((:resume-fn tool) (:effect-resume context**) context**)
+                                              ((:execute-fn tool) (effect-input validated-input) context**)))
                           (catch Exception e
                             (run-hook {:error e :duration-ms (util/duration-ms start-ns) :is-error true})
                             (emit-tool-end! emit* context** tool-description tool-name validated-input start-ns
@@ -513,7 +535,7 @@
              (emit-tool-end! emit* context** tool-description tool-name validated-input start-ns
                              (if failure :failed :succeeded)
                              (cond-> {:result final-result} failure (merge failure)))
-             final-result)))))))
+             final-result))))))
 
 (defn registry-health
   [registry]

@@ -133,7 +133,8 @@
          tool-name (some-> (:tool-name approval) keyword)
          registry (:tool-registry system)
          tool (tools/get-tool registry tool-name)
-         data-dir (get-in system [:config :iris :data-dir])]
+         data-dir (get-in system [:config :iris :data-dir])
+         storage-policy (tool-results/storage-policy system)]
      (when-not wait
        (throw (tools/tool-error :approval-not-found "Approval checkpoint not found" {:approval-id approval-id})))
      (when-not (= :waiting (:phase wait))
@@ -160,8 +161,10 @@
                                                  current approval-id tool-name normalized context)))))
                     (effects/start! store context description input)
                     (vreset! intent? true))
+           artifact-context (assoc context :tool-name tool-name)
            context* (cond-> (assoc context :record-tool-intent! claim!)
-                      data-dir (assoc :save-tool-output! #(tool-results/save! data-dir (:session-id wait) %)))
+                      data-dir (assoc :save-tool-output! #(tool-results/save! data-dir (:session-id wait)
+                                                                            storage-policy artifact-context %)))
            execute! (fn []
                       (try
                         {:receipt (outcome/result-fields
@@ -175,7 +178,7 @@
        (when @token
          (let [settlement (try
                             (let [receipt (if data-dir
-                                            (tool-results/preserve! data-dir (:session-id wait) receipt)
+                                            (tool-results/preserve! data-dir (:session-id wait) storage-policy artifact-context receipt)
                                             receipt)]
                               (when @intent? (effects/settle! store context description receipt))
                               {:phase (if (= :ok (:status receipt)) :succeeded (error-phase description error-type))

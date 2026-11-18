@@ -91,3 +91,41 @@
         (spit file (pr-str {:session-id "session" :text "a😀b"}))
         (is (= {:result_id id :offset 1 :next_offset 3 :total_chars 4 :eof false :content "😀"}
                (results/read-result dir "session" {:result_id id :offset 1 :limit 1})))))))
+
+(deftest session-quota-and-atomic-artifact-metadata
+  (with-dir
+    (fn [dir]
+      (let [policy (merge results/default-policy {:max-session-bytes 75 :max-total-bytes 150})
+            write! #(.write ^java.io.Writer % (apply str (repeat 30 "x")))
+            save #(results/save! dir % policy {:request-id "request" :tool-call-id "call"} write!)
+            id (save "owner")
+            page (results/read-result dir "owner" {:result_id id})]
+        (is (= "call" (get-in page [:artifact :tool-call-id])))
+        (is (re-matches #"[0-9a-f]{64}" (get-in page [:artifact :sha256])))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"quota" (save "owner")))
+        (is (string? (save "another")))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"quota" (save "third")))
+        (is (empty? (filter #(str/starts-with? (.getName %) ".pending-")
+                            (file-seq (io/file dir)))))))))
+
+(deftest prunes-only-orphans-and-keeps-fork-reference
+  (with-dir
+    (fn [dir]
+      (let [store (sqlite/create-store {:path (str dir "/iris.db")})
+            owner (:id (sqlite/create-session! store "source"))
+            fork (:id (sqlite/create-session! store "fork"))
+            save #(results/save! dir owner (fn [writer] (.write ^java.io.Writer writer ^String %)))
+            pinned (save "artifact in fork")
+            orphan (save "unpublished artifact")
+            storage {:orphan-retention-days 1}]
+        (try
+          (sqlite/append-message! store fork "assistant"
+                                  (str "Original result " pinned))
+          (doseq [id [pinned orphan]]
+            (is (.setLastModified (io/file dir "tool-results" (str id ".result")) 1)))
+          (is (= [orphan] (mapv :id (:candidates (results/prune-orphans! store dir storage false)))))
+          (is (= "unpublished artifact" (:content (results/read-result dir owner {:result_id orphan}))))
+          (is (pos? (:reclaimed-bytes (results/prune-orphans! store dir storage true))))
+          (is (= "artifact in fork" (:content (results/read-result dir owner {:result_id pinned}))))
+          (is (thrown? clojure.lang.ExceptionInfo (results/read-result dir owner {:result_id orphan})))
+          (finally (sqlite/close-store! store)))))))

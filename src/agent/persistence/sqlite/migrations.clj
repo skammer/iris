@@ -10,7 +10,7 @@
    (java.nio.charset StandardCharsets)
    (java.security MessageDigest)))
 
-(def latest-schema-version 22)
+(def latest-schema-version 23)
 
 (def ^:private metadata-table "schema_migration_meta")
 
@@ -124,6 +124,11 @@
     :id "022-effect-recovery"
     :name "effect-recovery"
     :up-resource "agent/persistence/sqlite/migrations/022-effect-recovery.up.sql"
+    :irreversible? true}
+   {:version 23
+    :id "023-user-answer-checkpoint"
+    :name "user-answer-checkpoint"
+    :up-resource "agent/persistence/sqlite/migrations/023-user-answer-checkpoint.up.sql"
     :irreversible? true}])
 
 (defn descriptor-by-version [version]

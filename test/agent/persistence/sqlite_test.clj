@@ -2,6 +2,7 @@
   (:require
    [agent.persistence.sqlite.common :as sqlite-common]
    [agent.persistence.sqlite.events :as sqlite-events]
+   [agent.persistence.sqlite.migrations :as migrations]
    [agent.persistence.sqlite :as sqlite]
    [agent.persistence.sqlite.requests :as requests]
    [clojure.java.io :as io]
@@ -75,6 +76,43 @@
     (is (= 0 (get-in health [:details :tool-approval-count])))
     (is (true? (get-in health [:details :up-to-date?])))
     (io/delete-file path true)))
+
+(deftest additive-upgrade-reopens-existing-transcript-and-preserves-rollback-snapshot
+  (let [path (temp-db-path)
+        snapshot (temp-db-path)
+        old-descriptors (filterv #(<= (:version %) 19) migrations/migration-descriptors)]
+    (try
+      (let [session-id (with-redefs [migrations/migration-descriptors old-descriptors
+                                     migrations/latest-schema-version 19]
+                         (let [store (sqlite/create-store {:path path})]
+                           (try
+                             (let [id (:id (sqlite/create-session! store "Before upgrade"))]
+                               (sqlite/append-message! store id "user" "Keep this request")
+                               (sqlite/append-message! store id "assistant" "Keep this response")
+                               (is (= 19 (sqlite/schema-version store)))
+                               id)
+                             (finally (sqlite/close-store! store)))))
+            _ (io/copy (io/file path) (io/file snapshot))
+            next-store (sqlite/create-store {:path path})]
+        (try
+          (is (= migrations/latest-schema-version (sqlite/schema-version next-store)))
+          (is (= ["Keep this request" "Keep this response"]
+                 (mapv :content (sqlite/list-messages next-store session-id))))
+          (is (sqlite-common/with-connection next-store
+                #(every? (partial sqlite-common/table-exists? %)
+                         ["user_answer_waits" "chat_workflows" "tool_effect_recovery"])))
+          (finally (sqlite/close-store! next-store)))
+        (with-redefs [migrations/migration-descriptors old-descriptors
+                      migrations/latest-schema-version 19]
+          (let [store (sqlite/create-store {:path snapshot})]
+            (try
+              (is (= 19 (sqlite/schema-version store)))
+              (is (= ["Keep this request" "Keep this response"]
+                     (mapv :content (sqlite/list-messages store session-id))))
+              (finally (sqlite/close-store! store))))))
+      (finally
+        (io/delete-file path true)
+        (io/delete-file snapshot true)))))
 
 (deftest sqlite-tool-approval-decision-is-pending-cas-test
   (let [path (temp-db-path)
