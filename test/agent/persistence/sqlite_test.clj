@@ -3,6 +3,7 @@
    [agent.persistence.sqlite.common :as sqlite-common]
    [agent.persistence.sqlite.events :as sqlite-events]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.requests :as requests]
    [clojure.java.io :as io]
    [clojure.test :refer [deftest is]])
   (:import
@@ -139,6 +140,66 @@
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))
+
+(deftest sqlite-chat-request-reconciles-only-abandoned-work
+  (let [path (temp-db-path)
+        live (requests/new-owner)
+        old (assoc (requests/new-owner) :owner_started_at "1970-01-01T00:00:00Z")
+        store (sqlite/create-store {:path path})
+        waiting (:id (sqlite/create-session! store "waiting"))
+        answered (:id (sqlite/create-session! store "answered"))
+        unknown (:id (sqlite/create-session! store "unknown"))
+        running (:id (sqlite/create-session! store "running"))]
+    (try
+      (try
+        (is (:new? (requests/admit! store old waiting "queued" "input")))
+        (is (false? (:new? (requests/admit! store old waiting "queued" "input"))))
+        (is (= :request-id-conflict
+               (try (requests/admit! store old waiting "queued" "changed")
+                    (catch Exception error (:type (ex-data error))))))
+        (sqlite/append-message! store waiting "user" "queued input"
+                                {:metadata {:request-id "queued" :queued true}
+                                 :excluded-from-context? true :select-leaf? false})
+        (doseq [[session request-id owner] [[answered "answered" old]
+                                           [unknown "unknown" old]
+                                           [running "running" live]]]
+          (requests/admit! store owner session request-id "input")
+          (is (string? (requests/activate! store owner session request-id))))
+        (doseq [[session request-id] [[unknown "unknown"] [running "running"]]]
+          (let [attempt-id (:attempt-id (requests/get-request store request-id))]
+            (sqlite-common/with-connection
+             store #(sqlite-common/execute! %
+                                            ["INSERT INTO tool_effects
+                                               (session_id, request_id, attempt_id, step, call_id, tool_name, input_hash, replay, phase, started_at)
+                                             VALUES (?, ?, ?, 0, 'once', 'write', 'probe', 'unsafe', 'intent', ?)"
+                                             session request-id attempt-id (sqlite-common/now-str)]))))
+        (sqlite/create-task! store {:id "a2a-answered" :session-id answered :request-id "answered"})
+        (sqlite/create-task! store {:id "a2a-unknown" :session-id unknown :request-id "unknown"})
+        (sqlite/append-message! store answered "assistant" "committed answer"
+                                {:metadata {:request-id "answered" :request-terminal :completed}})
+        (sqlite/append-message! store unknown "assistant" "tool narration"
+                                {:metadata {:request-id "unknown"}})
+        (finally (sqlite/close-store! store)))
+      (let [reopened (sqlite/create-store {:path path})]
+        (try
+          (requests/reconcile! reopened)
+          (is (= :interrupted (:phase (requests/get-request reopened "queued"))))
+          (let [message (first (sqlite/list-messages reopened waiting))]
+            (is (true? (get-in message [:metadata :interrupted?])))
+            (is (nil? (get-in message [:metadata :queued])))
+            (is (:excluded-from-context? message)))
+          (is (= :completed (:phase (requests/get-request reopened "answered"))))
+          (is (= "committed answer" (get-in (sqlite/get-task reopened "a2a-answered") [:result :content])))
+          (is (= :unknown (:phase (requests/get-request reopened "unknown"))))
+          (is (= "TASK_STATE_FAILED" (:status (sqlite/get-task reopened "a2a-unknown"))))
+          (is (= :active (:phase (requests/get-request reopened "running"))))
+          (is (= [{:phase "intent" :request_id "running"}
+                  {:phase "unknown" :request_id "unknown"}]
+                 (sqlite-common/with-connection
+                  reopened #(sqlite-common/select-many % ["SELECT phase, request_id FROM tool_effects ORDER BY request_id"] identity))))
+          (is (zero? (requests/settle! reopened old "unknown" {:result {:content "late"}})))
+          (finally (sqlite/close-store! reopened))))
+      (finally (io/delete-file path true)))))
 
 (deftest sqlite-restart-handoff-survives-reopen-and-reuses-message-test
   (let [path (temp-db-path)

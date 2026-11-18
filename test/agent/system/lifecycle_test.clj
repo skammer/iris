@@ -10,6 +10,7 @@
             [agent.memory.idle :as idle]
             [agent.memory.magi-review :as review]
             [agent.persistence.sqlite :as sqlite]
+            [agent.persistence.sqlite.requests :as requests]
             [agent.runtime.trace :as trace]
             [agent.skills :as skills]
             [agent.system :as system]
@@ -40,9 +41,7 @@
 
 (deftest startup-and-soft-reload-keep-the-same-dependency-contract
   (let [observer-events (atom [])
-        database (java.io.File/createTempFile "iris-lifecycle" ".db")
         cfg (-> (config/load-config nil)
-                (assoc-in [:storage :sqlite :path] (.getPath database))
                 (assoc-in [:tools :wasm-bundles]
                           {:enabled? true :dev-roots ["export/homeassistant-wasm-skill"]
                            :enabled [] :settings {}}))]
@@ -68,9 +67,7 @@
                 (is (= [(:observer current)] @observer-events))
                 (is (= [(:trace current)] @observed)))))
           (is (identical? (:chat-service initial) (:chat-service (system/current-system initial))))
-          (finally
-            (system/close-system! (system/current-system initial))
-            (.delete database)))))))
+          (finally (system/close-system! (system/current-system initial))))))))
 
 (deftest component-construction-closes-acquired-resources
   (doseq [fail-at [:telemetry :tools]]
@@ -235,3 +232,35 @@
         (system/close-system! old)
         (system/close-system! old)
         (is (= [::old-telegram ::new-telegram] @closed))))))
+
+(deftest duplicate-durable-admission-reuses-live-and-settled-outcome
+  (let [database (java.io.File/createTempFile "iris-request" ".db")
+        store (sqlite/create-store {:path (.getAbsolutePath database)})
+        runtime (assoc (base-system) :store store :chat-service (chat/create-service))
+        session (:id (sqlite/create-session! store "dedupe"))
+        entered (promise) release (promise) runs (atom 0)
+        opts {:session-id session :request-id "same-request"
+              :messages [{:role "user" :content "once"}]}]
+    (reset! (:system-ref runtime) runtime)
+    (with-redefs [turn/run-turn! (fn [_ run-opts]
+                                  (swap! runs inc)
+                                  (deliver entered (get-in run-opts [:context :request-attempt-id]))
+                                  @release
+                                  {:content "answer" :stop-reason :completed})]
+      (try
+        (let [first-turn (chat/submit-turn! runtime opts)]
+          (is (string? (deref entered 3000 nil)))
+          (is (identical? first-turn (chat/submit-turn! runtime opts)))
+          (is (= :request-id-conflict
+                 (try (chat/submit-turn! runtime (assoc-in opts [:messages 0 :content] "changed"))
+                      (catch Exception error (:type (ex-data error))))))
+          (is (= :active (:phase (requests/get-request store "same-request"))))
+          (deliver release true)
+          (is (= "answer" (get-in (deref first-turn 3000 nil) [:result :content])))
+          (is (= :completed (:phase (requests/get-request store "same-request"))))
+          (is (= :completed (:stop-reason (chat/run! runtime opts))))
+          (is (= 1 @runs)))
+        (finally
+          (deliver release true)
+          (system/close-system! runtime)
+          (.delete database))))))

@@ -4,9 +4,12 @@
    [agent.api.responses :as responses]
    [agent.chat :as chat]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.tasks :as tasks]
+   [agent.security :as security]
    [agent.sessions.service :as sessions]
    [clojure.string :as str])
   (:import
+   (java.sql SQLException)
    (java.util UUID)))
 
 (def ^:private a2a-content-type "application/a2a+json")
@@ -28,6 +31,7 @@
     401 "UNAUTHORIZED"
     404 "NOT_FOUND"
     409 "CONFLICT"
+    429 "RESOURCE_EXHAUSTED"
     500 "INTERNAL"
     503 "UNAVAILABLE"
     "UNKNOWN"))
@@ -157,16 +161,16 @@
                           :result result
                           :error (when (:error? result) (:content result))})))
 
-(defn- submit-task! [system {:keys [id session-id request-id prompt]}]
-  (let [store (:store system)]
-    (try
-      (chat/submit-turn! system {:messages [{:role "user" :content prompt}]
-                                 :session-id session-id
-                                 :request-id request-id
-                                 :start! #(= "TASK_STATE_WORKING" (:status (sqlite/mark-task-started! store id)))
-                                 :settle! #(settle-task! store id %)})
-      (catch Exception error
-        (settle-task! store id {:error error})))))
+(defn- submit-task! [system {:keys [id session-id request-id prompt] :as task-input}]
+  (let [store (:store system)
+        task (volatile! nil)]
+    (chat/submit-turn! system {:messages [{:role "user" :content prompt}]
+                               :session-id session-id
+                               :request-id request-id
+                               :on-admit! #(vreset! task (tasks/create-task-on-connection! % task-input))
+                               :start! #(= "TASK_STATE_WORKING" (:status (sqlite/mark-task-started! store id)))
+                               :settle! #(settle-task! store id %)})
+    @task))
 
 (defn- live-task-state [system task]
   (let [status (:status task)]
@@ -226,8 +230,8 @@
 
 (defn- task->a2a
   ([system task] (task->a2a system task nil))
-  ([system task {:keys [history-length]}]
-   (let [state (live-task-state system task)
+  ([system task {:keys [history-length submitted?]}]
+   (let [state (if submitted? (:status task) (live-task-state system task))
          history (when (and history-length (pos? history-length))
                    (let [messages (->> (sessions/list-messages system (:session-id task))
                                        (filter #(= (:request-id task)
@@ -245,32 +249,38 @@
        (seq (task-artifacts task)) (assoc :artifacts (task-artifacts task))
        (seq history) (assoc :history history)))))
 
-(defn- create-and-submit! [system message body idem-key {:keys [message-id context-id task-id prompt]}]
+(defn- existing-task-response [system task request]
+  (if (= (security/canonical-json request) (security/canonical-json (:request task)))
+    (a2a-response 200 {:task (task->a2a system task)})
+    (a2a-error-response 409 "IDEMPOTENCY_CONFLICT" "Idempotency key was already used for a different message")))
+
+(defn- create-and-submit! [system task-request idem-key {:keys [message-id context-id task-id prompt]}]
   (let [store (:store system)]
     (try
       (chat/with-admission!
         system
         (fn []
           (if-let [task (sqlite/get-task-by-idempotency-key store idem-key)]
-            (a2a-response 200 {:task (task->a2a system task)})
+            (existing-task-response system task task-request)
             (let [{:keys [error context-id]} (task-context-id system context-id task-id)]
               (if error
                 error
-                (let [task (sqlite/create-task! store
-                                                {:session-id context-id
-                                                 :request-id (str (UUID/randomUUID))
-                                                 :idempotency-key idem-key
-                                                 :message-id message-id
-                                                 :prompt prompt
-                                                 :request {:message message
-                                                           :configuration (:configuration body)
-                                                           :metadata (:metadata body)}})
-                      response (a2a-response 200 {:task (task->a2a system task)})]
-                  (submit-task! system task)
-                  response))))))
+                (let [task (submit-task! system {:id (str (UUID/randomUUID))
+                                                  :session-id context-id
+                                                  :request-id (str (UUID/randomUUID))
+                                                  :idempotency-key idem-key
+                                                  :message-id message-id
+                                                  :prompt prompt
+                                                  :request task-request})]
+                  (a2a-response 200 {:task (task->a2a system task {:submitted? true})})))))))
+      (catch SQLException error
+        (if-let [task (sqlite/get-task-by-idempotency-key store idem-key)]
+          (existing-task-response system task task-request)
+          (throw error)))
       (catch clojure.lang.ExceptionInfo error
-        (if (contains? #{:chat-draining :chat-service-stopped} (:type (ex-data error)))
-          (a2a-error-response 503 "UNAVAILABLE" (.getMessage error))
+        (case (:type (ex-data error))
+          (:chat-draining :chat-service-stopped) (a2a-error-response 503 "UNAVAILABLE" (.getMessage error))
+          :chat-overloaded (a2a-error-response 429 "RESOURCE_EXHAUSTED" (.getMessage error))
           (throw error))))))
 
 (defn send-message [system request]
@@ -282,10 +292,11 @@
         (if error
           error
           (let [idem-key (idempotency-key request message-id)
-                store (:store system)]
+                store (:store system)
+                task-request {:message message :configuration (:configuration body) :metadata (:metadata body)}]
             (if-let [existing (sqlite/get-task-by-idempotency-key store idem-key)]
-              (a2a-response 200 {:task (task->a2a system existing)})
-              (create-and-submit! system message body idem-key normalized))))))))
+              (existing-task-response system existing task-request)
+              (create-and-submit! system task-request idem-key normalized))))))))
 
 (defn get-task [system request task-id]
   (if-let [task (sqlite/get-task (:store system) task-id)]

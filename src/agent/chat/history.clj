@@ -114,8 +114,10 @@
      assistant-message)))
 
 (defn message-extra
-  ([payload]
-   (select-keys payload [:content-blocks :tool-calls :tool-call-id :metadata :excluded-from-context?]))
+  ([{:keys [role final? stop-reason] :as payload}]
+   (cond-> (select-keys payload [:content-blocks :tool-calls :tool-call-id :metadata :excluded-from-context?])
+     (and (= "assistant" role) final? stop-reason)
+     (assoc-in [:metadata :request-terminal] stop-reason)))
   ([payload request-id]
    (with-request-metadata (message-extra payload) request-id)))
 

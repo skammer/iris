@@ -15,13 +15,14 @@
    [agent.memory.idle :as memory-idle]
    [agent.memory.magi-review :as memory-magi-review]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.requests :as requests]
    [agent.restart-handoff :as restart-handoff]
    [agent.system.components :as components]
    [agent.system.health :as system-health]
    [agent.system.resources :as resources]
    [agent.util :as util]))
 
-(declare reload! start-api! current-system)
+(declare reload! start-api! current-system close-system!)
 
 (defn- system-control
   [system-ref]
@@ -43,7 +44,12 @@
                                                        health-registry
                                                        control)]
      (reset! system-ref system*)
-     system*)))
+     (try
+       (requests/reconcile! (:store system*))
+       system*
+       (catch Throwable error
+         (close-system! system*)
+         (throw error))))))
 
 (defn current-system
   [system]

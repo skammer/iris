@@ -10,7 +10,7 @@
    (java.nio.charset StandardCharsets)
    (java.security MessageDigest)))
 
-(def latest-schema-version 15)
+(def latest-schema-version 17)
 
 (def ^:private metadata-table "schema_migration_meta")
 
@@ -89,6 +89,16 @@
     :id "015-project-autocomplete"
     :name "project-autocomplete"
     :up-resource "agent/persistence/sqlite/migrations/015-project-autocomplete.up.sql"
+    :irreversible? true}
+   {:version 16
+    :id "016-chat-requests"
+    :name "chat-requests"
+    :up-resource "agent/persistence/sqlite/migrations/016-chat-requests.up.sql"
+    :irreversible? true}
+   {:version 17
+    :id "017-tool-effects"
+    :name "tool-effects"
+    :up-resource "agent/persistence/sqlite/migrations/017-tool-effects.up.sql"
     :irreversible? true}])
 
 (defn descriptor-by-version [version]
