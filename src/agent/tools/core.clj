@@ -3,6 +3,7 @@
    permission checks, approval hooks, lifecycle hooks, and normalized execution
    receipts consumed by the runtime loop."
   (:require
+   [agent.tools.outcome :as outcome]
    [agent.util :as util]
    [clojure.set :as set]
    [clojure.string :as str]
@@ -487,45 +488,30 @@
 
                            (:reason approval-decision)
                            (assoc :approval-reason (:reason approval-decision)))]
-         (try
-           (let [result (execute-effect! registry
-                                         tool-name
-                                         validated-input
-                                         context**
-                                         #((:execute-fn tool) (effect-input validated-input) context**))
-                 duration-ms (util/duration-ms start-ns)
-                 final-result (if-let [postprocess (:after-execute registry)]
-                                (let [hook-result (postprocess (assoc (hook-context tool-description validated-input context**)
-                                                                      :result result
-                                                                      :duration-ms duration-ms
-                                                                      :is-error false))]
-                                  (or (:result hook-result) result))
-                                result)]
-             (emit-tool-end! emit*
-                             context**
-                             tool-description
-                             tool-name
-                             validated-input
-                             start-ns
-                             :succeeded
-                             {:result final-result})
-             final-result)
-           (catch Exception e
-             (let [duration-ms (util/duration-ms start-ns)]
-               (when-let [postprocess (:after-execute registry)]
-                 (postprocess (assoc (hook-context tool-description validated-input context**)
-                                     :error e
-                                     :duration-ms duration-ms
-                                     :is-error true)))
-               (emit-tool-end! emit*
-                               context**
-                               tool-description
-                               tool-name
-                               validated-input
-                               start-ns
-                               :failed
-                               {:error (.getMessage e)})
-               (throw e))))))))))
+           (let [run-hook (fn [details]
+                            (when-let [postprocess (:after-execute registry)]
+                              (try
+                                (postprocess (merge (hook-context tool-description validated-input context**)
+                                                    details))
+                                (catch Exception _ nil))))
+                 result (try
+                          (execute-effect! registry tool-name validated-input context**
+                                           #((:execute-fn tool) (effect-input validated-input) context**))
+                          (catch Exception e
+                            (run-hook {:error e :duration-ms (util/duration-ms start-ns) :is-error true})
+                            (emit-tool-end! emit* context** tool-description tool-name validated-input start-ns
+                                            :failed {:error (.getMessage e)})
+                            (throw e)))
+                 failure (outcome/returned-error tool-name result)
+                 hook-result (run-hook {:result result
+                                        :duration-ms (util/duration-ms start-ns)
+                                        :is-error (boolean failure)
+                                        :error (when failure (ex-info (:reason failure) failure))})
+                 final-result (or (:result hook-result) result)]
+             (emit-tool-end! emit* context** tool-description tool-name validated-input start-ns
+                             (if failure :failed :succeeded)
+                             (cond-> {:result final-result} failure (merge failure)))
+             final-result)))))))
 
 (defn registry-health
   [registry]

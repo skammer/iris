@@ -49,7 +49,8 @@
 (defn- mcp-result-text [receipt]
   (when (map? (:result receipt))
     (let [{:keys [content isError] :as result} (:result receipt)]
-      (when (and (contains? #{:ok :completed} (keyword (:status receipt)))
+      (when (and (or (contains? #{:ok :completed} (keyword (:status receipt)))
+                      (= :mcp-tool-error (:error-type receipt)))
                  (not (contains? result :structuredContent))
                  (sequential? content) (seq content)
                  (every? #(and (= "text" (:type %)) (string? (:text %))) content))
@@ -77,12 +78,24 @@
   ([receipt] (tool-output-content receipt defaults/tool-output-max-chars))
   ([receipt tool-output-max-chars]
    (let [text (full-tool-output-content receipt)]
-     (if (and (> (count text) tool-output-max-chars) (:output-ref receipt))
+     (cond
+       (and (:output-ref receipt) (get-in receipt [:result :output-ref]))
+       (str (output-reference-text (:output-ref receipt)) "\n"
+            (let [limit (max 0 (- tool-output-max-chars 200))
+                  start (max 0 (- (count text) limit))
+                  start (if (and (< start (count text))
+                                 (Character/isLowSurrogate (.charAt ^String text start)))
+                          (inc start)
+                          start)]
+              (str (when (pos? start) "[Showing the end of the preview.]\n")
+                   (subs text start))))
+
+       (and (:output-ref receipt) (> (count text) tool-output-max-chars))
        (str (output-reference-text (:output-ref receipt))
             "\nTotal characters: " (count text) "\nPreview (incomplete):\n"
             (subs text 0 (min 2000 tool-output-max-chars)))
-       ;; Never discard a result that has no durable recovery reference.
-       text))))
+
+       :else text))))
 
 (defn- tool-output-message [tool-call receipt tool-output-max-chars]
   {:role "tool"

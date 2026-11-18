@@ -81,3 +81,13 @@
     (with-redefs [sqlite/current-llm-context
                   (fn [& _] [{:role "tool" :content text :tool-call-id "call"}])]
       (is (= text (get-in (history/session-messages {} "session") [0 :content 0 :content]))))))
+
+(deftest reads-artifacts-written-in-the-legacy-format
+  (with-dir
+    (fn [dir]
+      (let [id "07fbb1a1-4e98-4cda-a936-1dc05a600725"
+            file (io/file dir "tool-results" (str id ".edn"))]
+        (io/make-parents file)
+        (spit file (pr-str {:session-id "session" :text "a😀b"}))
+        (is (= {:result_id id :offset 1 :next_offset 3 :total_chars 4 :eof false :content "😀"}
+               (results/read-result dir "session" {:result_id id :offset 1 :limit 1})))))))

@@ -1,7 +1,8 @@
 (ns agent.kernel.runtime
   (:require
    [agent.kernel.ops :as ops]
-   [agent.kernel.schema :as schema]))
+   [agent.kernel.schema :as schema]
+   [agent.tools.outcome :as outcome]))
 
 (declare execute-directive!)
 
@@ -49,33 +50,21 @@
    :reason (str "Directive " (name (:type directive)) " is not supported by this kernel host")})
 
 (defn- batch-result->receipt [result]
-  (let [base (cond-> {:directive :tool-call
-                      :tool-name (:tool-name result)
-                      :input (:input result)}
-               (:tool-call-id result) (assoc :tool-call-id (:tool-call-id result)))]
+  (let [receipt (assoc (select-keys result [:tool-name :input :tool-call-id :result :status
+                                           :output-ref :diagnostics :error-type :reason])
+                       :directive :tool-call)]
     (if (= :ok (:status result))
-      (assoc base
-             :status :ok
-             :result (:result result))
-      (let [error-type (:error-type result)]
-        (case error-type
-          :approval-required
-          (cond-> (assoc base
-                         :status :approval-required
-                         :reason (:error result))
-            (get-in result [:error-data :approval-id])
-            (assoc :approval-id (get-in result [:error-data :approval-id])))
+      receipt
+      (case (:error-type result)
+        :approval-required
+        (cond-> (assoc receipt :status :approval-required)
+          (get-in result [:error-data :approval-id])
+          (assoc :approval-id (get-in result [:error-data :approval-id])))
 
-          (:tool-blocked :permission-denied :path-not-allowed)
-          (assoc base
-                 :status :denied
-                 :reason (:error result)
-                 :error-type error-type)
+        (:tool-blocked :permission-denied :path-not-allowed)
+        (assoc receipt :status :denied)
 
-          (assoc base
-                 :status :error
-                 :reason (:error result)
-                 :error-type error-type))))))
+        receipt))))
 
 (defn- exception->tool-receipt [directive context error]
   (let [base (tool-receipt-base directive context)
@@ -158,9 +147,8 @@
            (if (or yolo? execute-safe-tools? (:approval-id context*) (:approval_id context*))
              (try
                (let [result (ops/execute-agent-tool! ops parent-agent-id (keyword tool-name) input context*)]
-                 (assoc (tool-receipt-base directive context*)
-                        :status :ok
-                        :result result))
+                 (merge (tool-receipt-base directive context*)
+                        (outcome/result-fields tool-name result)))
                (catch Exception e
                  (exception->tool-receipt directive context* e)))
              (blocked-tool-receipt directive))))

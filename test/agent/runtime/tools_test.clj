@@ -308,3 +308,25 @@
                     {:permissions #{:a}}
                     {:after-tool-call (fn [_] {:result {:value 2}})})
                    [:results 0 :result])))))
+
+(deftest returned-failures-retain-evidence-and-stable-status
+  (let [events (atom [])
+        reg (registry (safe-read-tool :remote (constantly {:isError true :content [{:type "text" :text "denied"}]})))
+        batch (runtime-tools/execute-batch! reg [{:tool-name :remote :input {:value 1}}]
+                                           {:permissions #{:remote}}
+                                           {:event-sink #(swap! events conj %)})
+        failure (first (:results batch))]
+    (is (= :error (:status failure)))
+    (is (= :mcp-tool-error (:error-type failure)))
+    (is (= "denied" (get-in failure [:result :content 0 :text])))
+    (is (= "error" (get-in (last @events) [:payload :status])))))
+
+(deftest post-call-failure-retains-effect-outcome
+  (let [reg (registry (safe-read-tool :fetch (constantly {:value 2})))
+        batch (runtime-tools/execute-batch! reg [{:tool-name :fetch :input {:value 1}}]
+                                           {:permissions #{:fetch}}
+                                           {:after-tool-call (fn [_] (throw (ex-info "bad hook" {})))})
+        receipt (first (:results batch))]
+    (is (= :ok (:status receipt)))
+    (is (= {:value 2} (:result receipt)))
+    (is (= :after-tool-call-failed (get-in receipt [:diagnostics 0 :code])))))
