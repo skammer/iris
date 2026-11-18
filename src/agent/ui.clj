@@ -76,7 +76,7 @@
       :tabindex (if selected? 0 -1)
       "data-route" (ui-routes/route-path {:tab (:key tab)})
       "data-on:click" (str "@get('/ui/route?tab=" (name (:key tab))
-                           "&client_id=' + window.irisUiClientId)")}
+                           "&client_id=' + window.irisUiClientId, {requestCancellation: window.irisRouteController})")}
      [:span.ui-card-tab__label (:label tab)]]))
 
 (defn- shell-card-tab-clip-defs []
