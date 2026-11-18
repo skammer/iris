@@ -9,11 +9,9 @@
    [agent.chat :as chat]
    [agent.config :as config]
    [agent.defaults :as defaults]
+   [agent.security :as security]
    [clojure.core.async :as async]
    [clojure.string :as str]))
-
-(defn- complete! [system messages {:keys [session-id]}]
-  (chat/run! system {:messages messages :session-id session-id}))
 
 (defn- chat-stream-progress-event? [event session-id]
   (and (= "session" (:entity-type event))
@@ -50,7 +48,7 @@
        :total_tokens (long (or (:tokens usage) (+ prompt completion)))
        :prompt_tokens_details {:cached_tokens (long (or (:cached-tokens usage) 0))}})))
 
-(defn- openai-style-completion [system session-id content usage]
+(defn- openai-style-completion [system session-id request-id content usage]
   (let [llm (config/active-provider-config (get-in system [:config :llm]))]
     (cond-> {:id (str "chatcmpl-" (System/currentTimeMillis))
              :object "chat.completion"
@@ -61,17 +59,20 @@
                         :finish_reason "stop"
                         :message {:role "assistant"
                                   :content content}}]}
+      request-id (assoc :request_id request-id)
       (map? usage) (assoc :usage (openai-style-usage usage)))))
 
 (defn- stream-response
-  [system request messages session-id]
+  [system request {:keys [messages session-id request-id journal-id]}]
   (let [stream-id (str "chatcmpl-" (System/currentTimeMillis))
         final-fallback-ms 1000
         llm (config/active-provider-config (get-in system [:config :llm]))
         provider (name (:provider llm))
         model (:model llm)
         broker-instance (or (:event-bus system) (:broker system))
+        saw-delta? (volatile! false)
         send-delta! (fn [channel delta]
+                      (vreset! saw-delta? true)
                       (streaming/send-sse-chunk! channel
                                                  {:id stream-id
                                                   :object "chat.completion.chunk"
@@ -93,8 +94,9 @@
                                                     :session_id session-id
                                                     :event (ser/event->response event)})))
         finish! (fn [ctx result-value]
-                  (when (:error? (:result result-value))
-                    (send-delta! ctx (get-in result-value [:result :content])))
+                  (let [{:keys [content error?]} (:result result-value)]
+                    (when (and (not (str/blank? content)) (or error? (not @saw-delta?)))
+                      (send-delta! ctx content)))
                   (streaming/send-sse-chunk!
                    ctx
                    (cond-> {:id stream-id
@@ -128,16 +130,18 @@
                         #(chat/run! system
                                     {:messages messages
                                      :session-id session-id
+                                     :request-id journal-id
                                      :stream? true}))]
          (streaming/send-sse-chunk! ctx
-                                    {:id stream-id
+                                    (cond-> {:id stream-id
                                      :object "chat.completion.chunk"
                                      :session_id session-id
                                      :provider provider
                                      :model model
                                      :choices [{:index 0
                                                 :delta {:role "assistant"}
-                                                :finish_reason nil}]})
+                                                :finish_reason nil}]}
+                                      request-id (assoc :request_id request-id)))
          (loop [result-value nil
                 result-ch* result-ch
                 terminal? false
@@ -149,9 +153,11 @@
                    [value port] (async/alts!! ports)]
                (cond
                  (= port result-ch*)
-                 (if (:error value)
-                   (do
-                     (streaming/send-sse-error! ctx "stream_error" "Stream failed")
+                 (if-let [error (:error value)]
+                   (let [api-error (errors/domain-error->api-error error)
+                         code (:error (ex-data api-error))]
+                     (streaming/send-sse-error! ctx (or code "stream_error")
+                                                (if code (.getMessage ^Throwable api-error) "Stream failed"))
                      (streaming/send-sse-done! ctx))
                    (if terminal?
                      (finish! ctx value)
@@ -162,13 +168,15 @@
 
                  (= port events-ch)
                  (if-let [event (:payload (streaming/check-message! value))]
-                   (do
+                   (if (and journal-id (not= journal-id (:request-id event)))
+                     (recur result-value result-ch* terminal? fallback-ch)
+                     (do
                      (send-event! ctx event)
                      (let [terminal?* (or terminal?
                                           (chat-stream-terminal-event? event session-id))]
                        (if (and result-value terminal?*)
                          (finish! ctx result-value)
-                         (recur result-value result-ch* terminal?* fallback-ch))))
+                         (recur result-value result-ch* terminal?* fallback-ch)))))
                    (when result-value
                      (finish! ctx result-value))))))))))))
 
@@ -176,22 +184,25 @@
   (let [messages (:messages body)
         prompt (:prompt body)
         session-id (:session_id body)
-        stream? (true? (:stream body))]
+        request-id (:request_id body)
+        opts {:session-id session-id
+              :request-id request-id
+              :journal-id (when request-id
+                            (str "web:" (security/sha256-hex (security/canonical-json [session-id request-id]))))
+              :stream? (true? (:stream body))}]
+    (when (and request-id (or (str/blank? request-id) (str/blank? session-id)))
+      (throw (errors/api-error 400 "bad_request" "A non-blank request_id requires session_id")))
     (when (and messages prompt)
       (throw (errors/api-error 400 "bad_request" "Provide either messages or prompt, not both")))
     (cond
       (some? messages)
-      {:messages messages
-       :session-id session-id
-       :stream? stream?}
+      (assoc opts :messages messages)
 
       (some? prompt)
       (do
         (when (str/blank? prompt)
           (throw (errors/api-error 400 "bad_request" "prompt must not be blank")))
-        {:messages [{:role "user" :content prompt}]
-         :session-id session-id
-         :stream? stream?})
+        (assoc opts :messages [{:role "user" :content prompt}]))
 
       :else
       (throw (errors/api-error 400 "bad_request" "Expected messages vector or prompt string")))))
@@ -199,15 +210,16 @@
 (defn completions-response
   "Ring-style handler for POST /v1/chat/completions."
   [system request]
-  (let [{:keys [messages session-id stream?]}
+  (let [{:keys [messages session-id request-id journal-id stream?] :as opts}
         (normalize-chat-request (h/read-json-body request))]
     (h/ensure-session-exists! system session-id)
     (if stream?
-      (stream-response system request messages session-id)
-      (let [result (complete! system messages {:session-id session-id})]
+      (stream-response system request opts)
+      (let [result (chat/run! system {:messages messages :session-id session-id :request-id journal-id})]
         (responses/json-response 200
                                  (openai-style-completion system
                                                           session-id
+                                                          request-id
                                                           (:content result)
                                                           (:usage result)))))))
 

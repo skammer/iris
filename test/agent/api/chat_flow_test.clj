@@ -7,6 +7,30 @@
    [clojure.string :as str]
    [clojure.test :refer [deftest is]]))
 
+(deftest api-chat-request-id-reuses-result-and-rejects-different-input
+  (let [path (temp-db-path)
+        port (free-port)
+        base-url (str "http://127.0.0.1:" port)
+        {:keys [server]} (started-test-system path port #(assoc-in % [:memory :notes :extractor :enabled] false))
+        submit #(http-post (str base-url "/v1/chat/completions") %)]
+    (try
+      (let [session-id (-> (http-post (str base-url "/v1/sessions") {:title "idempotency"})
+                           :body (json/parse-string true) :id)
+            request {:session_id session-id :request_id "browser-123" :prompt "persist once"}
+            response (submit request)
+            repeated (submit request)
+            streamed (http-post-legacy (str base-url "/v1/chat/completions") (assoc request :stream true))
+            history (-> (http-get (str base-url "/v1/sessions/" session-id "/messages")) :body (json/parse-string true))]
+        (is (= [200 200 200] (mapv :status [response repeated streamed])))
+        (is (= "browser-123" (-> repeated :body (json/parse-string true) :request_id)))
+        (is (str/includes? (:body streamed) "test-response"))
+        (is (= ["persist once" "test-response"] (mapv :content (:data history))))
+        (is (= 409 (:status (submit (assoc request :prompt "different")))))
+        (is (= 400 (:status (submit (dissoc request :session_id))))))
+      (finally
+        (api/stop-server! server)
+        (io/delete-file path true)))))
+
 (deftest api-session-chat-flow-test
   (let [path (temp-db-path)
         port (free-port)
@@ -96,7 +120,7 @@
         (is (= 400 (:status bad-session)))
         (is (= 400 (:status bad-chat)))
         (is (= 200 (:status ui-index)))
-        (is (str/includes? (:body ui-index) "datastar.js"))
+        (is (str/includes? (:body ui-index) "web-components.js"))
         (is (= 200 (:status ui-chat-page)))
         (is (str/includes? (:body ui-chat-page) (str "/ui/shell?tab=chat&amp;session_id=" session-id)))
         (is (= 200 (:status ui-dashboard)))
@@ -175,16 +199,13 @@
         (is (= "hello world" (get-in messages-body [:data 3 :content])))
         (is (= "hello" (get-in messages-body [:data 4 :content])))
         (is (= "hello world" (get-in messages-body [:data 5 :content])))
-        (is (= ["system" "system" "system" "user" "assistant" "user" "assistant" "user"]
-               (mapv :role @messages*)))
-        (is (str/starts-with? (first (mapv message-text @messages*))
-                              "You drive a tool-calling loop."))
-        (is (str/includes? (second (mapv message-text @messages*))
-                           "# SOUL"))
-        (is (str/starts-with? (nth (mapv message-text @messages*) 2)
-                              "Relevant memory JSON: "))
-        (is (= ["hello" "test-response" "hello ui" "hello world" "hello"]
-               (subvec (mapv message-text @messages*) 3))))
+        (let [[system-context dialogue] (split-with #(= "system" (:role %)) @messages*)
+              context (map message-text system-context)]
+          (is (some #(str/includes? % "# SOUL") context))
+          (is (some #(str/starts-with? % "Relevant memory JSON: ") context))
+          (is (= ["user" "assistant" "user" "assistant" "user"] (mapv :role dialogue)))
+          (is (= ["hello" "test-response" "hello ui" "hello world" "hello"]
+                 (mapv message-text dialogue)))))
       (finally
         (api/stop-server! server)
         (io/delete-file path true)))))

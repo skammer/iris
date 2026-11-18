@@ -216,7 +216,9 @@
   "Run or queue a chat turn for `session-id`."
   [system {:keys [session-id] :as opts}]
   (if session-id
-    (await-result! (submit-turn! system opts))
+    (let [result (submit-turn! system opts)]
+      (when-let [on-admitted! (:on-admitted! opts)] (on-admitted!))
+      (await-result! result))
     (try
       (.get (with-admission! system #(service/submit! (service/require-service system)
                                                       (fn [] (turn/run-turn! system opts)))))

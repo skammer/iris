@@ -94,6 +94,41 @@
         (sqlite/close-store! store)
         (io/delete-file path true)))))
 
+(deftest telegram-polling-waits-for-admission-and-skips-processed-update
+  (let [path (temp-db-path)
+        store (sqlite/create-store {:path path})
+        system {:store store :event-bus (system-events/create-event-bus) :event-sink identity}
+        config {:bot-token "735:fixture" :allowlist {:allow-all? true}}
+        opts {:async-chat? true :active-tasks (atom {})
+              :send-message-fn (fn [& _]) :send-message-draft-fn (fn [& _])
+              :send-chat-action-fn (fn [& _])}
+        entered (promise) calls (atom []) hold (promise)
+        offset (atom 10) update (update-for 10 100 7 "unprocessed")
+        process! #(#'telegram/process-polled-update! system config opts offset update)]
+    (try
+      (with-redefs [chat/run! (fn [_ _] (throw (ex-info "retry later" {:type :chat-draining})))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"retry later" (process!)))
+        (is (= 10 @offset))
+        (is (= "received" (:status (sqlite/get-channel-inbox-update store :telegram 10)))))
+      (with-redefs [chat/run! (fn [_ {:keys [request-id on-admitted!]}]
+                                (swap! calls conj request-id)
+                                (deliver entered true)
+                                @hold
+                                (on-admitted!)
+                                {:content "done"})]
+        (let [poll (future (process!))]
+          (is (true? (deref entered 3000 false)))
+          (is (= 10 @offset))
+          (deliver hold true)
+          (is (= 11 (deref poll 3000 nil)))
+          (is (= 11 (process!)))
+          (is (= ["telegram:735:10"] @calls))
+          (is (eventually #(empty? @(:active-tasks opts))))))
+      (finally
+        (deliver hold true)
+        (sqlite/close-store! store)
+        (io/delete-file path true)))))
+
 (deftest telegram-start-notification-precedes-polling-test
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path})
