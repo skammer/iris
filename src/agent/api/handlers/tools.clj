@@ -7,7 +7,9 @@
    [agent.runtime.approval-wait :as approval-wait]
    [agent.runtime.effect-recovery :as recovery]
    [agent.tools.approvals :as tool-approvals]
+   [agent.tools.core :as tools]
    [agent.tools.service :as tool-service]
+   [clojure.set :as set]
    [clojure.string :as str]))
 
 (defn split-command-plain [command]
@@ -33,10 +35,33 @@
 (defn configured-tool-permissions [system profile]
   (tool-service/tool-permissions system profile))
 
+(defn- require-mcp-permissions! [description actual]
+  (let [required (conj (set (:required-permissions description)) :mcp-call)]
+    (when-not (set/subset? required actual)
+      (throw (tools/permission-error required actual)))
+    required))
+
+(defn require-mcp-approval! [description actual]
+  (let [required (require-mcp-permissions! description actual)]
+    (when-not (and (= :mcp (:source description))
+                   (= :act (:operation description))
+                   (:mcp-contract description))
+      (throw (tools/tool-error :approval-invalid "The current MCP tool does not require this approval")))
+    required))
+
 (defn execution-context [system profile tool-name input
                          {:keys [approval-id user request-id activity]}]
-  (let [user* (or user (name profile))
-        approval-context {:user user*}
+  (let [tool (tools/get-tool (:tool-registry system) tool-name)
+        description (some-> tool tools/describe)
+        mcp? (= :mcp (:source description))
+        user* (or user (name profile))
+        configured (configured-tool-permissions system profile)
+        _ (when mcp?
+            (if approval-id
+              (require-mcp-approval! description configured)
+              (require-mcp-permissions! description configured)))
+        approval-context (cond-> {:user user*}
+                           mcp? (assoc :mcp-contract (:mcp-contract description)))
         approval (when approval-id
                    (tool-approvals/resolve-valid-request
                     (:store system)
@@ -44,14 +69,17 @@
                     tool-name
                     input
                     approval-context))
-        granted (if approval-id
-                  (:permissions approval)
-                  (configured-tool-permissions system profile))]
+        granted (cond
+                  (and approval mcp?) (set/intersection configured (:permissions approval))
+                  approval (:permissions approval)
+                  :else configured)]
     (cond-> {:permissions granted
              :approval-id approval-id
              :yolo? (true? (get-in system [:config :tools :yolo?]))
              :user user*
              :request-id request-id}
+      mcp? (assoc :preflight-tool tool)
+
       (get-in approval [:approval :decision-reason])
       (assoc :approval-reason (get-in approval [:approval :decision-reason]))
 

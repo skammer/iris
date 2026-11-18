@@ -132,16 +132,16 @@
                                                    (.getName (class error)))))))))
 
 (defn record-mcp-call!
-  [collector {:keys [server-url method duration-ms success? error]}]
+  [collector {:keys [server-name method duration-ms success? error-type]}]
   (when (enabled? collector)
     (let [success?* (not (false? success?))]
       (record-component-call! collector [:mcp] duration-ms success?*)
       (logging/log! :agent.telemetry/mcp-call
-                    (cond-> {:mcp/server-url server-url
+                    (cond-> {:mcp/server server-name
                              :mcp/method method
                              :latency/ms duration-ms
                              :success success?*}
-                      error (assoc :error/message (.getMessage ^Throwable error)))))))
+                      error-type (assoc :error/type error-type))))))
 
 (defn record-planner!
   [collector {:keys [agent-id duration-ms success? error directive-count]}]

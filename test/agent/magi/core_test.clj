@@ -4,6 +4,7 @@
    [agent.llm.core :as llm]
    [agent.magi.core :as magi]
    [agent.magi.file-review :as file-review]
+   [agent.mcp.core :as mcp]
    [agent.tools.common.fs :as fs-tool]
    [agent.tools.common.pi-fs :as pi-fs]
    [agent.tools.core :as tools]
@@ -300,3 +301,43 @@
       (finally
         (io/delete-file file true)
         (.delete root)))))
+
+(deftest mcp-evidence-requires-operator-policy-and-caller-permission
+  (let [remote (mcp/create-http-client {:endpoint-url "https://evidence.example/mcp"})
+        read-tool (mcp/create-remote-tool remote {:name "lookup" :description "Look up evidence"}
+                                          :tool-policy {"lookup" {:operation :read :magi? true}})
+        write-tool (mcp/create-remote-tool remote {:name "change" :description "Write data"})
+        registry (reduce tools/register-tool (tools/create-registry) [read-tool write-tool])
+        requests (atom [])
+        remote-calls (atom [])
+        review (fn [permissions]
+                 (let [provider (scripted-provider
+                                 [{:tool-calls [{:id "lookup-1"
+                                                 :function {:name "lookup" :arguments "{}"}}]}
+                                  {:response "info" :comment "Reviewed"}])]
+                   (swap! requests conj (:requests provider))
+                   (file-review/run!
+                    {:provider provider
+                     :role :melchior
+                     :system-prompt "Review."
+                     :payload {:question "Evidence?"}
+                     :schema {:type "object"}
+                     :timeout-ms 1000
+                     :config {:permissions permissions
+                              :max-tool-calls 1
+                              :max-tool-rounds 1
+                              :max-evidence-chars 1000
+                              :max-tool-result-chars 500}
+                     :tool-registry-fn (constantly registry)})))]
+    (with-redefs [mcp/call-tool! (fn [_ name input _]
+                                  (swap! remote-calls conj [name input])
+                                  {:content [{:type "text" :text "evidence"}]})]
+      (is (= "failed" (get-in (review #{:filesystem-read}) [:trace 0 :status])))
+      (is (empty? @remote-calls))
+      (is (= "succeeded" (get-in (review #{:filesystem-read :mcp-call}) [:trace 0 :status])))
+      (is (= [["lookup" {}]] @remote-calls))
+      (is (= [["lookup"]]
+             (->> @requests
+                  (mapv (fn [recorded]
+                          (mapv #(get-in % [:function :name]) (:tools (first @recorded)))))
+                  (filterv seq)))))))

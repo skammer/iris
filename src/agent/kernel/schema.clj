@@ -45,6 +45,7 @@
    [:tool-name {:optional true} [:or :keyword :string]]
    [:tool-call-id {:optional true} [:maybe :string]]
    [:error-type {:optional true} [:maybe [:or :keyword :string]]]
+   [:result-kind {:optional true} [:enum :mcp "mcp"]]
    [:input {:optional true} :any]
    [:result {:optional true} :any]])
 

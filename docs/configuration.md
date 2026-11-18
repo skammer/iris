@@ -147,7 +147,7 @@ can use `tool_result_read` to recover its own large results.
 
 Set `:tool-discovery? true` to enable bounded discovery. Coding profiles can
 name optional integrations in `:optional-tools`. Review and exploration
-profiles expose only their workspace bundle and result recovery. Use
+profiles expose their workspace bundle, configured MCP reads, and result recovery. Use
 `:subagents? true` together with the `:agent-delegate` permission to enable
 foreground delegation from a workspace profile. A child inherits the workspace,
 uses its own transcript, and executes only the permissions delegated by its
@@ -169,6 +169,39 @@ profile that permits user namespaces. Missing backends return
 `workspace-isolation-unavailable`. A kernel or policy refusal fails the launch
 with the sandbox diagnostic. The filesystem tools remain available under
 their own workspace checks.
+
+### MCP servers
+
+Enable Streamable HTTP servers under `:tools :mcp :servers`. Each tool is
+registered as `server__tool`. Grant `:mcp-call` to the entrypoints that can
+use these servers. Keep authorization headers in the protected config.
+
+```clojure
+{:tools {:mcp
+         {:enabled true
+          :servers [{:name "inventory"
+                     :url "https://inventory.example/mcp"
+                     :tool-policy
+                     {"list_locations" {:operation :read
+                                        :bundles #{:coding :read-only}
+                                        :magi? true}
+                      "add_item" {:operation :act :bundles #{:coding}}}}]}}}
+```
+
+The policy keys are remote tool names. A tool without an explicit read
+policy requires approval. Review deployed integrations and declare their
+read operations before upgrading. Bundle membership and MAGI evidence
+are explicit per-tool grants. A delegated subagent also needs its parent's
+permission and tool scope. Server annotations are informational.
+
+The response limit defaults to 4 MiB and can be set via
+`:max-response-bytes`. The deadline defaults to 30 seconds
+(`:timeout-ms`) and the catalog refresh interval to 60 seconds
+(`:catalog-ttl-ms`). Catalogs refresh in the background and on demand.
+Session recovery prepares subsequent calls with a new session. A call
+already sent upstream can have taken effect even after cancellation
+or timeout. Iris reports the failure and keeps the recorded effect for
+reconciliation. `/health` reports MCP server and catalog status.
 
 ### Tool result storage and recovery
 

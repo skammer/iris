@@ -11,6 +11,11 @@
 (defn- input-hash [input]
   (security/sha256-hex (security/canonical-json input)))
 
+(defn- effect-input-hash [mcp-contract input]
+  (if mcp-contract
+    (security/sha256-hex (security/canonical-wire-json input))
+    (input-hash input)))
+
 (defn- effect-key [execution]
   (input-hash (identity-args execution)))
 
@@ -39,8 +44,10 @@
         can-read? (= :read (:operation description))
         policy (:recovery-policy description)
         key (effect-key execution)
-        scope (select-keys execution [:permission-profile :permissions :allowed-tools :allowed-actions
-                                      :delegated? :workspace-root :working-dir :tool-scopes])
+        mcp-contract (:mcp-contract description)
+        scope (cond-> (select-keys execution [:permission-profile :permissions :allowed-tools :allowed-actions
+                                              :delegated? :workspace-root :working-dir :tool-scopes :tool-bundle])
+                mcp-contract (assoc :mcp-contract mcp-contract))
         raw-input (when policy (db/json-string input))
         policy (when (and policy (<= (count raw-input) (* 256 1024))) policy)]
     (db/with-transaction
@@ -52,7 +59,7 @@
                                        (session_id, request_id, step, call_id, attempt_id, tool_name, input_hash, replay, phase, started_at)
                                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'intent', ?)
                                        ON CONFLICT(session_id, request_id, step, call_id) DO NOTHING"]
-                                     (concat identity [(:request-attempt-id execution) tool-name (input-hash input)
+                                     (concat identity [(:request-attempt-id execution) tool-name (effect-input-hash mcp-contract input)
                                                        (if can-read? "read" "unsafe") (db/now-str)]))))
          (throw (ex-info "Tool call already has a recorded intent. Inspect the saved outcome before retrying."
                          {:type :effect-already-recorded :request-id (:request-id execution)
@@ -72,7 +79,8 @@
     (cond
       (= :ok status) "succeeded"
       (and (= :act (:operation description))
-           (or (contains? #{nil :timeout :chat-cancelled :mcp-http-error :transport :http-transport} error-type)
+           (or (= :unknown (:effect-outcome error-data))
+               (contains? #{nil :timeout :chat-cancelled :mcp-http-error :transport :http-transport} error-type)
                (and (= :http-error error-type) (number? code) (or (= 408 code) (>= code 500)))))
       "unknown"
       :else "failed")))
@@ -114,14 +122,17 @@
   (db/with-transaction
    store
    (fn [conn]
-     (let [{:keys [phase strategy contract input_hash resume_json claim_id attempts expires_at] :as row}
+     (let [{:keys [phase strategy contract input_hash scope_json resume_json claim_id attempts expires_at] :as row}
            (recovery-row conn session_id request_id effect_key)
+           mcp-contract (some-> scope_json db/parse-json-string :mcp-contract)
            parent (db/select-one conn ["SELECT phase FROM chat_requests WHERE session_id=? AND request_id=?"
                                        session_id request_id] :phase)
            owner (requests/new-owner)
            claim (db/uuid-str)]
        (when-not (and (= "unknown" phase) (= contract (:contract policy)) (= strategy (some-> (:strategy policy) name))
-                      (= input_hash (input-hash input)) (contains? #{"unknown" "failed" "completed"} parent)
+                      (= mcp-contract (:mcp-contract policy))
+                      (= input_hash (effect-input-hash mcp-contract input))
+                      (contains? #{"unknown" "failed" "completed"} parent)
                       (or (nil? expires_at) (.isAfter (Instant/parse expires_at) (Instant/now)))
                       (or (not= "resume" strategy) (some? resume_json))
                       (< attempts max-recovery-attempts)

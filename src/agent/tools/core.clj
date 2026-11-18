@@ -3,6 +3,8 @@
    permission checks, approval hooks, lifecycle hooks, and normalized execution
    receipts consumed by the runtime loop."
   (:require
+   [agent.mcp.result :as mcp-result]
+   [agent.tools.bundles :as bundles]
    [agent.tools.outcome :as outcome]
    [agent.util :as util]
    [clojure.set :as set]
@@ -16,15 +18,15 @@
   (describe [this])
   (health-check [this]))
 
-(defn- effect-input [input]
-  (if (map? input)
-    (dissoc input :purpose)
+(defn effect-input [description input]
+  (if (and (map? input) (not= :mcp (keyword (:source description))))
+    (dissoc input :purpose "purpose")
     input))
 
 (defrecord BasicTool [description execute-fn validate-fn health-fn sensitive-fn]
   ITool
   (execute [_ input context]
-    (execute-fn (effect-input (validate-fn input)) context))
+    (execute-fn (effect-input description (validate-fn input)) context))
   (describe [_]
     (dissoc description :malli-schema :sensitive-predicate))
   (health-check [_]
@@ -242,7 +244,7 @@
                   (contains? #{:read :act} operation))))))
 
 (defn create-tool-description
-  [name description & {:keys [version category input-schema required-permissions timeout-ms source source-details sensitive execution-mode
+  [name description & {:keys [version category input-schema wire-input-schema required-permissions timeout-ms source source-details sensitive execution-mode
                               operation routing-categories parallel-safe? approval-sensitive? activates-tools?
                               action-key read-only-actions parallel-safe-actions]
                        :or {version "1.0.0"
@@ -252,7 +254,7 @@
                             sensitive false}}]
   (when-not input-schema
     (throw (validation-error "input-schema is required" {:tool-name name})))
-  (let [input-schema* (add-purpose-field input-schema)
+  (let [input-schema* (if (= :mcp source) input-schema (add-purpose-field input-schema))
         sensitive? (if (ifn? sensitive) true (boolean sensitive))
         approval-sensitive?* (if (some? approval-sensitive?)
                                (boolean approval-sensitive?)
@@ -265,7 +267,7 @@
      :description description
      :version version
      :category category
-     :input-schema (json-input-schema input-schema*)
+     :input-schema (or wire-input-schema (json-input-schema input-schema*))
      :malli-schema input-schema*
      :required-permissions required-permissions*
      :timeout-ms timeout-ms
@@ -324,7 +326,7 @@
 
 (defn recovery-policy [tool input]
   (when-let [policy-fn (:recovery-fn tool)]
-    (let [{:keys [strategy contract window-seconds] :as policy} (policy-fn (effect-input input))]
+    (let [{:keys [strategy contract window-seconds] :as policy} (policy-fn (effect-input (describe tool) input))]
       (when (and (string? contract) (<= 1 (count contract) 200)
                  (not ((:sensitive-fn tool) input))
                  (case strategy
@@ -421,11 +423,17 @@
 
 (defn get-tool
   [registry tool-name]
-  (get (:tools registry) tool-name))
+  (or (get (:tools registry) tool-name)
+      (when-let [snapshot (:external-tools registry)]
+        (get-in @snapshot [:tools tool-name]))))
+
+(defn- all-tools [registry]
+  (let [snapshot (:external-tools registry)]
+    (merge (when snapshot (:tools @snapshot)) (:tools registry))))
 
 (defn list-tools
   [registry]
-  (->> (:tools registry)
+  (->> (all-tools registry)
        (sort-by key)
        (mapv (fn [[_ tool]] (describe tool)))))
 
@@ -449,6 +457,17 @@
            required (:required-permissions tool-description)
            actual (:permissions context*)
            allowed-tools (:allowed-tools context*)]
+       (when (and (:preflight-tool context*) (not (identical? tool (:preflight-tool context*))))
+         (throw (tool-error :tool-catalog-changed
+                            "Tool changed after validation. Discover it again before retrying."
+                            {:tool-name tool-name})))
+       (when (and (= :mcp (:source tool-description))
+                  (or (and (:tool-bundle context*)
+                           (not (bundles/mcp-permitted? tool-description (:tool-bundle context*))))
+                      (and (:magi-evidence? context*)
+                           (not (bundles/mcp-evidence? tool-description)))))
+         (throw (tool-error :tool-blocked "MCP tool is outside the configured capability scope"
+                            {:tool-name tool-name})))
        (when (and (not preflighted?)
                   (contains? context* :allowed-tools)
                   (not (or (contains? allowed-tools tool-name)
@@ -506,7 +525,7 @@
                             (record! (if-let [policy (recovery-policy tool validated-input)]
                                        (assoc tool-description :recovery-policy policy)
                                        tool-description)
-                                     (effect-input validated-input)))
+                                     (effect-input tool-description validated-input)))
                  context** (merge (dissoc approved-context :effect-key :checkpoint-tool-effect! :effect-resume)
                                   (select-keys (when (map? recorded) recorded)
                                                         [:effect-key :checkpoint-tool-effect! :effect-resume]))
@@ -520,7 +539,7 @@
                           (execute-effect! registry tool-name validated-input context**
                                            #(if (contains? context** :effect-resume)
                                               ((:resume-fn tool) (:effect-resume context**) context**)
-                                              ((:execute-fn tool) (effect-input validated-input) context**)))
+                                              ((:execute-fn tool) (effect-input tool-description validated-input) context**)))
                           (catch Exception e
                             (run-hook {:error e :duration-ms (util/duration-ms start-ns) :is-error true})
                             (emit-tool-end! emit* context** tool-description tool-name validated-input start-ns
@@ -531,7 +550,10 @@
                                         :duration-ms (util/duration-ms start-ns)
                                         :is-error (boolean failure)
                                         :error (when failure (ex-info (:reason failure) failure))})
-                 final-result (or (:result hook-result) result)]
+                 final-result (or (:result hook-result) result)
+                 final-result (if (mcp-result/wrapped? result)
+                                (if (map? final-result) (mcp-result/wrap final-result) result)
+                                final-result)]
              (emit-tool-end! emit* context** tool-description tool-name validated-input start-ns
                              (if failure :failed :succeeded)
                              (cond-> {:result final-result} failure (merge failure)))
@@ -539,13 +561,14 @@
 
 (defn registry-health
   [registry]
-  (let [tools (:tools registry)
+  (let [tools (all-tools registry)
         statuses (->> tools
                       (sort-by key)
                       (mapv (fn [[name tool]]
                               {:name name
                                :health (health-check tool)})))
         healthy? (every? #(true? (get-in % [:health :healthy] true)) statuses)]
-    {:healthy healthy?
-     :count (count tools)
-     :tools statuses}))
+    (cond-> {:healthy healthy?
+             :count (count tools)
+             :tools statuses}
+      (:external-health registry) (assoc :mcp ((:external-health registry))))))

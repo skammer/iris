@@ -20,6 +20,7 @@
    [agent.system.components :as components]
    [agent.system.health :as system-health]
    [agent.system.resources :as resources]
+   [agent.tools.service :as tool-service]
    [agent.util :as util]))
 
 (declare reload! start-api! current-system close-system!)
@@ -46,6 +47,7 @@
      (reset! system-ref system*)
      (try
        (requests/reconcile! (:store system*))
+       (tool-service/start-mcp! (:tool-registry system*))
        system*
        (catch Throwable error
          (close-system! system*)
@@ -111,8 +113,18 @@
                 #(stop-api-server! system))
     chat-stop))
 
+(defn- mcp-manager-changed? [old new]
+  (not (identical? (:mcp-manager (:tool-registry old))
+                   (:mcp-manager (:tool-registry new)))))
+
 (defn- rebuild-hot-system [old-system new-cfg]
-  (refresh-telegram old-system (components/rebuild-runtime-components old-system new-cfg)))
+  (let [new (components/rebuild-runtime-components old-system new-cfg)]
+    (try
+      (refresh-telegram old-system new)
+      (catch Throwable error
+        (when (mcp-manager-changed? old-system new)
+          (tool-service/close-mcp! (:tool-registry new)))
+        (throw error)))))
 
 (defn- background-running [system]
   {:cron (cron/running? (:cron-service system))
@@ -148,6 +160,8 @@
                    (when adapter-running?
                      (channel-adapters/start-adapter! (:telegram-service previous)))
                    (start-background! previous flags (fn [value _] value))))
+       (when (mcp-manager-changed? old new)
+         (tool-service/start-mcp! (own! (:tool-registry new) tool-service/close-mcp!)))
        (stop-background! old)
        (when adapter-running?
          (channel-adapters/stop-adapter! (:telegram-service old)))
@@ -162,8 +176,11 @@
         {:event-type :system.config.reloaded :entity-type :system
          :entity-id "runtime" :payload result})
        (reset! (:reload-state old)
-               (assoc result :source (:source opts) :reloaded-at (util/now-str)))
-       result))))
+               (assoc result :source (:source opts) :reloaded-at (util/now-str)))))
+    (when (mcp-manager-changed? old new)
+      (safe-stop! :agent.system.lifecycle/mcp-stop-failed
+                  #(tool-service/close-mcp! (:tool-registry old))))
+    result))
 
 (defn- close-generation! [system]
   (let [service (:chat-service system)
@@ -172,12 +189,15 @@
     (chat-service/set-admission! service false)
     (doseq [session-id (some-> service :session-runtimes deref keys)]
       (safe-stop! :agent.system.lifecycle/chat-cancel-failed #(chat/cancel-session! system session-id)))
-    (if (= false (:settled? (stop-runtime-edges! system)))
-      (let [worker (Thread. (fn [] (chat-service/await-termination! service) (close-store!))
-                            "iris-retired-store-close")]
-        (.setDaemon worker true)
-        (.start worker))
-      (close-store!))))
+    (let [chat-stop (stop-runtime-edges! system)]
+      (safe-stop! :agent.system.lifecycle/mcp-stop-failed
+                  #(tool-service/close-mcp! (:tool-registry system)))
+      (if (= false (:settled? chat-stop))
+        (let [worker (Thread. (fn [] (chat-service/await-termination! service) (close-store!))
+                              "iris-retired-store-close")]
+          (.setDaemon worker true)
+          (.start worker))
+        (close-store!)))))
 
 (defn close-system! [system]
   (if-let [system-ref (:system-ref system)]
@@ -212,6 +232,7 @@
     (stop-runtime-edges! (assoc old-system :chat-service nil))
     (let [new-system
           (try
+            (tool-service/start-mcp! (:tool-registry new-system-ready))
             (if api-running? (start-api! new-system-ready) new-system-ready)
             (catch Throwable error
               (close-generation! new-system-ready)

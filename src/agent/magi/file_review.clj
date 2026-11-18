@@ -19,9 +19,10 @@
        "Return the required verdict JSON now. If evidence is insufficient, "
        "use conditional or no and name the missing evidence."))
 
-(defn- tool-definitions [registry]
-  (planner/native-tool-definitions
-   (filter #(contains? allowed-tools (:name %)) (when registry (tools/list-tools registry)))))
+(defn- evidence-tools [registry permissions]
+  (filterv #(or (contains? allowed-tools (:name %))
+                (and (contains? permissions :mcp-call) (bundles/mcp-evidence? %)))
+           (when registry (tools/list-tools registry))))
 
 (defn- parse-output [response]
   (let [content (:content response)]
@@ -82,7 +83,7 @@
 
 (defn- execute-call
   [registry role request-id call state config executable?]
-  (let [{:keys [max-evidence-chars max-tool-result-chars]} config
+  (let [{:keys [max-evidence-chars max-tool-result-chars evidence-names evidence-permissions]} config
         start-ns (System/nanoTime)
         available (- max-evidence-chars (:evidence-chars state))
         budget-blocked? (or (not executable?) (not (pos? available)))
@@ -105,9 +106,9 @@
                       (first (:results
                               (runtime-tools/execute-batch!
                                registry [call]
-                               {:permissions (set (filter #{:filesystem-read}
-                                                          (get config :permissions #{:filesystem-read})))
-                                :allowed-tools allowed-tools
+                               {:permissions evidence-permissions
+                                :allowed-tools evidence-names
+                                :magi-evidence? true
                                 :workspace-root (:workspace-root config)
                                 :user (str "magi:" (name role))
                                 :request-id request-id}
@@ -139,7 +140,14 @@
   [{:keys [provider role system-prompt payload schema timeout-ms config
            tool-registry-fn]}]
   (let [registry (when tool-registry-fn (tool-registry-fn))
-        tool-defs (tool-definitions registry)
+        permissions (set (get config :permissions #{:filesystem-read}))
+        descriptions (evidence-tools registry permissions)
+        tool-defs (planner/native-tool-definitions descriptions)
+        config (assoc config
+                      :evidence-names (set (map :name descriptions))
+                      :evidence-permissions
+                      (cond-> (set (filter #{:filesystem-read} permissions))
+                        (some bundles/mcp-evidence? descriptions) (conj :mcp-call)))
         request-id (str "magi-file-review-" (name role) "-" (java.util.UUID/randomUUID))
         initial-messages [{:role "system" :content system-prompt}
                           {:role "user" :content (json/generate-string payload)}]]

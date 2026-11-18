@@ -141,6 +141,25 @@
                                    (get-in cfg [:llm :providers (:provider entry)]))))
         (map-indexed vector chain))))))
 
+(defn- mcp-policy-errors [cfg]
+  (let [path [:tools :mcp :servers]]
+    (for [[index server] (map-indexed vector (get-in cfg path))
+          :let [policies (:tool-policy server)]
+          :when (some? policies)
+          [tool policy] (if (map? policies) policies [[nil nil]])
+          :when (not (and (string? tool) (not (str/blank? tool))
+                          (map? policy)
+                          (#{:read :act} (:operation policy))
+                          (or (nil? (:bundles policy))
+                              (and (coll? (:bundles policy))
+                                   (every? (if (= :read (:operation policy)) #{:coding :read-only} #{:coding})
+                                           (:bundles policy))))
+                          (or (not (contains? policy :magi?))
+                              (and (boolean? (:magi? policy))
+                                   (or (not (:magi? policy)) (= :read (:operation policy)))))))]
+      {:path (cond-> (conj path index :tool-policy) (some? tool) (conj tool))
+       :message "MCP tool policy requires :operation :read or :act. Read-only and MAGI require :read."})))
+
 (defn ^:no-doc config-validation-errors [cfg]
   (let [llm-cfg (:llm cfg)
         provider (:active-provider llm-cfg)
@@ -165,6 +184,9 @@
 
       true
       (into (cron-config-errors cfg))
+
+      true
+      (into (mcp-policy-errors cfg))
 
       true
       (into (telegram-session-reset-config-errors cfg))

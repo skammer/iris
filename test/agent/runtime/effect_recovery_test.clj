@@ -27,7 +27,7 @@
       (let [attempt (requests/activate! store owner session-id request-id)
             execution {:session-id session-id :request-id request-id :request-attempt-id attempt
                        :tool-step 0 :tool-call-id "first" :permission-profile :chat
-                       :permissions permissions}
+                       :permissions permissions :tool-bundle :coding}
             started (try (tools/execute-tool registry tool-name input
                                              (assoc execution :record-tool-intent!
                                                     #(effects/start! store execution %1 %2)))
@@ -71,6 +71,7 @@
 
 (deftest resumable-adapter-looks-up-the-checkpoint-without-starting-again
   (let [starts (atom 0)
+        replay-bundle (atom nil)
         tool (tools/create-tool
               {:description (tools/create-tool-description :remote-job "Synthetic remote job"
                                                            :input-schema [:map] :operation :act)
@@ -79,11 +80,14 @@
                              (swap! starts inc)
                              ((:checkpoint-tool-effect! context) {:job "provider-job"})
                              (throw (IOException. "Connection interrupted")))
-               :resume-fn (fn [handle _] (:job handle))})]
+               :resume-fn (fn [handle context]
+                            (reset! replay-bundle (keyword (:tool-bundle context)))
+                            (:job handle))})]
     (with-interrupted-effect tool {}
       (fn [system session-id request-id {:keys [effect_key strategy]} permissions]
         (is (= "resume" strategy))
         (is (= "provider-job" (:result (recovery/recover! system session-id request-id effect_key permissions))))
+        (is (= :coding @replay-bundle))
         (is (= 1 @starts))))))
 
 (deftest undeclared-side-effect-stays-ambiguous

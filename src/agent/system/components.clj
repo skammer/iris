@@ -111,6 +111,7 @@
   (system-health/with-component-health health-registry :tools
     #(tool-service/create-tool-registry
       {:cfg (:tools cfg)
+       :previous-registry (:tool-registry system)
        :data-dir (get-in cfg [:iris :data-dir])
        :event-sink (:event-sink system)
        :store (:store system)
@@ -200,6 +201,6 @@
                  :ui-state (ui-state/create-state)
                  :sse-metrics (streaming-metrics/create-store)
                  :telegram-reply-keyboards (atom {})}]
-       (-> base
-           (rebuild-runtime-components cfg)
-           attach-telegram-service)))))
+       (attach-telegram-service
+        (own! (rebuild-runtime-components base cfg)
+              #(tool-service/close-mcp! (:tool-registry %))))))))
