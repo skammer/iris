@@ -105,12 +105,14 @@
 (defn settle! [store owner request-id outcome]
   (common/with-connection store #(settle-request* % (:owner_id owner) request-id (settlement outcome))))
 
-(defn- owner-dead? [{:keys [owner_pid owner_started_at]}]
-  (let [process (.orElse (ProcessHandle/of (long owner_pid)) nil)]
-    (or (nil? process)
-        (not (.isAlive ^ProcessHandle process))
-        (when-let [current-start (started-at process)]
-          (and owner_started_at (not= owner_started_at current-start))))))
+(defn process-owner-dead? [{:keys [owner_pid owner_started_at]}]
+  (if owner_pid
+    (let [process (.orElse (ProcessHandle/of (long owner_pid)) nil)]
+      (or (nil? process)
+          (not (.isAlive ^ProcessHandle process))
+          (when-let [current-start (started-at process)]
+            (and owner_started_at (not= owner_started_at current-start)))))
+    true))
 
 (defn- recovery-settlement [conn {:keys [phase request-id session-id]}]
   (if (= :admitted phase)
@@ -139,7 +141,7 @@
     (common/with-transaction
      store
      (fn [conn]
-       (doseq [{:keys [owner_id]} (filter owner-dead? (common/select-many conn (pending-owners-sqlvec) identity))
+       (doseq [{:keys [owner_id]} (filter process-owner-dead? (common/select-many conn (pending-owners-sqlvec) identity))
                {:keys [request-id session-id attempt-id] :as request} (common/select-many conn (unsettled-requests-sqlvec {:owner_id owner_id}) row->request)]
          (mark-interrupted-queued-messages! conn request-id session-id)
          (common/execute! conn (mark-effects-interrupted-sqlvec {:request_id request-id :session_id session-id

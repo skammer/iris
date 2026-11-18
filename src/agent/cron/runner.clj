@@ -2,7 +2,6 @@
   "Executes a claimed cron run through the normal persisted chat path."
   (:require
    [agent.chat :as chat]
-   [agent.cron.notification :as notification]
    [agent.cron.store :as store]
    [agent.llm.service :as llm-service]
    [agent.logging :as logging]
@@ -57,7 +56,8 @@
         allowed-actions (into {} (map (fn [[k v]] [(keyword k) (set (map keyword v))]))
                               (:allowed-actions snapshot))
         max-chars (long (get-in system [:config :cron :output-max-chars] 200000))]
-    (store/mark-run-started! (:store system) (:id run))
+    (when-not (store/mark-run-started! (:store system) (:id run))
+      (throw (ex-info "Cron run could not acquire execution" {:type :run-not-active :run-id (:id run)})))
     (emit! system :cron.run.started run {:job-id (:job-id run) :session-id (:session-id run)})
     (let [task (future
                  (chat/run! system
@@ -79,42 +79,27 @@
         (do
           (reset! cancellation true)
           (future-cancel task)
-          (chat/cancel-session! system (:session-id run))
+          (chat/cancel-request! system (:session-id run) (:request-id run))
           (let [message (str "run timed out after " (quot timeout-ms 1000) " seconds")]
             (store/finish-run! (:store system) (:id run) :failed {:error message})
-            (try
-              (notification/dispatch-error! system run message)
-              (catch Exception e
-                (logging/log-error! :agent.cron/notification-failed e {:run-id (:id run)})))
             (emit! system :cron.run.failed run {:error message})))
         (let [usage (:usage result)
               terminal-error* (terminal-error result)
               output (bounded (if terminal-error*
                                 (:content result)
                                 (final-output result))
-                              max-chars)
-              notification-status (if (= :never (some-> snapshot :notification :policy keyword))
-                                    :not-configured
-                                    (:notification-status (store/get-run (:store system) (:id run))))]
+                              max-chars)]
           (if terminal-error*
             (let [status (if (= :cancelled (:stop-reason result)) :cancelled :failed)]
               (store/finish-run! (:store system) (:id run) status
-                                 {:output output :error terminal-error* :usage usage
-                                  :notification-status notification-status})
-              (try
-                (notification/dispatch-error! system run terminal-error*)
-                (catch Exception e
-                  (logging/log-error! :agent.cron/notification-failed e {:run-id (:id run)})))
+                                 {:output output :error terminal-error* :usage usage})
               (emit! system (if (= :cancelled status) :cron.run.cancelled :cron.run.failed)
                      run {:error terminal-error* :usage usage}))
             (do
               (store/finish-run! (:store system) (:id run) :succeeded
-                                 {:output output :usage usage
-                                  :notification-status notification-status})
-              (try
-                (notification/dispatch-success! system run output)
-                (catch Exception e
-                  (logging/log-error! :agent.cron/notification-failed e {:run-id (:id run)})))
+                                 (cond-> {:output output :usage usage}
+                                   (= :never (some-> snapshot :notification :policy keyword))
+                                   (assoc :notification-status :not-configured)))
               (emit! system :cron.run.succeeded run {:output-chars (count output) :usage usage})))))
       (store/get-run (:store system) (:id run)))))
 
@@ -123,13 +108,20 @@
     (execute! system run)
     (catch Throwable e
       (let [message (bounded (.getMessage e) 4000)]
-        (try
-          (store/finish-run! (:store system) (:id run) :failed {:error message})
-          (catch Exception _))
-        (try
-          (notification/dispatch-error! system run message)
-          (catch Exception notification-error
-            (logging/log-error! :agent.cron/notification-failed notification-error {:run-id (:id run)})))
-        (emit! system :cron.run.failed run {:error message})
+        (when (and (not= :run-not-active (:type (ex-data e)))
+                   (try
+                     (store/finish-run! (:store system) (:id run) :failed {:error message})
+                     (catch Exception _ nil)))
+          (emit! system :cron.run.failed run {:error message}))
         (logging/log-error! :agent.cron/run-failed e {:run-id (:id run) :job-id (:job-id run)})
         (store/get-run (:store system) (:id run))))))
+
+(defn recover-settled-output! [store config]
+  (let [max-chars (long (or (:output-max-chars config) 200000))]
+    (doseq [{:keys [run result]} (store/recoverable-results store)
+            :when (and (= "completed" (:stop-reason result)) (not (str/blank? (:content result))))]
+      (try
+        (store/finish-run! store (:id run) :succeeded
+                           {:output (bounded (:content result) max-chars) :usage (:usage result)})
+        (catch clojure.lang.ExceptionInfo error
+          (when-not (= :run-not-active (:type (ex-data error))) (throw error)))))))

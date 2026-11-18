@@ -1,6 +1,7 @@
 (ns agent.cron-test
   (:require
    [agent.api.handlers.ui :as ui-handlers]
+   [agent.channels.core :as channels]
    [agent.chat :as chat]
    [agent.chat.kernel-ops :as kernel-ops]
    [agent.chat.turn :as chat-turn]
@@ -12,6 +13,7 @@
    [agent.llm.registry :as llm-registry]
    [agent.llm.service :as llm-service]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.requests :as requests]
    [agent.tools.common.cron :as cron-tool]
    [agent.tools.core :as tools]
    [agent.ui.cron :as ui-cron]
@@ -99,7 +101,55 @@
         (let [finished (cron-runner/execute! system run)]
           (is (= :succeeded (:status finished)))
           (is (= "final report" (:output finished)))
+          (is (nil? @delivered))
+          (cron-notification/recover-deliveries! system 32)
           (is (= "final report" @delivered))))
+      (finally
+        (sqlite/close-store! store)
+        (io/delete-file path true)))))
+
+(deftest cron-reconciles-delivery-once-and-preserves-unknown-outcomes
+  (let [{:keys [path store]} (temp-store)
+        system (test-system store)
+        target {:kind :channel :adapter :telegram :recipient "123"}
+        snapshot {:name "delivery" :notification {:policy :always :target target}}
+        job (cron-store/create-job! store {:name "delivery" :prompt "Report"
+                                          :schedule {:kind :cron :expression "0 9 * * *"}
+                                          :timezone "UTC" :status :active :notification (:notification snapshot)
+                                          :created-by "test"})
+        settled! (fn [output]
+                   (let [run (cron-store/claim-manual! store job {:snapshot snapshot})]
+                     (cron-store/finish-run! store (:id run) :succeeded {:output output})))
+        sent (atom [])]
+    (try
+      (with-redefs [channels/get-adapter (constantly :telegram)
+                    channels/send-channel-message! (fn [_ message]
+                                                     (swap! sent conj message)
+                                                     (when (str/includes? (:content message) "transport fault")
+                                                       (throw (ex-info "transport fault" {}))))]
+        (let [ready (cron-store/claim-manual! store job {:snapshot snapshot})
+              owner (requests/new-owner)
+              _ (cron-store/mark-run-started! store (:id ready))
+              _ (requests/admit! store owner (:session-id ready) (:request-id ready) "probe")
+              _ (requests/activate! store owner (:session-id ready) (:request-id ready))
+              _ (requests/settle! store owner (:request-id ready)
+                                  {:result {:content "persisted report", :result-submitted? true, :stop-reason :completed}})
+              _ (cron-runner/recover-settled-output! store {})
+              orphan (settled! "prior send uncertain")
+              live (settled! "sending elsewhere")
+              ambiguous (settled! "transport fault")
+              old-owner (assoc (requests/new-owner) :owner_started_at "1970-01-01T00:00:00Z")]
+          (is (cron-store/prepare-notification! store (:id orphan) :pending
+                                                {:content (:output orphan) :target target :delivery-owner old-owner}))
+          (is (cron-store/prepare-notification! store (:id live) :pending
+                                                {:content (:output live) :target target :delivery-owner (requests/new-owner)}))
+          (cron-notification/recover-deliveries! system 32)
+          (cron-notification/recover-deliveries! system 32)
+          (is (= {(:id ready) 1 (:id ambiguous) 1} (frequencies (map #(get-in % [:metadata :delivery-id]) @sent))))
+          (is (= [:succeeded :unknown :pending :unknown]
+                 (mapv #(:notification-status (cron-store/get-run store (:id %))) [ready orphan live ambiguous])))
+          (is (= [:succeeded :succeeded :succeeded :succeeded]
+                 (mapv #(:status (cron-store/get-run store (:id %))) [ready orphan live ambiguous])))))
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))
