@@ -6,7 +6,70 @@
    [cheshire.core :as json]
    [clj-http.client :as http]
    [clojure.core.async :as async]
-   [clojure.test :refer [deftest is]]))
+   [clojure.test :refer [deftest is]])
+  (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
+           [java.net InetSocketAddress]))
+
+(deftest cancellation-aborts-a-silent-sse-connection
+  (let [server (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
+        headers-sent (promise)
+        release (promise)
+        token (atom false)
+        calls (atom 0)
+        observed-deltas (atom [])
+        handler (reify HttpHandler
+                  (^void handle [_ ^HttpExchange exchange]
+                    (try
+                      (with-open [request (.getRequestBody exchange)] (.readAllBytes request))
+                      (.set (.getResponseHeaders exchange) "Content-Type" "text/event-stream")
+                      (.sendResponseHeaders exchange 200 0)
+                      (with-open [response (.getResponseBody exchange)]
+                        (if (= 1 (swap! calls inc))
+                          (do
+                            (.flush response)
+                            (deliver headers-sent true)
+                            @release)
+                          (.write response (.getBytes (str "data: {\"choices\":[{\"delta\":{\"content\":\"healthy\"}}]}\n\n"
+                                                           "data: [DONE]\n\n") "UTF-8"))))
+                      (finally (.close exchange)))))]
+    (.createContext server "/chat/completions" handler)
+    (.start server)
+    (try
+      (let [provider (provider/create-openai-compatible-provider
+                      {:base-url (str "http://127.0.0.1:" (.getPort (.getAddress server)))
+                       :timeout-ms 10000})
+            request {:messages [{:role "user" :content "hello"}]
+                     :stream? true :cancellation-token token
+                     :on-content-delta #(swap! observed-deltas conj %)}
+            turn (future
+                   (try (llm-core/invoke provider request)
+                        (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))]
+        (is (= true (deref headers-sent 3000 :no-headers)))
+        (is (= :blocked (deref turn 100 :blocked)))
+        (reset! token true)
+        (is (= :chat-cancelled (deref turn 2000 :timed-out)))
+        (is (empty? @observed-deltas))
+        (is (= 1 @calls))
+        (deliver release true)
+        (is (= "healthy" (:content (llm-core/invoke provider (assoc request :cancellation-token (atom false)))))))
+      (finally
+        (deliver release true)
+        (.stop server 0)))))
+
+(deftest streaming-provider-reports-explicit-context-overflow
+  (doseq [[api payload] [[:chat-completions "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too long\"}}"]
+                         [:responses "{\"type\":\"error\",\"code\":\"context_length_exceeded\",\"message\":\"too long\"}"]]]
+    (with-redefs [http/post (fn [_ _]
+                              {:status 200
+                               :headers {"Content-Type" "text/event-stream"}
+                               :body (byte-stream (str "data: " payload "\n\n"))})]
+      (let [llm (provider/create-openai-compatible-provider {:api api})
+            error (try
+                    (llm-core/invoke llm {:messages [{:role "user" :content "hi"}]
+                                          :on-content-delta (fn [_])})
+                    (catch clojure.lang.ExceptionInfo e e))]
+        (is (= "too long" (.getMessage error)))
+        (is (= :context-overflow (:type (ex-data error))))))))
 
 (deftest openai-compatible-stream-retries-retryable-status-test
   (let [calls (atom 0)

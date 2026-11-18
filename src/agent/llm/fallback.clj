@@ -1,11 +1,50 @@
 (ns agent.llm.fallback
   "Ordered fallback for generation only; embeddings retain their original space."
-  (:require [agent.llm.core :as llm]))
+  (:require
+   [agent.llm.attachments :as attachments]
+   [agent.llm.core :as llm]
+   [agent.runtime.cancel :as cancel]
+   [agent.runtime.context-pack :as context-pack]))
+
+(defn- positive-limit [limit]
+  (when (and (number? limit) (pos? limit)) (long limit)))
+
+(defn- prepare-fallback-request [client request]
+  (if-not (satisfies? llm/ILLMProvider client)
+    request
+    (let [{:keys [model max-tokens tools cancellation-token]} (llm/request->completion-opts request)
+          capabilities (llm/get-capabilities client model)
+          context-window (positive-limit (:context-window capabilities))
+          output-limit (positive-limit (:max-output-tokens capabilities))
+          requested-output (positive-limit max-tokens)
+          output-cap (when (or requested-output output-limit context-window)
+                       (apply min (remove nil?
+                                          [(or requested-output output-limit 1024)
+                                           output-limit
+                                           (when context-window (max 1 (quot context-window 2)))])))
+          request* (cond-> request output-cap (assoc :max-tokens output-cap))]
+      (if context-window
+        (let [packed (context-pack/pack-context
+                      {:messages (attachments/prepare-messages (:messages request*) capabilities)
+                       :tools tools
+                       :hard-context-tokens context-window
+                       :cancellation-token cancellation-token
+                       :config {:max-context-tokens context-window
+                                :reserve-output-tokens output-cap
+                                :summary-max-tokens (min 256 (max 16 (quot context-window 16)))}})]
+          (when (:over-budget? packed)
+            (throw (llm/llm-error :context-overflow "Request exceeds the fallback model context window"
+                                  {:source :fallback-budget :model model
+                                   :context-window context-window :tokens (:tokens-after packed)})))
+          (assoc request* :messages (:messages packed)))
+        request*))))
 
 (defn- invoke-chain [candidates request]
   (loop [[candidate & remaining] candidates
          attempts []]
-    (let [{:keys [provider model client]} candidate
+    (let [token (:cancellation-token (llm/request->completion-opts request))
+          _ (cancel/throw-if-cancelled! token)
+          {:keys [provider model client]} candidate
           emitted? (atom false)
           request* (if (seq attempts)
                      (-> request
@@ -17,6 +56,7 @@
                      request)
           guard (fn [callback]
                   (fn [delta]
+                    (cancel/throw-if-cancelled! token)
                     (reset! emitted? true)
                     (callback delta)))
           request* (reduce
@@ -27,7 +67,10 @@
                         r))
                     request* [:on-content-delta :on-thinking-delta])
           result (try
-                   {:turn (llm/invoke client request*)}
+                   (let [candidate-request (if (seq attempts) (prepare-fallback-request client request*) request*)
+                         turn (llm/invoke client candidate-request)]
+                     (cancel/throw-if-cancelled! token)
+                     {:turn turn})
                    (catch Exception e {:error e}))
           attempt {:provider provider
                    :model (if (seq attempts) model (or (:model request) model))}
@@ -37,7 +80,8 @@
                                           :error-type (or (:type (ex-data (:error result)))
                                                           (.getName (class (:error result)))))))]
       (if-let [error (:error result)]
-        (if (and (seq remaining) (not @emitted?) (llm/retryable-exception? error))
+        (if (and (seq remaining) (not @emitted?) (not (cancel/cancelled? token))
+                 (or (= :fallback-budget (:source (ex-data error))) (llm/retryable-exception? error)))
           (recur remaining attempts*)
           (throw (ex-info (.getMessage error)
                           (assoc (ex-data error) :llm-attempts attempts*) error)))

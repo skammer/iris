@@ -1,9 +1,9 @@
 (ns agent.llm.providers.openai-compatible.stream
   "SSE parsers for OpenAI-compatible providers."
   (:require
-   [agent.llm.core :as llm-core]
    [agent.llm.dsml :as dsml]
    [agent.llm.messages :as llm-messages]
+   [agent.llm.providers.common :as provider-common]
    [agent.llm.providers.openai-compatible.parse :as parse]
    [agent.llm.providers.openai-compatible.usage :as usage]
    [cheshire.core :as json]
@@ -68,6 +68,10 @@
                  choice (-> event :choices first)
                  chunk (:content delta)
                  reasoning-chunk (llm-messages/reasoning-text delta)]
+             (when-let [error (:error event)]
+               (throw (provider-common/reported-error
+                       :provider-error (or (:message error) "LLM response failed") error
+                       {:event-count event-count})))
              (when (and on-content-delta (string? chunk) (not= "" chunk))
                (on-content-delta chunk))
              (emit-thinking-delta! on-thinking-delta reasoning-chunk)
@@ -145,14 +149,12 @@
                              :usage nil
                              :status "completed"})
                error (or (:error failed-response)
-                         (:error body))]
+                         (:error body)
+                         (when (= "error" (:type failed-response)) failed-response))]
            (when error
-             (throw (llm-core/llm-error :provider-error
-                                        (or (:message error)
-                                            (:message body)
-                                            "LLM response failed")
-                                        {:response body
-                                         :event-count event-count})))
+             (throw (provider-common/reported-error
+                     :provider-error (or (:message error) (:message body) "LLM response failed") error
+                     {:response body :event-count event-count})))
            (let [usable-output? (or (seq (remove str/blank?
                                                   (keep parse/responses-output-text (:output body))))
                                     (seq (keep parse/responses-tool-call (:output body))))

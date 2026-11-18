@@ -2,6 +2,7 @@
   "Response parsers for OpenAI-compatible providers."
   (:require
    [agent.llm.core :as llm-core]
+   [agent.llm.providers.common :as provider-common]
    [agent.llm.dsml :as dsml]
    [agent.llm.providers.openai-compatible.usage :as usage]
    [clojure.string :as str]))
@@ -69,11 +70,9 @@
 (defn responses->turn [body]
   (when (or (:error body) (= "failed" (:status body)))
     (let [error (:error body)]
-      (throw (llm-core/llm-error :provider-error
-                                 (or (:message error)
-                                     (:message body)
-                                     "LLM response failed")
-                                 {:response body}))))
+      (throw (provider-common/reported-error
+              :provider-error (or (:message error) (:message body) "LLM response failed")
+              error {:response body}))))
   (let [output (vec (or (:output body) []))
         content (apply str (keep responses-output-text output))
         tool-calls (vec (keep responses-tool-call output))
