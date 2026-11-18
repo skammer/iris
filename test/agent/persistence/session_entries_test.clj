@@ -1,6 +1,9 @@
 (ns agent.persistence.session-entries-test
   (:require
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.common :as common]
+   [agent.persistence.sqlite.sessions.entries :as entries]
+   [agent.sessions.service :as sessions]
    [clojure.java.io :as io]
    [clojure.test :refer [deftest is]]))
 
@@ -107,8 +110,10 @@
                                                                      :first-kept-entry-id (:id kept)
                                                                      :tokens-before 100})
             after (sqlite/append-entry! store (:id session) :message {:role "assistant" :content "after"})]
-        (is (= [{:role "system"
-                 :content "Context summary for compacted earlier conversation:\nold summary"}
+        (is (= [{:role "user"
+                 :content "Context summary for compacted earlier conversation:\nold summary"
+                 :metadata {:context-summary {:kind "compaction"
+                                              :first-kept-entry-id (:id kept)}}}
                 {:role "user" :content "kept"}
                 {:role "assistant" :content "after"}]
                (sqlite/current-llm-context store (:id session))))
@@ -145,3 +150,53 @@
         (is (= [{:role "user" :content "kept"}] (sqlite/current-llm-context store sid)))
         (sqlite/select-leaf! store sid (:id b))
         (is (= 2 (count (sqlite/current-llm-context store sid))))))))
+
+(deftest branch-mutations-reject-foreign-entries
+  (with-store
+    (fn [store]
+      (let [session (:id (sqlite/create-session! store "local"))
+            other-session (:id (sqlite/create-session! store "other"))
+            local (sqlite/append-entry! store session :message {:role "user" :content "current"})
+            foreign (sqlite/append-entry! store other-session :message {:role "user" :content "other"})
+            state (entries/branch-state store session)]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Session entry not found"
+                              (sqlite/append-entry! store session {:type :message
+                                                                  :parent-id (:id foreign)
+                                                                  :payload {:role "user" :content "bad parent"}})))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Session entry not found"
+                              (sessions/select-leaf! {:store store} session (:id foreign)
+                                                     {:branch-summary? true})))
+        (is (= [local] (sqlite/list-entries store session)))
+        (is (= 1 (count (sqlite/list-messages store session))))
+        (is (= state (entries/branch-state store session)))
+        (is (= {:compacted? false :reason :invalid-boundary}
+               (entries/commit-compaction! store session
+                                           {:branch-state state :first-kept-entry-id (:id foreign)
+                                            :summary "foreign cut"})))
+        (is (= {:compacted? false :reason :invalid-boundary}
+               (entries/commit-compaction! store session
+                                           {:branch-state state :summary "missing cut"})))))))
+
+(deftest malformed-persisted-compaction-is-ignored
+  (with-store
+    (fn [store]
+      (let [sid (:id (sqlite/create-session! store "invalid cuts"))
+            old (sqlite/append-entry! store sid :message {:role "user" :content "old"})
+            retained (sqlite/append-entry! store sid :message {:role "user" :content "retain"})
+            valid (sqlite/append-entry! store sid :compaction
+                                        {:first-kept-entry-id (:id retained) :summary "valid summary"})]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid session compaction"
+                              (sqlite/append-entry! store sid :compaction {:summary "missing cut"})))
+        ;; Bypass the new write guard to represent an already persisted row.
+        (common/with-transaction
+          store
+          (fn [conn]
+            (let [invalid (entries/insert-entry-row! conn
+                                                    {:type :compaction :session-id sid :parent-id (:id valid)
+                                                     :payload {:first-kept-entry-id "missing"
+                                                               :summary "invalid summary"}})]
+              (entries/upsert-leaf! conn sid (:id invalid) (:created-at invalid)))))
+        (is (= [(:id old) (:id retained) (:id valid)]
+               (mapv :id (take 3 (sqlite/branch-path store sid)))))
+        (is (= ["Context summary for compacted earlier conversation:\nvalid summary" "retain"]
+               (mapv :content (sqlite/current-llm-context store sid))))))))

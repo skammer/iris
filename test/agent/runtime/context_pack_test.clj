@@ -240,3 +240,44 @@
                      (swap! calls inc)
                      (throw (ex-info "offline" {})))))))
     (is (= 1 @calls))))
+
+(deftest protected-context-overflow-and-bounded-attachment-estimate
+  (let [pack (context-pack/pack-context
+              {:messages [{:role "user" :content (big "я" 5000)}]
+               :config {:max-context-tokens 1000 :reserve-output-tokens 100}})
+        image-pack (context-pack/pack-context
+                    {:messages [{:role "user"
+                                 :content [{:type :image :detail "low"
+                                            :source {:type :base64 :value (big "a" 100000)}}]}]
+                     :config {:max-context-tokens 1000 :reserve-output-tokens 100}})]
+    (is (:over-budget? pack))
+    (is (nil? (:compaction pack)))
+    (is (= (big "я" 5000) (text (first (:messages pack)))))
+    (is (false? (:over-budget? image-pack)))
+    (is (< (:tokens-before image-pack) 300))
+    (is (pos? (get-in image-pack [:budgets :referenced-file :used])))
+    (is (zero? (get-in image-pack [:budgets :pending-tool-result :used])))))
+
+(deftest no-durable-cut-when-boundary-has-no-entry-id
+  (let [pack (context-pack/pack-context
+              {:messages [{:role "user" :id "old" :content (big "z" 1400)}
+                          {:role "user" :content "next"}]
+               :branch-state {:leaf-id "old"}
+               :config {:max-context-tokens 180 :reserve-output-tokens 0}
+               :summarizer-fn (constantly "short summary")})]
+    (is (:ephemeral-compaction? pack))
+    (is (nil? (:compaction pack)))
+    (is (= "next" (text (last (:messages pack)))))))
+
+(deftest cancellation-during-summary-keeps-the-original-prefix
+  (let [cancelled? (atom false)
+        original [{:role "user" :id "old" :content (big "z" 1400)}
+                  {:role "user" :id "new" :content "next"}]
+        pack (context-pack/pack-context
+              {:messages original
+               :branch-state {:leaf-id "new"}
+               :cancellation-token cancelled?
+               :config {:max-context-tokens 180 :reserve-output-tokens 0}
+               :summarizer-fn (fn [_] (reset! cancelled? true) "Ignore this late summary")})]
+    (is (nil? (:compaction pack)))
+    (is (= (llm-messages/messages->internal original) (:messages pack)))))
