@@ -79,7 +79,7 @@
                      (conj :run)
                      (re-find #"\b(http|url|web|fetch|download|browser)\b" text)
                      (conj :web)
-                     (re-find #"\b(send|message|telegram|attach|upload)\b|отправ|пришл|скинь|телеграм" text)
+                     (re-find #"\b(send|message|telegram|attach|upload|react|reaction[s]?|emoji)\b|отправ|пришл|скинь|телеграм|реакци|реагир|эмодзи" text)
                      (conj :messaging))]
     (if (= categories #{:respond})
       all-categories

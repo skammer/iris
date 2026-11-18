@@ -281,9 +281,12 @@ insert into channel_inbox
 values
   (:source, :update_id, :status, :raw_json, :attempts, :last_error, :created_at, :updated_at)
 on conflict(source, update_id) do update set
-  raw_json = excluded.raw_json,
+  raw_json = case
+    when channel_inbox.status in ('processed', 'failed') then channel_inbox.raw_json
+    else excluded.raw_json
+  end,
   status = case
-    when channel_inbox.status = 'processed' then channel_inbox.status
+    when channel_inbox.status in ('processed', 'failed') then channel_inbox.status
     else excluded.status
   end,
   updated_at = excluded.updated_at

@@ -9,6 +9,7 @@
    [agent.channels.core :as channels]
    [agent.defaults :as defaults]
    [agent.llm.messages :as llm-messages]
+   [agent.logging :as logging]
    [agent.persistence.sqlite :as sqlite]
    [agent.persistence.sqlite.user-answer-waits :as answer-waits]
    [agent.runtime.user-answer :as user-answer]
@@ -16,6 +17,7 @@
    [agent.telegram.approvals :as tg-approvals]
    [agent.telegram.commands :as tg-commands]
    [agent.telegram.media :as tg-media]
+   [agent.telegram.reactions :as tg-reactions]
    [agent.telegram.rich :as tg-rich]
    [agent.telegram.sessions :as tg-sessions]
    [agent.telegram.streaming :as tg-streaming]
@@ -30,12 +32,14 @@
 (defn- update-message [update]
   (or (:message update)
       (get-in update [:callback_query :message])
+      (tg-reactions/update-payload update)
       (when-let [chat (get-in update [:stopped_message_generation :chat])]
         {:chat chat})))
 
 (defn- update-user-id [update]
   (or (some-> update :message :from :id)
       (some-> update :callback_query :from :id)
+      (get-in update [:message_reaction :user :id])
       (some-> update :stopped_message_generation :chat :id)))
 
 (defn allowed?
@@ -50,6 +54,10 @@
     (or allow-all?
         (contains? user-ids user-id)
         (contains? chat-ids chat-id))))
+
+(defn- reaction-allowed? [config update]
+  (and (allowed? config update)
+       (not (get-in update [:message_reaction :user :is_bot]))))
 
 (defn- stop-chat!
   [system opts chat-id session-id]
@@ -192,7 +200,8 @@
                                          (cond-> {:session-id session-id
                                                   :request-id request-id
                                                   :messages messages
-                                                  :context {:telegram-chat-id chat-id}
+                                                  :context (assoc (:message-context opts)
+                                                                  :telegram-chat-id chat-id)
                                                   :submission-scope :telegram
                                                   :user-answer-channel (:user-answer-channel opts)
                                                   :stream? true}
@@ -313,12 +322,13 @@
         legacy! (or (:send-message-fn opts)
                     (fn [cid text] (tg-api/send-message! token cid text)))]
     (fn [chat-id text]
-      (try
-        (doseq [chunk (tg-rich/final-chunks nil text)]
-          (send-rich! chat-id chunk))
-        (catch Exception e
+      (tg-api/deliver-rich-chunks!
+       (tg-rich/final-chunks nil text)
+       (fn [_ chunk] (send-rich! chat-id chunk))
+       (fn [e idx remaining]
           (telegram-operation-failed! system chat-id :rich-send e)
-          (legacy! chat-id text))))))
+          (doseq [chunk (if (zero? idx) [text] remaining)]
+            (legacy! chat-id chunk)))))))
 
 (defn- activity-user-request [messages]
   (or (->> messages
@@ -423,8 +433,14 @@
 
 (defn- update-request-id [config update]
   (when-let [update-id (:update_id update)]
-    (let [bot-id (second (re-find #"^(\d+):" (or (:bot-token config) "")))]
-      (str "telegram:" (or bot-id "default") ":" update-id))))
+    (str "telegram:" (tg-api/bot-id (:bot-token config)) ":" update-id)))
+
+(defn- message-context [message]
+  (let [reply (:reply_to_message message)]
+    (cond-> {:telegram-message-id (:message_id message)}
+      (and (pos-int? (:message_id reply))
+           (= (get-in message [:chat :id]) (get-in reply [:chat :id])))
+      (assoc :telegram-reply-message-id (:message_id reply)))))
 
 (defn- respond-to-question! [system config opts chat-id user-id response ack!]
   (try
@@ -450,6 +466,13 @@
         question-callback (tg-user-answers/callback (:data callback-query))
         question-command (tg-user-answers/command text)]
     (cond
+      (tg-reactions/update-payload update)
+      (if (reaction-allowed? config update)
+        (do
+          (tg-reactions/record! (:store system) (tg-api/bot-id (:bot-token config)) update)
+          :processed)
+        :blocked)
+
 	      stopped-generation
 	      (if-not (allowed? config update)
 	        :blocked
@@ -507,7 +530,8 @@
       (and chat-id question-command (allowed? config update))
       (do
         (let [send! (or send-message-fn #(tg-api/send-message! (:bot-token config) %1 %2))]
-          (respond-to-question! system config opts chat-id (get-in message [:from :id]) question-command #(send! chat-id %)))
+          (respond-to-question! system config (assoc opts :message-context (message-context message))
+                                chat-id (get-in message [:from :id]) question-command #(send! chat-id %)))
         :processed)
 
       (and chat-id (tg-media/processable-message? message))
@@ -588,6 +612,7 @@
                       (send! chat-id (str "Skills: "
                                           (str/join ", " (map #(str "/" %) invoked)))))
                     (let [opts (assoc opts :request-id (update-request-id config update)
+                                           :message-context (message-context message)
                                            :user-answer-channel (tg-user-answers/scope config chat-id (get-in message [:from :id])))]
                       (if (:async-chat? opts)
                         (run-chat-async! system config opts chat chat-id
@@ -655,23 +680,75 @@
   (let [update-id (long (:update_id update))
         next-offset (inc update-id)
         system* (current-system system)
-        store (:store system*)]
-    (sqlite/upsert-channel-inbox-update! store :telegram update-id update)
-    (try
-      (when-not (= "processed" (:status (sqlite/get-channel-inbox-update store :telegram update-id)))
-        (process-update! system* config (assoc opts :wait-for-admission? true) update)
-        (sqlite/mark-channel-inbox-update! store :telegram update-id :processed nil))
+        store (:store system*)
+        inbox-update (if (and (tg-reactions/update-payload update)
+                              (not (reaction-allowed? config update)))
+                       {:update_id update-id}
+                       update)]
+    (sqlite/upsert-channel-inbox-update! store :telegram update-id inbox-update)
+    (let [status (:status (sqlite/get-channel-inbox-update store :telegram update-id))
+          error (when-not (#{"processed" "failed"} status)
+                  (try
+                    (process-update! system* config (assoc opts :wait-for-admission? true) update)
+                    nil
+                    (catch InterruptedException e (throw e))
+                    (catch java.sql.SQLException e (throw e))
+                    (catch Exception e
+                      (if (contains? #{:chat-draining :chat-service-stopped :chat-overloaded}
+                                     (:type (ex-data e)))
+                        (throw e)
+                        e))))]
+      (when-not (#{"processed" "failed"} status)
+        (sqlite/mark-channel-inbox-update! store :telegram update-id
+                                           (if error :failed :processed) (some-> error .getMessage)))
       (sqlite/save-channel-offset! store :telegram next-offset)
       (reset! last-offset next-offset)
+      (if error (throw error) next-offset))))
+
+(defn- poll-error!
+  [system operation delay-ms error]
+  (when-let [event-sink (:event-sink (current-system system))]
+    (try
+      (event-sink {:event-type :telegram.error
+                   :entity-type :telegram
+                   :payload (merge (select-keys (ex-data error) [:type :status :method])
+                                   {:operation operation
+                                    :retry-in-ms delay-ms
+                                    :message (.getMessage error)})})
+      (catch InterruptedException e (throw e))
       (catch Exception e
-        ;; Advance past the poisoned update: the row is preserved as :failed in
-        ;; channel_inbox for replay/inspection, and the poller must not refetch
-        ;; it forever (head-of-line blocking for the whole channel).
-        (when-not (contains? #{:chat-draining :chat-service-stopped :chat-overloaded} (:type (ex-data e)))
-          (sqlite/mark-channel-inbox-update! store :telegram update-id :failed (.getMessage e))
-          (sqlite/save-channel-offset! store :telegram next-offset)
-          (reset! last-offset next-offset))
-        (throw e)))))
+        (logging/log-error! :telegram/poll-telemetry-failed e {:operation operation})))))
+
+(defn- poll-retry-delay-ms [backoff-ms error]
+  (let [retry-after (get-in (ex-data error) [:body :parameters :retry_after])]
+    (if (pos-int? retry-after)
+      (max backoff-ms (* 1000 (long retry-after)))
+      backoff-ms)))
+
+(defn- poll!
+  [system config opts running? last-offset get-updates-fn poll-options]
+  (loop [backoff-ms 1000]
+    (when @running?
+      (let [result (try
+                     {:updates (get-updates-fn (assoc poll-options :offset @last-offset))}
+                     (catch InterruptedException e (throw e))
+                     (catch Exception e {:error e}))]
+        (if-let [error (:error result)]
+          (let [delay-ms (poll-retry-delay-ms backoff-ms error)]
+            (when @running?
+              (poll-error! system :get-updates delay-ms error)
+              (Thread/sleep delay-ms))
+            (recur (min 30000 (* 2 backoff-ms))))
+          (do
+            (try
+              (doseq [update (:updates result) :while @running?]
+                (process-polled-update! system config opts last-offset update))
+              (catch InterruptedException e (throw e))
+              (catch Exception e
+                (when @running?
+                  (poll-error! system :process-update 1000 e)
+                  (Thread/sleep 1000))))
+            (recur 1000)))))))
 
 (defn start!
   [service]
@@ -692,20 +769,8 @@
         (reset! running? true)
         (reset! worker
                 (future
-                  (while @running?
-                    (try
-                      (let [updates (get-updates-fn {:offset @last-offset
-                                                     :timeout poll-timeout
-                                                     :limit poll-limit})]
-                        (doseq [update updates :while @running?]
-                          (process-polled-update! system config opts last-offset update)))
-                      (catch Exception e
-                        ((:event-sink (current-system system))
-                         {:event-type :telegram.error
-                          :entity-type :telegram
-                          :payload {:message (.getMessage e)
-                                    :type (some-> e ex-data :type)}})
-                        (Thread/sleep 1000)))))))))
+                  (poll! system config opts running? last-offset get-updates-fn
+                         {:timeout poll-timeout :limit poll-limit}))))))
   service)
 
 (defn- drain-active-tasks!

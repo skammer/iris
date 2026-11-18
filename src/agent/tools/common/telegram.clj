@@ -4,6 +4,7 @@
    Telegram adapter when invoking chat/run!). Bot token is closed over
    at registration time."
   (:require
+   [agent.persistence.sqlite.telegram-reactions :as reactions]
    [agent.telegram.api :as telegram-api]
    [agent.tools.core :as tools]
    [clojure.java.io :as io]
@@ -19,6 +20,75 @@
   (when (or (not (string? value)) (str/blank? value))
     (throw (tools/validation-error (str (name tool-name) " requires non-blank " (name field))
                                    {:tool-name tool-name :field field}))))
+
+(defn- reaction-message-id
+  [tool-name {:keys [target message-id]} context]
+  (when (and target message-id)
+    (throw (tools/validation-error "Specify target or message-id"
+                                   {:tool-name tool-name})))
+  (if target
+    (let [id (get context (if (= "reply" target)
+                            :telegram-reply-message-id
+                            :telegram-message-id))]
+      (if (pos-int? id)
+        id
+        (throw (tools/tool-error :missing-context
+                                 "This turn has no such Telegram message. Provide a known message-id."
+                                 {:tool-name tool-name}))))
+    message-id))
+
+(defn create-list-reactions-tool
+  [store {:keys [bot-token]}]
+  (tools/create-tool
+   {:description
+    (tools/create-tool-description
+     :telegram_list_reactions
+     "Read recent reaction changes and anonymous count snapshots received from Telegram for this chat, newest first. Use when asked about reactions or when a reaction is relevant to the request. For one message use target=current, target=reply (the message the user replied to), or a known message-id. Empty history means no matching updates were received."
+     :category :messaging
+     :input-schema [:map {:closed true}
+                    [:target {:optional true} [:enum "current" "reply"]]
+                    [:message-id {:optional true} [:int {:min 1}]]
+                    [:limit {:optional true} [:int {:min 1 :max 50}]]]
+     :operation :read)
+    :execute-fn
+    (fn [{:keys [limit] :or {limit 20} :as input} context]
+      (let [tool-name :telegram_list_reactions
+            chat-id (require-chat-id! context tool-name)
+            message-id (reaction-message-id tool-name input context)]
+        (cond-> {:events (reactions/recent store (telegram-api/bot-id bot-token)
+                                          chat-id message-id limit)}
+          (:telegram-message-id context)
+          (assoc :current-message-id (:telegram-message-id context))
+          (:telegram-reply-message-id context)
+          (assoc :replied-to-message-id (:telegram-reply-message-id context)))))}))
+
+(defn create-react-tool
+  [{:keys [bot-token]}]
+  (tools/create-tool
+   {:description
+    (tools/create-tool-description
+     :telegram_react
+     "Set one standard emoji reaction on a message in this Telegram chat when requested or appropriate. Pass null as emoji to remove the bot's reaction. Defaults to the current incoming message. Use target=reply for the message the user replied to, or pass a known message-id to select a specific message. Never guess an ID."
+     :category :messaging
+     :input-schema [:map {:closed true}
+                    [:emoji [:maybe [:string {:min 1 :max 32}]]]
+                    [:target {:optional true} [:enum "current" "reply"]]
+                    [:message-id {:optional true} [:int {:min 1}]]]
+     :operation :act)
+    :execute-fn
+    (fn [{:keys [emoji target message-id] :as input} context]
+      (let [tool-name :telegram_react
+            chat-id (require-chat-id! context tool-name)
+            target-id (reaction-message-id tool-name
+                                           (cond-> input
+                                             (not (or target message-id)) (assoc :target "current"))
+                                           context)]
+        (when (some? emoji)
+          (require-non-blank! tool-name :emoji emoji))
+        (when-not (true? (telegram-api/set-message-reaction! bot-token chat-id target-id emoji))
+          (throw (tools/tool-error :telegram-reaction-failed "Telegram did not confirm the reaction"
+                                   {:message-id target-id})))
+        {:message-id target-id :emoji emoji :applied true}))}))
 
 (def ^:private sample-document-url
   "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf")

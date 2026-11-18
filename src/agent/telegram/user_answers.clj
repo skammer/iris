@@ -9,8 +9,7 @@
    [clojure.string :as str]))
 
 (defn scope [config chat-id user-id]
-  (let [bot-id (or (second (re-find #"^(\d+):" (or (:bot-token config) ""))) "default")]
-    (user-answer/telegram-scope bot-id chat-id user-id)))
+  (user-answer/telegram-scope (api/bot-id (:bot-token config)) chat-id user-id))
 
 (defn callback [data]
   (when-let [[_ id action] (re-matches #"uq:([0-9a-f-]{36}):(\d{1,2}|cancel)" (or data ""))]
@@ -58,7 +57,8 @@
         (ack! (if (= :expired (:phase wait)) "Question expired." "Question cancelled.")))
 
       :else
-      (let [request (chat/submit-turn! system (user-answer/answer-options system session-id scope wait-id response))]
+      (let [options (user-answer/answer-options system session-id scope wait-id response)
+            request (chat/submit-turn! system (update options :context merge (:message-context opts)))]
         (ack! "Answer received.")
         (let [{:keys [result error]} @request]
           (when error (throw error))
