@@ -3,6 +3,7 @@
    kernel ops; wires runtime events to persistence/streaming subscribers; then
    runs agent.runtime.loop for one user turn."
   (:require
+   [agent.chat.delegation :as delegation]
    [agent.chat.history :as history]
    [agent.chat.kernel-ops :as chat-kernel-ops]
    [agent.chat.memory :as chat-memory]
@@ -10,38 +11,87 @@
    [agent.chat.streaming :as chat-streaming]
    [agent.chat.subscribers :as subscribers]
    [agent.chat.title :as chat-title]
-   [agent.chat.util :as chat-util]
    [agent.config :as config]
    [agent.defaults :as defaults]
    [agent.kernel.runtime :as kernel-runtime]
    [agent.kernel.schema :as kernel-schema]
+   [agent.llm.attachments :as attachments]
    [agent.llm.core :as llm-core]
    [agent.llm.dsml :as dsml]
    [agent.llm.instrumented :as llm-instrumented]
    [agent.llm.messages :as llm-messages]
+   [agent.llm.registry :as llm-registry]
+   [agent.memory.user-profile :as user-profile]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.invocations :as invocations]
+   [agent.persistence.sqlite.sessions.entries :as entries]
    [agent.planner :as planner]
    [agent.prompts :as prompts]
-   [agent.runtime.compaction :as compaction]
+   [agent.runtime.approval-wait :as approval-wait]
+   [agent.runtime.cancel :as cancel]
    [agent.runtime.context-pack :as context-pack]
    [agent.runtime.loop :as runtime-loop]
+   [agent.security :as security]
    [agent.skills :as skills]
    [agent.tools.approvals :as tool-approvals]
+   [agent.tools.bundles :as bundles]
    [agent.tools.core :as tools]
    [agent.tools.common.tool-results :as tool-results]
    [agent.util :as util]
+   [clojure.java.io :as io]
+   [clojure.set :as set]
    [clojure.string :as str]))
 
-(defn- iris-context-message [system]
-  (when-let [context (some-> (get-in system [:config :iris :context]) str/trim not-empty)]
-    {:role "system" :content context}))
+(defn- prompt-message [role source content]
+  (when-let [content (some-> content str/trim not-empty)]
+    {:role role :content content
+     :metadata (cond-> {:prompt-section {:source source
+                                         :revision (security/sha256-hex content)
+                                         :characters (count content)}}
+                 (= "user" role) (assoc :context/advisory? true))}))
+
+(def ^:private managed-profile-re
+  #"(?s)<!-- iris:user-profile:start -->.*?<!-- iris:user-profile:end -->")
+
+(defn- iris-context-messages [system]
+  (let [{:keys [context context-sections contexts context-files]} (get-in system [:config :iris])
+        normalized-context (str/join "\n" (map contexts context-files))]
+    (if (and (seq context-sections) (= normalized-context context))
+      (let [policy (keep (fn [{:keys [name scope content]}]
+                           (prompt-message "system" {:name name :scope scope}
+                                           (if (= name "USER.md")
+                                             (str/replace content managed-profile-re "")
+                                             content)))
+                         context-sections)
+            facts (into []
+                        (mapcat #(when (= "USER.md" (:name %))
+                                   (user-profile/managed-facts (:content %))))
+                        context-sections)]
+        (cond-> (vec policy)
+          (seq facts) (conj (prompt-message "user" :learned-profile
+                                           (str "Learned preferences for reference:\n" (str/join "\n" facts))))))
+      (vec (keep identity [(prompt-message "system" :iris-context context)])))))
+
+(defn- workspace-context-message [system workspace-root]
+  (when (string? workspace-root)
+    (let [workspace (.getCanonicalFile (io/file workspace-root))
+          target (io/file workspace "AGENTS.md")
+          path (.toPath workspace)
+          roots (get-in system [:config :tools :fs :roots] ["."])]
+      (when (and (.isDirectory workspace) (.isFile target)
+                 (not (java.nio.file.Files/isSymbolicLink (.toPath target)))
+                 (<= (.length target) 65536)
+                 (some #(.startsWith path (.toPath (.getCanonicalFile (io/file %)))) roots))
+        (prompt-message "user" :workspace-instructions
+                        (str "Workspace instructions for " (.getPath workspace) "\n"
+                             (slurp target :encoding "UTF-8")))))))
 
 (defn- skill-context-message [system prompt]
   (when-let [registry (:skills-registry system)]
     (when-let [section (some-> (skills/invoked-skills-section registry prompt)
                                str/trim
                                not-empty)]
-      {:role "system" :content section})))
+      (prompt-message "user" :invoked-skills section))))
 
 (defn- approval-reason [tool-name input]
   (or (some-> (or (:purpose input) (get input "purpose") (:reason input) (get input "reason"))
@@ -82,16 +132,29 @@
   (into [fallback-system-message] messages))
 
 (defn- fallback-content!
-  [system provider-config model messages session-id request-id error stream? emit-delta]
+  [system provider-config model messages session-id request-id error stream? emit-delta
+   cancellation-token pack! record! step]
   (try
-    (let [guarded-delta (when stream?
+    (let [pack (pack! {:messages messages :system-prompt (:content fallback-system-message)
+                       :tools [] :cancellation-token cancellation-token})
+          _ (when (:reject-oversize? pack)
+              (throw (ex-info "Context exceeds the model window" {:type :context-overflow})))
+          sections (into [] (keep #(get-in % [:metadata :prompt-section])) (:messages pack))
+          contract {:phase :answer-fallback :step step
+                    :prompt-revision (security/sha256-hex (security/canonical-json [fallback-system-message sections]))}
+          _ (when record! (record! contract))
+          _ (cancel/throw-if-cancelled! cancellation-token)
+          guarded-delta (when stream?
                           (dsml/guard-content-delta emit-delta [] true))
           turn (llm-instrumented/invoke-with-telemetry!
                 (:telemetry system)
                 provider-config
-                (fallback-messages messages)
-                (cond-> {}
-                  guarded-delta (assoc :on-content-delta guarded-delta))
+                (fallback-messages (:messages pack))
+                (cond-> {:cancellation-token cancellation-token}
+                  guarded-delta (assoc :on-content-delta guarded-delta)
+                  record! (assoc :on-fallback-attempt
+                                 #(record! (merge contract (select-keys % [:provider :model :provider-type]))))
+                  (:max-output-tokens pack) (assoc :max-tokens (:max-output-tokens pack)))
                 {:agent-id (or session-id "chat")
                  :session-id session-id
                  :observer (:observer system)
@@ -111,6 +174,7 @@
        :usage (:usage turn)
        :fallback? true})
     (catch Exception fallback-error
+      (when (= :chat-persistence-failed (:type (ex-data fallback-error))) (throw fallback-error))
       {:content (str (error-content error)
                      " (fallback failed: " (.getMessage fallback-error) ")")
        :fallback? true
@@ -120,55 +184,82 @@
        :initial-type (some-> error ex-data :type)})))
 
 (defn- summarize-context!
-  [system model compaction-config prompt session-id]
-  (let [response (llm-core/invoke
-                  (:llm-provider system)
-                  {:model model
-                   :session-id session-id
-                   :messages [{:role "system"
-                               :content "Summarize compacted conversation context for the next LLM call."}
-                              {:role "user"
-                               :content prompt}]
-                   :max-tokens (get compaction-config :summary-max-tokens 512)
-                   :metadata {:context-pack-summary true}})]
-    (if (map? response)
-      (or (:content response)
-          (llm-messages/content-text response)
-          "")
-      (str response))))
+  [provider-config model compaction-config session-id record! step {:keys [prompt cancellation-token deadline-nanos]}]
+  (cancel/throw-if-cancelled! cancellation-token)
+  (let [contract {:phase :compaction :step step :prompt-revision (security/sha256-hex prompt)}
+        deadline-token #(or (cancel/cancelled? cancellation-token)
+                            (and deadline-nanos (>= (System/nanoTime) deadline-nanos)))]
+    (when record! (record! contract))
+    (cancel/throw-if-cancelled! deadline-token)
+    (llm-core/invoke provider-config
+                     (cond-> {:model model
+                             :session-id session-id
+                             :cancellation-token deadline-token
+                             :messages [{:role "system"
+                                         :content "Summarize compacted conversation context for the next LLM call."}
+                                        {:role "user" :content prompt}]
+                             :max-tokens (get compaction-config :summary-max-tokens 512)
+                             :metadata {:context-pack-summary true}}
+                      record! (assoc :on-fallback-attempt
+                                     #(record! (merge contract (select-keys % [:provider :model :provider-type]))))))))
 
 (defn- context-pack-fn
-  [system {:keys [model compaction-config]}]
-  (fn [ctx]
-    (context-pack/pack-context
-     (assoc ctx
-            :config compaction-config
-            :summarizer-fn (fn [{:keys [prompt]}]
-                             (summarize-context! system
-                                                 model
-                                                 compaction-config
-                                                 prompt
-                                                 (:session-id ctx)))))))
+  [system {:keys [model compaction-config provider-config record-invocation!]}]
+  (let [primary (or (-> provider-config :candidates first :client) provider-config)
+        provider-key (or (-> provider-config :candidates first :provider)
+                         (get-in system [:config :llm :active-provider]))
+        capabilities (when (satisfies? llm-core/ILLMProvider primary)
+                       (llm-core/get-capabilities primary model))
+        model-cfg (or (:config primary) (get-in system [:config :llm :providers provider-key]))
+        descriptor (when model-cfg
+                     (try
+                       (llm-registry/model-metadata provider-key model-cfg model)
+                       (catch clojure.lang.ExceptionInfo e
+                         (when-not (= :unknown-provider-type (:type (ex-data e))) (throw e))
+                         (merge model-cfg (get-in model-cfg [:models model])))))
+        context-window (or (:context-window capabilities) (:context-window descriptor))
+        max-output-tokens (or (:max-output-tokens capabilities) (:max-output-tokens descriptor))
+        hard-limit (when (and (number? context-window) (pos? context-window)) context-window)
+        requested-reserve (or (:reserve-output-tokens compaction-config) 1024)
+        reserve (when hard-limit
+                  (min (or max-output-tokens Long/MAX_VALUE)
+                       (max 1 requested-reserve)
+                       (max 1 (quot hard-limit 2))))
+        config (cond-> compaction-config
+                 (and hard-limit (nil? (:max-context-tokens compaction-config)))
+                 (assoc :max-context-tokens hard-limit)
+                 reserve (assoc :reserve-output-tokens reserve))]
+    (fn [{:keys [session-id overflow-retry? step] :as ctx}]
+      (let [effective (if overflow-retry?
+                        (update config :destructive-threshold #(min (or % 1.0) 0.65))
+                        config)
+            packed (context-pack/pack-context
+                    (assoc ctx :config effective :hard-context-tokens hard-limit
+                           :project-for-budget (if (seq capabilities)
+                                                 #(attachments/budget-messages % capabilities)
+                                                 identity)
+                           :branch-state (when (and session-id (:store system))
+                                           (entries/branch-state (:store system) session-id))
+                           :compaction-reason (when overflow-retry? :provider-overflow)
+                           :summarizer-fn (partial summarize-context! provider-config model config session-id
+                                                  record-invocation! (or step 0))))]
+        (cond-> packed
+          reserve (assoc :max-output-tokens reserve)
+          (and hard-limit (:over-budget? packed)) (assoc :reject-oversize? true))))))
 
-(defn- auto-compact! [system session-id request-id chat-config]
-  (when session-id
-    (try
-      (compaction/auto-compact! (:store system) session-id chat-config)
-      (catch Exception e
-        (chat-util/emit-operation-failed! system session-id request-id :auto-compact e)))))
-
-(defn- context-injectors [system session-id prompt recall]
-  (let [iris-context (iris-context-message system)
-        active-mode (some-> (and session-id
-                                 (sqlite/get-session (:store system) session-id))
-                            :active-mode)
+(defn- context-injectors [system session-id prompt recall workspace-root]
+  (let [iris-context (iris-context-messages system)
+        active-mode (some-> (and session-id (sqlite/get-session (:store system) session-id)) :active-mode)
         mode-messages (prompts/apply-mode [] active-mode)
-        skill-message (skill-context-message system prompt)]
-    (cond-> []
-      iris-context (conj (constantly [iris-context]))
-      (seq mode-messages) (conj (constantly mode-messages))
-      skill-message (conj (constantly [skill-message]))
-      true (conj (constantly [(chat-memory/memory-message recall)])))))
+        advisory (keep identity
+                       [(workspace-context-message system workspace-root)
+                        (skill-context-message system prompt)
+                        (when (seq (:results recall))
+                          (prompt-message "user" :memory (:content (chat-memory/memory-message recall))))])
+        ;; Keep all operator and mode instructions ahead of attributed evidence.
+        messages (into (into (filterv #(= "system" (:role %)) iris-context) mode-messages)
+                       (concat (remove #(= "system" (:role %)) iris-context) advisory))]
+    [(constantly messages)]))
 
 (defn- prepare-turn-env
   "Gathers and derives every input the runtime loop needs for one chat turn:
@@ -179,7 +270,7 @@
   [system {:keys [messages session-id max-steps stream? on-delta on-thinking-delta
                   cancellation-token persist-user? user-message model provider-config
                   chat-profile tool-descriptions permission-profile allowed-tools
-                  allowed-actions]
+                  allowed-actions tool-bundle skip-memory? take-steering!]
            :or {persist-user? true}
            :as opts}]
   (let [config (:config system)
@@ -191,11 +282,32 @@
         user-message (if persist-user?
                        (history/persist-user-turn! system session-id messages request-id)
                        user-message)
-        _ (auto-compact! system session-id request-id chat-config)
+        _ (cancel/throw-if-cancelled! cancellation-token)
         history (if session-id
                   (history/session-messages system session-id)
                   (llm-messages/messages->internal messages))
-        recall (chat-memory/recall-memory system session-id prompt request-id)]
+        recall (if skip-memory?
+                 {}
+                 (chat-memory/recall-memory system session-id prompt request-id
+                                            (:id user-message) cancellation-token))
+        _ (cancel/throw-if-cancelled! cancellation-token)
+        chat-profile* (or chat-profile (config/chat-profile config))
+        chosen-bundle (or tool-bundle (:tool-bundle chat-profile*))
+        bundle-tools (when chosen-bundle
+                       (or (bundles/tool-names chosen-bundle)
+                           (throw (ex-info "Unknown tool bundle" {:type :invalid-tool-bundle
+                                                                 :bundle chosen-bundle}))))
+        allowed (some->> allowed-tools (map keyword) set)
+        discovery? (true? (:tool-discovery? chat-profile*))
+        optional (if discovery? (set (map keyword (:optional-tools chat-profile*))) #{})
+        optional (if (= :read-only (some-> chosen-bundle keyword)) #{} optional)
+        offered (when bundle-tools
+                  (cond-> (into (conj bundle-tools :tool_result_read) optional)
+                    discovery? (conj :tool_search)))
+        allowed* (cond
+                   (and allowed offered) (set/intersection allowed offered)
+                   offered offered
+                   :else allowed-tools)]
     {:session-id session-id
      :request-id request-id
      :cancelled? (or cancellation-token (atom false))
@@ -203,14 +315,20 @@
      :user-message user-message
      :history history
      :recall recall
-     :context-injectors (context-injectors system session-id prompt recall)
+     :context-injectors (context-injectors system session-id prompt recall
+                                           (or (get-in opts [:context :workspace-root])
+                                               (:workspace-root chat-profile*)))
      :model (or model (config/active-model llm-config))
      :provider-config (or provider-config (:llm-provider system))
-     :chat-profile (or chat-profile (config/chat-profile config))
+     :chat-profile (cond-> chat-profile*
+                     bundle-tools (assoc :tool-routing? false :core-tools bundle-tools))
+     :tool-bundle chosen-bundle
+     :subagent-permitted-tools allowed
      :tool-descriptions tool-descriptions
      :permission-profile (or permission-profile :chat)
-     :allowed-tools allowed-tools
+     :allowed-tools allowed*
      :allowed-actions allowed-actions
+     :take-steering! take-steering!
      :compaction-config (:compaction chat-config)
      :max-steps (long (or max-steps
                           (:max-steps chat-config)
@@ -264,13 +382,27 @@
    the live wiring (event sink, kernel ops, thinking callback) created by
    run-turn!."
   [system
-   {:keys [session-id request-id cancelled? history context-injectors model provider-config
+   {:keys [session-id request-id cancelled? history context-injectors model provider-config tool-context
            tool-descriptions allowed-tools allowed-actions
            chat-profile max-steps stream-content? doom-loop-config
-           max-parallelism yolo?]
+           max-parallelism yolo? take-steering! tool-bundle permission-profile]
     :as env}
    {:keys [event-sink ops on-thinking-delta]}]
-  (let [restrict-description
+  (let [provider (or (-> provider-config :candidates first :provider)
+                     (get-in system [:config :llm :active-provider]))
+        provider-type (or (-> provider-config :candidates first :client :config :type)
+                          (get-in system [:config :llm :providers provider :type]))
+        authority (chat-kernel-ops/chat-tool-context system session-id request-id tool-context {})
+        invocation-scope {:session-id session-id :request-id request-id :model model
+                          :attempt-id (:request-attempt-id authority)
+                          :permission-profile permission-profile :permissions (:permissions authority)
+                          :workspace-root (:workspace-root authority) :allowed-actions allowed-actions
+                          :provider provider :provider-type provider-type :tool-bundle tool-bundle
+                          :profile-revision (security/sha256-hex (security/canonical-json chat-profile))}
+        record! (when (:attempt-id invocation-scope)
+                  #(invocations/record! (:store system) (merge invocation-scope %)))
+        pack! (context-pack-fn system (assoc env :record-invocation! record!))
+        restrict-description
         (fn [description]
           (if-let [allowed (get allowed-actions (:name description))]
             (if-let [field (case (:name description) :http :method :homeassistant :action nil)]
@@ -280,12 +412,24 @@
             description))]
   {:messages history
    :context-injectors context-injectors
-   :system-prompt (planner/planner-system-prompt)
+   :system-prompt-fn planner/planner-system-prompt
    :tools (or tool-descriptions
-              (let [allowed (some-> allowed-tools set)]
-                (->> (tools/list-tools (:tool-registry system))
-                     (filter #(and (or allowed (not= :cron_notify (:name %)))
-                                   (or (nil? allowed) (contains? allowed (:name %)))))
+              (let [allowed (some-> allowed-tools set)
+                    registry (:tool-registry system)
+                    permissions (set (or (:permissions tool-context)
+                                         (get-in system [:config :tools :permissions (:permission-profile env)])))
+                    policy (:before-execute registry)
+                    discovery? (:tool-discovery? chat-profile)]
+                (->> (tools/list-tools registry)
+                     (filter #(if allowed
+                                (contains? allowed (:name %))
+                                (and (not= :cron_notify (:name %))
+                                     (not (or (contains? bundles/coding-tools (:name %))
+                                              (contains? bundles/read-only-tools (:name %)))))))
+                     (filter #(or (not discovery?)
+                                  (and (set/subset? (set (:required-permissions %)) permissions)
+                                       (not (when policy
+                                              (:block (policy {:tool % :context tool-context})))))))
                      (mapv restrict-description))))
    :model model
    :provider-config provider-config
@@ -297,13 +441,15 @@
    :request-id request-id
    :session-id session-id
    :agent-id (or session-id "chat")
-   :context-pack-fn (context-pack-fn system env)
+   :context-pack-fn pack!
    :max-steps max-steps
    :stream? stream-content?
    :doom-loop-config doom-loop-config
    :cancellation-token cancelled?
    :event-sink event-sink
+   :record-invocation! record!
    :on-thinking-delta on-thinking-delta
+   :take-steering! take-steering!
    :execute-step-fn (fn [executable-step]
                       (update (kernel-runtime/execute-step!
                        ops
@@ -319,8 +465,22 @@
                                               (get-in system [:config :iris :data-dir])
                                               session-id) %)))
    :approval-fn (fn [receipts]
-                  (mapv #(request-approval! system session-id %) receipts))
-   :fallback-fn (fn [{:keys [messages error stream? emit-delta]}]
+                  (mapv (fn [{:keys [tool-step tool-call-id tool-name input raw-input approval-id allowed-tools] :as receipt}]
+                          (if (and (:store system) session-id (some? tool-step) tool-call-id)
+                            (approval-wait/park! system
+                                                {:session-id session-id :request-id request-id
+                                                 :step tool-step :tool-call-id tool-call-id
+                                                 :tool-name tool-name :input input :raw-input raw-input
+                                                 :approval-id approval-id
+                                                 :reason (approval-reason (keyword tool-name) input)
+                                                 :scope (chat-kernel-ops/chat-tool-context
+                                                         system session-id request-id tool-context
+                                                         (cond-> {} allowed-tools (assoc :allowed-tools allowed-tools)))})
+                            (request-approval! system session-id receipt)))
+                        receipts))
+   :on-approval-checkpoint! (when (and (:store system) session-id)
+                              #(approval-wait/checkpoint! (:store system) session-id request-id))
+   :fallback-fn (fn [{:keys [messages error stream? emit-delta step]}]
                   (fallback-content! system
                                      provider-config
                                      model
@@ -329,14 +489,33 @@
                                      request-id
                                      error
                                      stream?
-                                     emit-delta))}))
+                                     emit-delta
+                                     cancelled?
+                                     pack! record! step))}))
 
 (defn run-turn!
   "Run a chat turn for `session-id`. Public wrapper keeps persistence, transport
    callbacks, and runtime events around the evented runtime loop:
    prepare inputs -> subscribe -> run loop -> finalize."
-  [system {:keys [session-id on-delta on-thinking-delta on-tool-call stream? context] :as opts}]
-  (let [{:keys [request-id prompt] :as env} (prepare-turn-env system opts)
+  [system {:keys [session-id on-delta on-thinking-delta on-tool-call stream? context skip-title?] :as opts}]
+  (let [{:keys [request-id prompt chat-profile tool-bundle allowed-tools] :as env} (prepare-turn-env system opts)
+        workspace-root (or (:workspace-root context) (:workspace-root chat-profile))
+        delegate? (and workspace-root tool-bundle session-id
+                       (true? (:subagents? chat-profile))
+                       (contains? (set (or (:permissions context)
+                                           (get-in system [:config :tools :permissions (:permission-profile env)])))
+                                  :agent-delegate)
+                       (or (nil? (:subagent-permitted-tools env))
+                           (contains? (:subagent-permitted-tools env) :subagent)))
+        system (cond-> system
+                 delegate? (update :tool-registry tools/register-tool
+                                   (delegation/create-tool system #(run-turn! system %)
+                                                           {:parent-bundle tool-bundle
+                                                            :permitted-tools (:subagent-permitted-tools env)
+                                                            :max-steps (:subagent-max-steps chat-profile)})))
+        env (cond-> env
+              delegate? (assoc :allowed-tools (conj (set allowed-tools) :subagent))
+              delegate? (update-in [:chat-profile :core-tools] (fnil conj #{}) :subagent))
         persisted (atom {})
         subscribers [{:operation :persistence
                       :required? true
@@ -351,17 +530,18 @@
         event-sink (:emit! flusher)
         tool-context (merge (or context {})
                             {:magi-context (magi-context env)
+                             :workspace-root workspace-root
                              :permission-profile (:permission-profile env)}
                             (select-keys env [:allowed-tools :allowed-actions]))
         ops (chat-kernel-ops/->ChatKernelOps system session-id request-id tool-context)]
     (event-sink (memory-recalled-event env))
     (try
       (let [result (runtime-loop/run! (runtime-loop-options system
-                                                            env
+                                                            (assoc env :tool-context tool-context)
                                                             {:event-sink event-sink
                                                              :ops ops
                                                              :on-thinking-delta on-thinking-delta}))]
-        (chat-title/maybe-generate-title! system session-id request-id)
+        (when-not skip-title? (chat-title/maybe-generate-title! system session-id request-id))
         (assoc result :stream? (boolean (or stream? on-delta))))
       (finally
         ((:flush! flusher))))))

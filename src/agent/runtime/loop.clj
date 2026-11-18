@@ -7,6 +7,7 @@
    [agent.defaults :as defaults]
    [agent.llm.messages :as llm-messages]
    [agent.planner :as planner]
+   [agent.runtime.calls :as calls]
    [agent.runtime.cancel :as cancel]
    [agent.runtime.turn-policy :as turn-policy]
    [agent.runtime.doom-loop :as doom-loop]
@@ -190,13 +191,14 @@
                    trace usage :completed stream?))
 
 (defn- approval-terminal!
-  [{:keys [sink base request-id stream?]} approvals pending-receipts step-no final-messages trace usage]
+  [{:keys [sink base request-id stream? on-approval-checkpoint!]} approvals pending-receipts step-no final-messages trace usage]
   (let [content (approval-message approvals)]
     (runtime-events/emit! sink :tool-execution-update base {:kind :approval-required
                                                             :approvals approvals
                                                             :receipts pending-receipts})
     (runtime-events/emit-terminal-message! sink base content {:stop-reason :approval-required
                                                               :approvals approvals})
+    (when on-approval-checkpoint! (on-approval-checkpoint!))
     (runtime-events/emit! sink :agent-end base {:steps (inc step-no)
                                                 :stop-reason :approval-required
                                                 :stream stream?})
@@ -205,43 +207,57 @@
                      trace usage :approval-required stream?
                      {:approvals approvals})))
 
-(defn- cancelled-terminal! [{:keys [sink base request-id stream?]} e]
-  (runtime-events/emit-terminal-message! sink base runtime-messages/stopped-content {:stop-reason :cancelled})
-  (runtime-events/emit! sink :agent-end base {:stop-reason :cancelled
+(defn- cancelled-terminal!
+  ([env e] (cancelled-terminal! env e [] [] {}))
+  ([{:keys [sink base request-id stream?]} e final-messages trace usage]
+   (runtime-events/emit-terminal-message! sink base runtime-messages/stopped-content {:stop-reason :cancelled})
+   (runtime-events/emit! sink :agent-end base {:stop-reason :cancelled
                                               :message (.getMessage ^Throwable e)
                                               :stream stream?})
-  (terminal-result runtime-messages/stopped-content request-id
-                   [{:role "assistant" :content runtime-messages/stopped-content}]
-                   [] {} :cancelled stream?
-                   {:cancelled? true}))
+   (terminal-result runtime-messages/stopped-content request-id
+                    (conj final-messages {:role "assistant" :content runtime-messages/stopped-content})
+                    trace usage :cancelled stream?
+                    {:cancelled? true})))
 
-(defn- plan-turn!
+(defn- prompt-sections [messages]
+  (into [] (keep #(get-in % [:metadata :prompt-section])) messages))
+
+(defn- prompt-revision [system-prompt sections tools]
+  (security/sha256-hex (security/canonical-json [system-prompt sections tools])))
+
+(defn- plan-attempt!
   [{:keys [planner-messages fallback-messages context-pack-fn planner-fn
            system-prompt tools model provider-config request-id session-id step-no
            chat-profile* state telemetry observer trace agent-id* on-content-delta
-           stream?* emit-thinking! event-sink base]}]
+           stream?* emit-thinking! event-sink base cancellation-token system-prompt-fn active-tools
+           overflow-retry? prior-token-count last-prompt-revision take-steering! steering-repacked?
+           record-invocation!]
+    :as ctx}]
   (let [{planner-messages* :messages repairs :repairs} (runtime-messages/normalize-chat-history planner-messages)
-        _ (reset! fallback-messages planner-messages*)
         _ (when (seq repairs)
             (runtime-events/emit! event-sink :message-update base {:kind :history-repaired :repairs repairs}))
+        routed (tool-router/route-tools {:tools tools :profile chat-profile* :active-tools active-tools
+                                         :messages planner-messages*})
+        routed-tools (:tools routed)
+        allowed-tools (:allowed-tools routed)
+        system-prompt* (if system-prompt-fn (system-prompt-fn routed-tools) system-prompt)
+        wire-tools (planner/native-tool-definitions routed-tools)
         context-pack-raw (context-pack-fn {:messages planner-messages*
-                                           :system-prompt system-prompt
-                                           :tools tools
+                                           :system-prompt system-prompt*
+                                           :tools wire-tools
                                            :model model
                                            :provider-config provider-config
                                            :request-id request-id
                                            :session-id session-id
+                                           :cancellation-token cancellation-token
+                                           :overflow-retry? overflow-retry?
                                            :step step-no})
         context-pack (cond
                        (vector? context-pack-raw) {:messages context-pack-raw}
                        (map? context-pack-raw) context-pack-raw
                        :else {:messages planner-messages*})
         planner-visible-messages (or (:messages context-pack) planner-messages*)
-        routed (tool-router/route-tools {:tools tools
-                                         :profile chat-profile*
-                                         :messages planner-visible-messages})
-        routed-tools (:tools routed)
-        allowed-tools (:allowed-tools routed)
+        _ (reset! fallback-messages planner-visible-messages)
         _ (when (contains? context-pack :tokens-before)
             (runtime-events/emit! event-sink :message-update base
                                   {:kind :context-budget
@@ -258,31 +274,90 @@
             (runtime-events/emit! event-sink :message-update base {:kind :context-compacted
                                                                    :step step-no
                                                                    :compaction compaction}))
-        step (planner-fn provider-config
-                         {:messages planner-visible-messages
-                          :state state
-                          :tools routed-tools
-                          :telemetry telemetry
-                          :observer observer
-                          :trace trace
-                          :agent-id agent-id*
-                          :request-id request-id
-                          :session-id session-id
-                          :model model
-                          :system-prompt system-prompt
-                          :context-pack context-pack
-                          :tool-choice (when (and (:force-tool-choice? chat-profile*) (seq routed-tools))
-                                         "required")
-                          :on-content-delta on-content-delta
-                          :on-thinking-delta (when stream?* emit-thinking!)})]
-    {:step step :planner-visible-messages planner-visible-messages :allowed-tools allowed-tools}))
+        _ (cancel/throw-if-cancelled! cancellation-token)
+        new-steering (when (and take-steering! (not steering-repacked?)) (seq (take-steering!)))]
+    (if new-steering
+      (recur (assoc ctx :planner-messages (into planner-visible-messages new-steering)
+                        :steering-repacked? true))
+      (let [_ (when (or (:reject-oversize? context-pack)
+                        (and overflow-retry?
+                             (not (and (number? (:tokens-after context-pack))
+                                       (< (:tokens-after context-pack) prior-token-count)))))
+                (throw (ex-info "Context exceeds the selected model window. Shorten the input or choose a larger model."
+                                {:type :context-overflow
+                                 :local-limit? true
+                                 :tokens (:tokens-after context-pack)})))
+            sections (prompt-sections planner-visible-messages)
+            revision (prompt-revision system-prompt* sections wire-tools)
+            _ (when (and system-prompt-fn (not= @last-prompt-revision revision))
+                (reset! last-prompt-revision revision)
+                (runtime-events/emit! event-sink :message-update base
+                                      {:kind :prompt-plan :step step-no :revision revision
+                                       :sections sections :tools (mapv :name routed-tools)}))
+            invocation {:phase :model :step step-no :prompt-revision revision
+                        :tools routed-tools :discoverable-tools (:discoverable-tools routed)}
+            _ (when record-invocation!
+                (record-invocation! invocation))
+            _ (cancel/throw-if-cancelled! cancellation-token)
+            plan-opts (cond-> {:messages planner-visible-messages
+                               :state state
+                               :tools routed-tools
+                               :telemetry telemetry
+                               :observer observer
+                               :trace trace
+                               :agent-id agent-id*
+                               :request-id request-id
+                               :session-id session-id
+                               :model model
+                               :system-prompt system-prompt*
+                               :cancellation-token cancellation-token
+                               :context-pack context-pack
+                               :tool-choice (when (and (:force-tool-choice? chat-profile*) (seq routed-tools))
+                                              "required")
+                               :on-content-delta on-content-delta
+                               :on-thinking-delta (when stream?* emit-thinking!)}
+                        record-invocation!
+                        (assoc :on-fallback-attempt
+                               (fn [{:keys [messages] :as candidate}]
+                                 (record-invocation!
+                                  (merge invocation
+                                         (select-keys candidate [:provider :model :provider-type])
+                                         {:phase :model-fallback
+                                          :prompt-revision (prompt-revision system-prompt* (prompt-sections messages)
+                                                                            wire-tools)}))))
+                        (:max-output-tokens context-pack)
+                        (assoc :max-tokens (:max-output-tokens context-pack)))
+            step (try
+                   (planner-fn provider-config plan-opts)
+                   (catch Exception e
+                     (if (= :context-overflow (:type (ex-data e)))
+                       (throw (ex-info (.getMessage e) (assoc (ex-data e) :tokens (:tokens-after context-pack)) e))
+                       (throw e))))]
+        {:step step :planner-visible-messages planner-visible-messages :allowed-tools allowed-tools
+         :discoverable-tools (:discoverable-tools routed)}))))
+
+(defn- plan-turn! [{:keys [fallback-messages attempt-visible? discard-pending-deltas! take-steering!]
+                   :as ctx}]
+  (try
+    (plan-attempt! (cond-> ctx
+                     take-steering! (update :planner-messages into (take-steering!))))
+    (catch Exception e
+      (let [{:keys [type tokens local-limit?]} (ex-data e)]
+        (if (and (= :context-overflow type) (number? tokens)
+                 (not local-limit?) (not @attempt-visible?))
+          (do
+            (discard-pending-deltas!)
+            (plan-attempt! (assoc ctx :planner-messages @fallback-messages
+                                 :overflow-retry? true :prior-token-count tokens)))
+          (throw e))))))
 
 (defn- recover!
-  [{:keys [cancellation-token env fallback-fn result-tool? delta-emitted? event-sink base fallback-messages stream?* emit-delta! request-id]} e]
+  [{:keys [cancellation-token env fallback-fn result-tool? delta-emitted? attempt-visible? event-sink base fallback-messages stream?* emit-delta! request-id planning-step]} e]
   (if (or (cancel/cancelled? cancellation-token)
           (= :chat-cancelled (some-> e ex-data :type)))
     (cancelled-terminal! env e)
-    (if (and fallback-fn (not result-tool?))
+    (if (and fallback-fn (not result-tool?) (not @attempt-visible?)
+             (not= :context-overflow (:type (ex-data e))))
       (try
         (reset! delta-emitted? false)
         (runtime-events/emit! event-sink :message-start base {:role "assistant"
@@ -290,8 +365,10 @@
                                                               :reason (.getMessage e)})
         (let [fallback (fallback-fn {:messages @fallback-messages
                                      :error e
+                                     :step @planning-step
                                      :stream? stream?*
                                      :emit-delta emit-delta!})
+              _ (cancel/throw-if-cancelled! cancellation-token)
               content (:content fallback)]
           (when-not @delta-emitted?
             (emit-delta! content))
@@ -312,7 +389,9 @@
                  fallback))
         (catch Exception fallback-error
           (when (= :chat-persistence-failed (:type (ex-data fallback-error))) (throw fallback-error))
-          (let [content (str "Chat failed: " (.getMessage fallback-error))]
+          (if (cancel/cancelled? cancellation-token)
+            (cancelled-terminal! env fallback-error)
+            (let [content (str "Chat failed: " (.getMessage fallback-error))]
             (runtime-events/emit! event-sink :message-end base {:role "assistant"
                                                                 :content content
                                                                 :final? true
@@ -326,13 +405,20 @@
             (terminal-result content request-id
                              [{:role "assistant" :content content}]
                              [] {} :error stream?*
-                             {:error? true}))))
-      (do
-        (runtime-events/emit! event-sink :agent-end base {:stop-reason :planner-error
+                             {:error? true})))))
+      (if (= :context-overflow (:type (ex-data e)))
+        (let [content "Context exceeds the selected model window. Shorten the input or choose a larger model."]
+          (runtime-events/emit-terminal-message! event-sink base content
+                                                 {:stop-reason :context-overflow :error-type :context-overflow})
+          (runtime-events/emit! event-sink :agent-end base {:stop-reason :context-overflow :stream stream?*})
+          (terminal-result content request-id [{:role "assistant" :content content}]
+                           [] {} :context-overflow stream?* {:error? true}))
+        (do
+          (runtime-events/emit! event-sink :agent-end base {:stop-reason :planner-error
                                                           :message (.getMessage e)
                                                           :type (some-> e ex-data :type)
                                                           :stream stream?*})
-        (throw e)))))
+          (throw e))))))
 
 (defn- submit-result!
   [{:keys [env event-sink base request-id tool-output-max-chars discard-pending-deltas! emit-delta!]}
@@ -367,12 +453,23 @@
         (assoc (completed-terminal! env content llm-response0 step-no final-messages* trace* usage*)
                :result-submitted? true)))))
 
+(defn- newly-activated-tools [receipts]
+  (into []
+        (comp (filter #(and (= :tool_search (keyword (:tool-name %)))
+                            (= :ok (:status %))))
+              (mapcat #(get-in % [:result :activate-tools])))
+        receipts))
+
+(defn- persist-tool-round! [event-sink base request-id llm-response receipts chars]
+  (when-let [calls (seq (:tool-calls llm-response))]
+    (runtime-events/emit-tool-turn! event-sink base request-id llm-response calls receipts chars)))
+
 (defn- execute-turn!
   [{:keys [env event-sink base request-id doom-loop-config* execute-step-fn cancellation-token
            chat-profile* approval-fn tool-output-max-chars delta-emitted? emit-delta!
            discard-pending-deltas! flush-pending-deltas!]}
    {:keys [step-no doom-loop-state trace final-messages nudge-state] :as turn}
-   {:keys [executable-step step* llm-response planner-visible-messages usage*]}]
+   {:keys [executable-step step* llm-response planner-visible-messages usage* allowed-tools]}]
   (let [doom-check (doom-loop/check-step doom-loop-state doom-loop-config* executable-step)
         doom-loop-state* (:state doom-check)]
     (if (:detected? doom-check)
@@ -381,13 +478,21 @@
         (doom-loop-terminal! env doom-check doom-loop-config* step-no
                              final-messages trace usage*))
       (let [executed (execute-step-fn executable-step)
-            _ (cancel/throw-if-cancelled! cancellation-token)
+            cancelled? (cancel/cancelled? cancellation-token)
             receipts (:receipts executed)
             doom-loop-state* (doom-loop/observe-results doom-loop-state* executable-step receipts)
             post-verdict (nudge/check-after-exec chat-profile* nudge-state {:receipts receipts})
             trace-entry {:step step-no :directives (:directives step*) :receipts receipts}
             trace* (conj trace trace-entry)]
-        (case (turn-policy/post-action post-verdict)
+        (case (if cancelled? :cancelled (turn-policy/post-action post-verdict))
+          :cancelled
+          (do
+            (discard-pending-deltas!)
+            (let [protocol (persist-tool-round! event-sink base request-id llm-response receipts
+                                                tool-output-max-chars)]
+              (cancelled-terminal! env (cancel/cancelled-error) (into final-messages protocol)
+                                   trace* usage*)))
+
           :retry
           (do
             (discard-pending-deltas!)
@@ -397,6 +502,8 @@
                                                              :receipts receipts})
             {:next-turn (turn-policy/advance turn
                     {:planner-messages planner-visible-messages
+                     :protocol (persist-tool-round! event-sink base request-id llm-response receipts
+                                                    tool-output-max-chars)
                      :execution-state (:state executed) :prompt (nudge/nudge-message post-verdict)
                      :trace-entry trace-entry :usage usage* :doom-loop-state doom-loop-state*
                      :nudge-state (-> nudge-state
@@ -407,14 +514,25 @@
           (do
             (discard-pending-deltas!)
             (retry-events! event-sink base post-verdict step-no)
-            (fatal-guardrail! env post-verdict step-no final-messages trace* usage*))
+            (fatal-guardrail! env post-verdict step-no
+                              (into final-messages (persist-tool-round! event-sink base request-id llm-response
+                                                                      receipts tool-output-max-chars))
+                              trace* usage*))
 
           :accept
           (do
             (flush-pending-deltas!)
             (let [approval-needed (vec (approval-receipts receipts))
+                  calls-by-id (into {} (map (juxt :id identity)) (:tool-calls llm-response))
                   approvals (when (seq approval-needed)
-                              (if approval-fn (approval-fn approval-needed) approval-needed))
+                              (if approval-fn
+                                (approval-fn (mapv (fn [receipt]
+                                                     (assoc receipt :tool-step step-no
+                                                            :allowed-tools allowed-tools
+                                                            :raw-input (some-> (calls-by-id (:tool-call-id receipt))
+                                                                               calls/call-input)))
+                                                   approval-needed))
+                                approval-needed))
                   receipts* (if (seq approvals)
                               (align-approval-reasons receipts approvals)
                               receipts)
@@ -422,10 +540,8 @@
               (runtime-events/emit! event-sink :turn-end base {:step step-no
                                                                :directives (:directives step*)
                                                                :receipts receipts*})
-              (let [provider-tool-calls (seq (:tool-calls llm-response))
-                    protocol-messages (when provider-tool-calls
-                                        (runtime-events/emit-tool-turn! event-sink base request-id llm-response
-                                                                        provider-tool-calls receipts* tool-output-max-chars))
+              (let [protocol-messages (persist-tool-round! event-sink base request-id llm-response
+                                                           receipts* tool-output-max-chars)
                     final-messages* (into final-messages protocol-messages)
                     receipt (complete-receipt receipts)]
                 (case (turn-policy/terminal-action receipt approval-needed*)
@@ -451,7 +567,8 @@
   [{:keys [messages context-injectors tools
            planner-fn context-pack-fn event-sink
            cancellation-token request-id session-id agent-id max-steps stream?
-           tool-output-max-chars doom-loop-config chat-profile on-thinking-delta result-tool?]
+           tool-output-max-chars doom-loop-config chat-profile on-thinking-delta result-tool?
+           on-approval-checkpoint!]
     :as opts
     :or {planner-fn planner/plan-step!
          context-pack-fn identity
@@ -463,20 +580,27 @@
         doom-loop-config* (doom-loop/normalize-config doom-loop-config)
         messages* (apply-context-injectors (vec (or messages [])) context-injectors)
         stream?* (true? stream?)
-        env {:sink event-sink :base base :request-id request-id :stream? stream?*}
+        env {:sink event-sink :base base :request-id request-id :stream? stream?*
+             :on-approval-checkpoint! on-approval-checkpoint!}
         chat-profile* (cond-> (nudge/normalize-profile chat-profile)
                         result-tool? (assoc :respond-tool? false))
         tools (cond-> (vec tools) result-tool? (conj result-tool/tool))
         fallback-messages (atom messages*)
+        planning-step (volatile! 0)
         delta-emitted? (atom false)
+        attempt-visible? (atom false)
         pending-deltas (atom [])
         buffer-deltas? (or result-tool? (nudge/enabled? chat-profile*))
         emit-delta! (fn [chunk]
+                      (cancel/throw-if-cancelled! cancellation-token)
                       (when (and (string? chunk) (not= "" chunk))
                         (reset! delta-emitted? true)
+                        (reset! attempt-visible? true)
                         (runtime-events/emit-message-delta! event-sink base chunk)))
         emit-thinking! (fn [chunk]
+                         (cancel/throw-if-cancelled! cancellation-token)
                          (when (and (string? chunk) (not= "" chunk))
+                           (reset! attempt-visible? true)
                            (runtime-events/emit-thinking-delta! event-sink base chunk)
                            (when on-thinking-delta
                              (on-thinking-delta chunk))))
@@ -496,7 +620,8 @@
                          :planner-fn planner-fn :context-pack-fn context-pack-fn
                          :chat-profile* chat-profile* :doom-loop-config* doom-loop-config*
                          :tool-output-max-chars tool-output-max-chars
-                         :fallback-messages fallback-messages :delta-emitted? delta-emitted?
+                         :fallback-messages fallback-messages :planning-step planning-step :last-prompt-revision (atom nil)
+                         :delta-emitted? delta-emitted? :attempt-visible? attempt-visible?
                          :stream?* stream?* :emit-delta! emit-delta! :emit-thinking! emit-thinking!
                          :on-content-delta on-content-delta
                          :flush-pending-deltas! flush-pending-deltas!
@@ -508,26 +633,32 @@
         (let [{:keys [step-no trace final-messages usage nudge-state]} turn]
           (if (>= step-no max-steps)
             (max-steps-terminal! env step-no final-messages trace usage)
-            (let [_ (runtime-events/emit! event-sink :turn-start base {:step step-no})
+            (let [_ (vreset! planning-step step-no)
+                  _ (runtime-events/emit! event-sink :turn-start base {:step step-no})
                   _ (reset! delta-emitted? false)
+                  _ (reset! attempt-visible? false)
                   _ (discard-pending-deltas!)
                   _ (runtime-events/emit! event-sink :message-start base {:role "assistant" :step step-no})
-                  {:keys [step planner-visible-messages allowed-tools]} (plan-turn! (merge ctx turn))
+                  {:keys [step planner-visible-messages allowed-tools discoverable-tools]}
+                  (plan-turn! (merge ctx turn))
                   _ (cancel/throw-if-cancelled! cancellation-token)
                   llm-response0 (:llm-response step)
                   step* (-> step (turn-policy/strip-respond-when-mixed llm-response0)
-                            (turn-policy/attach-allowed-tools allowed-tools))
+                            (turn-policy/attach-allowed-tools allowed-tools discoverable-tools step-no))
                   executable-step (select-keys step* [:schema-version :state :directives :receipts])
                   llm-response (:llm-response step*)
                   usage* (usage+ usage (:usage llm-response))
                   max-token? (runtime-events/max-token-stop-reason? (:stop-reason llm-response))
-                  ;; Length truncation must not discard complete executable tool calls.
-                  max-token-terminal? (and max-token? (empty? (:tool-calls llm-response)))
+                  ;; Execute a length-limited batch only if every argument document is complete.
+                  max-token-terminal? (and max-token?
+                                           (or (empty? (:tool-calls llm-response))
+                                               (some (complement calls/complete-arguments?)
+                                                     (:tool-calls llm-response))))
                   submission (when (and result-tool? (not max-token-terminal?)) (result-tool/check llm-response0))
                   pre-verdict (nudge/check-before-exec chat-profile* nudge-state
                                {:step executable-step :llm-response llm-response
                                 :allowed-tools allowed-tools :max-token? max-token?})
-                  plan {:step step :step* step* :executable-step executable-step
+                  plan {:step step :step* step* :executable-step executable-step :allowed-tools allowed-tools
                         :llm-response llm-response :llm-response0 llm-response0 :usage* usage*
                         :submission submission :planner-visible-messages planner-visible-messages}
                   action (turn-policy/next-action {:submission submission :pre-verdict pre-verdict
@@ -550,7 +681,12 @@
                     :max-tokens (do
                                   (discard-pending-deltas!)
                                   (max-tokens-terminal! env llm-response step-no final-messages trace usage*)))]
-              (if-let [next-turn (:next-turn outcome)] (recur next-turn) outcome)))))
+              (if-let [next-turn (:next-turn outcome)]
+                (let [new-tools (newly-activated-tools (:receipts (peek (:trace next-turn))))]
+                  (recur (cond-> next-turn
+                           (seq new-tools) (update :active-tools
+                                                  #(vec (take-last 16 (distinct (concat % new-tools))))))))
+                outcome)))))
       (catch Exception e
         (when (= :chat-persistence-failed (:type (ex-data e))) (throw e))
         (recover! ctx e)))))

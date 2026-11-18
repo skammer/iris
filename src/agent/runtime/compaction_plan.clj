@@ -174,7 +174,9 @@
                          (catch InterruptedException _
                            (.interrupt (Thread/currentThread))
                            {:cancelled? true})
-                         (catch Exception _ nil)))
+                         (catch Exception e
+                           (when (= :chat-persistence-failed (:type (ex-data e))) (throw e))
+                           nil)))
             summary (valid-summary response max-output)
             deterministic-prefix (if (seq prior-summary) (str prior-summary "\n") "")
             deterministic-budget (- max-output (tokens/estimate deterministic-prefix))

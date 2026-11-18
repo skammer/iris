@@ -4,6 +4,7 @@
    [agent.llm.core :as llm]
    [agent.logging :as logging]
    [agent.persistence.sqlite :as sqlite]
+   [agent.runtime.cancel :as cancel]
    [cheshire.core :as json]
    [clojure.set :as set]
    [clojure.string :as str]
@@ -149,9 +150,9 @@
       0.0
       (/ (+ 1.0 (/ (dot-product left* right*) denominator)) 2.0))))
 
-(defn- query-embedding [memory-service query]
+(defn- query-embedding [memory-service query opts]
   (when-let [provider (:embedding-provider memory-service)]
-    (let [opts (cond-> {}
+    (let [opts (cond-> (select-keys opts [:cancellation-token])
                  (:embedding-model memory-service)
                  (assoc :model (:embedding-model memory-service)))
           embedding (llm/embed provider query opts)]
@@ -169,7 +170,7 @@
                          :project-id (:project-id opts)
                          :limit (embedding-candidate-limit memory-service (:limit opts))})]
         (if-let [embedding (and (seq candidates)
-                                (query-embedding memory-service query))]
+                                (query-embedding memory-service query opts))]
           (->> candidates
                (map #(-> %
                          (assoc :vector-score (cosine-score embedding (:embedding %)))
@@ -178,6 +179,7 @@
                vec)
           []))
       (catch Exception _
+        (cancel/throw-if-cancelled! opts)
         (logging/log! :agent.memory/vector-search-degraded {:reason :embedding-search-failed})
         []))
     []))

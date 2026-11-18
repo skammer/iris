@@ -42,16 +42,22 @@
 
       :else step)))
 
-(defn attach-allowed-tools [step allowed-tools]
-  (if (some? allowed-tools)
-    (update step :directives
-            (fn [directives]
-              (mapv (fn [directive]
-                      (if (= :tool-call (keyword (:type directive)))
-                        (update-in directive [:payload :context] merge {:allowed-tools allowed-tools})
-                        directive))
-                    directives)))
-    step))
+(defn attach-allowed-tools
+  ([step allowed-tools] (attach-allowed-tools step allowed-tools nil nil))
+  ([step allowed-tools discoverable-tools step-no]
+   (if (some? allowed-tools)
+     (update step :directives
+             (fn [directives]
+               (mapv (fn [directive]
+                       (if (= :tool-call (keyword (:type directive)))
+                         (update-in directive [:payload :context] merge
+                                    (cond-> {:allowed-tools allowed-tools}
+                                      (some? step-no) (assoc :tool-step step-no)
+                                      (= :tool_search (directive-tool-name directive))
+                                      (assoc :discoverable-tools discoverable-tools)))
+                         directive))
+                     directives)))
+     step)))
 
 (defn next-action [{:keys [submission pre-verdict max-token-terminal?]}]
   (cond
@@ -89,4 +95,4 @@
   (case (:action verdict) :retry :retry :fatal :fatal :accept))
 
 (defn terminal-action [complete-receipt pending-approvals]
-  (cond complete-receipt :complete (seq pending-approvals) :approval :else :continue))
+  (cond (seq pending-approvals) :approval complete-receipt :complete :else :continue))

@@ -99,12 +99,14 @@
 
 (defn- tool-output-message [tool-call receipt tool-output-max-chars]
   {:role "tool"
-   :content [(cond-> {:type :tool-result
-                      :tool-call-id (:id tool-call)
-                      :name (:name tool-call)
-                      :status (:status receipt)
-                      :content (tool-output-content receipt tool-output-max-chars)}
-               (:output-ref receipt) (assoc :output-ref (:output-ref receipt)))]})
+   :content (into [(cond-> {:type :tool-result
+                            :tool-call-id (:id tool-call)
+                            :name (:name tool-call)
+                            :status (:status receipt)
+                            :content (tool-output-content receipt tool-output-max-chars)}
+                     (:output-ref receipt) (assoc :output-ref (:output-ref receipt)))]
+                  (when (= :ok (:status receipt))
+                    (filter #(= :image (:type %)) (get-in receipt [:result :content-blocks]))))})
 
 (defn tool-protocol-messages
   ([request-id content tool-calls receipts]

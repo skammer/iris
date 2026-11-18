@@ -20,6 +20,7 @@
                             #(assoc-in % [:iris :context] "SOUL\nAGENTS"))
         session (sessions/create-session! system "context")]
     (try
+      (sqlite/append-message! (:store system) (:id session) "assistant" "An earlier hello")
       (chat/run! system {:session-id (:id session)
                          :messages [{:role "user" :content "hello"}]})
       (let [planner-messages (get-in (first @requests) [:request :messages])]
@@ -28,7 +29,8 @@
         (is (= "SOUL\nAGENTS" (message-text (second planner-messages))))
         (is (str/starts-with? (message-text (nth planner-messages 2))
                               "Relevant memory JSON: "))
-        (is (= "user" (:role (nth planner-messages 3)))))
+        (is (= "user" (:role (nth planner-messages 2))))
+        (is (= "hello" (message-text (last planner-messages)))))
       (finally
         (io/delete-file path true)))))
 
@@ -41,6 +43,7 @@
         session (sessions/create-session! system "mode")]
     (try
       (sqlite/set-session-active-mode! (:store system) (:id session) "code")
+      (sqlite/append-message! (:store system) (:id session) "assistant" "An earlier hello")
       (chat/run! system {:session-id (:id session)
                          :messages [{:role "user" :content "hello"}]})
       (let [planner-messages (get-in (first @requests) [:request :messages])]
@@ -50,7 +53,8 @@
                            "## Coding Mode"))
         (is (str/starts-with? (message-text (nth planner-messages 2))
                               "Relevant memory JSON: "))
-        (is (= "user" (:role (nth planner-messages 3)))))
+        (is (= "user" (:role (nth planner-messages 2))))
+        (is (= "hello" (message-text (last planner-messages)))))
       (finally
         (io/delete-file path true)))))
 
@@ -107,6 +111,7 @@
         session (sessions/create-session! system "no-memory-md")]
     (try
       (spit memory-file "forbidden legacy prompt marker")
+      (sqlite/append-message! (:store system) (:id session) "assistant" "An earlier hello")
       (chat/run! system {:session-id (:id session)
                          :messages [{:role "user" :content "hello"}]})
       (let [memory-message (->> @requests

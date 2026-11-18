@@ -155,7 +155,7 @@
       (finally
         (io/delete-file path true)))))
 
-(deftest chat-loop-truncates-large-tool-history-before-planner-test
+(deftest chat-loop-retains-existing-tool-results-within-budget-test
   (let [path (temp-db-path)
         responses (atom ["follow-up answer"])
         requests (atom [])
@@ -175,8 +175,7 @@
                          :messages [{:role "user" :content "anything else?"}]})
       (let [planner-messages (get-in (first @requests) [:request :messages])
             tool-msg (some #(when (= "tool" (:role %)) %) planner-messages)]
-        (is (< (count (message-text tool-msg)) (count large-content)))
-        (is (str/includes? (message-text tool-msg) "[truncated ")))
+        (is (= large-content (message-text tool-msg))))
       (finally
         (io/delete-file path true)))))
 
@@ -222,13 +221,11 @@
       (finally
         (io/delete-file path true)))))
 
-(deftest tool-output-content-truncates-large-results-test
+(deftest tool-output-keeps-results-without-durable-reference
   (let [large-result (apply str (repeat 9000 "x"))
         content (runtime-messages/tool-output-content {:status :completed
                                                        :tool-name :memory_recall
                                                        :result large-result
-                                                       :input {:query "x"}})]
-    (is (str/includes? content "[truncated "))
-    (is (not (str/includes? content "\"result\"")))
-    (is (< (count content) (count large-result)))
-    (is (str/starts-with? content "xxx"))))
+                                                       :input {:query "x"}}
+                                                      8000)]
+    (is (= large-result content))))

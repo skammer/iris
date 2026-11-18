@@ -34,6 +34,7 @@
     (is (= expected (policy/next-action input))))
   (doseq [[n expected] [[0 :retry] [1 :retry] [2 :fatal]]]
     (is (= expected (:action (policy/result-verdict {:result-retries n} "invalid")))))
-  (is (= :complete (policy/terminal-action {:result "done"} [:pending])))
+  (is (= :approval (policy/terminal-action {:result "done"} [:pending])))
+  (is (= :complete (policy/terminal-action {:result "done"} [])))
   (is (= :approval (policy/terminal-action nil [:pending])))
   (is (= :continue (policy/terminal-action nil []))))
