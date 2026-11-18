@@ -37,6 +37,12 @@
                              :content "попробуем ещё раз. А отправь мне какой-нибудь документ. Ну типа найди в ~ и отправь"}]})]
     (is (= #{:fs_read :fs_list :http :telegram_send_document :respond} (:allowed-tools routed)))))
 
+(deftest route-tools-includes-reaction-tools-in-read-requests
+  (let [catalog (conj tools {:name :telegram_list_reactions :category :messaging :operation :read})
+        routed (tool-router/route-tools {:tools catalog :profile {:tool-routing? true}
+                                         :messages [{:content "Покажи реакции на сообщение"}]})]
+    (is (contains? (:allowed-tools routed) :telegram_list_reactions))))
+
 (deftest route-tools-fallback-all-test
   (let [routed (tool-router/route-tools
                 {:tools tools

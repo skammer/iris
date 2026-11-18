@@ -265,19 +265,22 @@
                                     (not (str/blank? thinking)))
                             (if @rich-ok?
                               (safe-telegram! system chat-id :rich-finalize
-                                              #(try
-                                                 (doseq [[idx chunk]
-                                                         (map-indexed vector
-                                                                      (rich/final-chunks thinking text))]
+                                              #(tg-api/deliver-rich-chunks!
+                                                (rich/final-chunks thinking text)
+                                                (fn [idx chunk]
                                                    (if-let [reply-markup
                                                             (and (zero? idx)
                                                                  (final-reply-markup opts))]
                                                      (send-rich-with-markup!
                                                       chat-id chunk reply-markup)
                                                      (send-rich! chat-id chunk)))
-                                                 (catch Exception e
+                                                (fn [e idx remaining]
                                                    (reset! rich-ok? false)
-                                                   (legacy-finalize! thinking text)
+                                                   (if (zero? idx)
+                                                     (legacy-finalize! thinking text)
+                                                     (doseq [chunk remaining]
+                                                       (safe-telegram! system chat-id :draft-finalize
+                                                                       (fn [] (send-msg! chat-id chunk)))))
                                                    (throw e))))
                               (legacy-finalize! thinking text)))))))]
     {:on-delta (fn [delta]

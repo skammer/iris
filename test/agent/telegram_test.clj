@@ -362,6 +362,30 @@
                                      update)))
     (is (contains? @active-tasks 100))))
 
+(deftest telegram-poll-respects-server-retry-after
+  (let [error (ex-info "Flood control" {:status 429 :body {:parameters {:retry_after 15}}})]
+    (is (= 15000 (#'telegram/poll-retry-delay-ms 1000 error)))
+    (is (= 30000 (#'telegram/poll-retry-delay-ms 30000 error)))
+    (is (= 4000 (#'telegram/poll-retry-delay-ms 4000 (ex-info "Offline" {}))))))
+
+(deftest telegram-checkpoint-failure-keeps-successful-inbox-outcome
+  (let [path (temp-db-path)
+        store (sqlite/create-store {:path path :evict-on-close? true})
+        offset (atom 10)
+        calls (atom 0)
+        process! #(#'telegram/process-polled-update! {:store store} {} {} offset (update-for 10 100 7 "hello"))]
+    (try
+      (with-redefs [telegram/process-update! (fn [& _] (swap! calls inc))]
+        (with-redefs [sqlite/save-channel-offset! (fn [& _] (throw (ex-info "checkpoint failed" {})))]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"checkpoint failed" (process!))))
+        (is (= 10 @offset))
+        (is (= "processed" (:status (sqlite/get-channel-inbox-update store :telegram 10))))
+        (is (= 11 (process!)))
+        (is (= 1 @calls)))
+      (finally
+        (sqlite/close-store! store)
+        (io/delete-file path true)))))
+
 (deftest telegram-poll-advances-offset-past-failed-update
   ;; A poison update must not head-of-line-block the channel: it is preserved
   ;; as :failed in channel_inbox and the poller moves on to later updates.

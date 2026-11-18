@@ -294,9 +294,13 @@
        (telegram-tool/enabled? telegram-cfg)
        (-> (tools/register-tool (telegram-tool/create-send-photo-tool telegram-cfg))
            (tools/register-tool (telegram-tool/create-send-document-tool telegram-cfg))
+           (tools/register-tool (telegram-tool/create-react-tool telegram-cfg))
            (tools/register-tool
             (telegram-tool/create-ask-tool
              (assoc telegram-cfg :reply-keyboards telegram-reply-keyboards))))
+
+       (and store (telegram-tool/enabled? telegram-cfg))
+       (tools/register-tool (telegram-tool/create-list-reactions-tool store telegram-cfg))
 
        system-control
        (-> (tools/register-tool (handoff-tool system-control))

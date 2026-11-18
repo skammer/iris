@@ -17,48 +17,61 @@
 (defn- parse-body [body]
   (cond
     (map? body) body
-    (string? body) (json/parse-string body true)
-    :else body))
+    (string? body) (try
+                     (json/parse-string body true)
+                     (catch com.fasterxml.jackson.core.JsonProcessingException _ nil))))
 
 (defn- api-url [token method]
   (str telegram-api "/bot" token "/" method))
 
-(defn request!
-  [token method body]
-  (let [response (http/post (api-url token method)
-                            {:body (json/generate-string body)
-                             :content-type :json
-                             :accept :json
-                             :as :json
-                             :throw-exceptions false
-                             :socket-timeout 70000
-                             :conn-timeout 10000})
-        payload (parse-body (:body response))]
-    (if (and (<= 200 (:status response) 299) (true? (:ok payload)))
+(defn bot-id [token]
+  (or (second (re-find #"^(\d+):" (or token ""))) "default"))
+
+(defn- perform-http!
+  [method f]
+  (try
+    (f)
+    (catch java.io.IOException e
+      ;; The underlying exception can contain the Bot API URL and token.
+      (throw (ex-info "Telegram HTTP transport failed"
+                      {:type :telegram-transport-error
+                       :method method :exception (-> e class .getSimpleName)})))))
+
+(defn- checked-result [{:keys [status body]} method]
+  (let [parsed (parse-body body)
+        payload (when (map? parsed) parsed)]
+    (if (and (<= 200 status 299) (true? (:ok payload)))
       (:result payload)
       (throw (ex-info "Telegram API request failed"
                       {:type :telegram-api-error
                        :method method
-                       :status (:status response)
-                       :body payload})))))
+                       :status status
+                       :body (select-keys payload [:error_code :description :parameters])})))))
+
+(defn request!
+  [token method body]
+  (checked-result (perform-http! method
+                    #(http/post (api-url token method)
+                                {:body (json/generate-string body)
+                                 :content-type :json
+                                 :accept :json
+                                 :as :text
+                                 :throw-exceptions false
+                                 :socket-timeout 70000
+                                 :conn-timeout 10000}))
+                  method))
 
 (defn multipart-request!
   [token method parts]
-  (let [response (http/post (api-url token method)
-                            {:multipart parts
-                             :accept :json
-                             :as :json
-                             :throw-exceptions false
-                             :socket-timeout 70000
-                             :conn-timeout 10000})
-        payload (parse-body (:body response))]
-    (if (and (<= 200 (:status response) 299) (true? (:ok payload)))
-      (:result payload)
-      (throw (ex-info "Telegram API request failed"
-                      {:type :telegram-api-error
-                       :method method
-                       :status (:status response)
-                       :body payload})))))
+  (checked-result (perform-http! method
+                    #(http/post (api-url token method)
+                                {:multipart parts
+                                 :accept :json
+                                 :as :text
+                                 :throw-exceptions false
+                                 :socket-timeout 70000
+                                 :conn-timeout 10000}))
+                  method))
 
 (defn get-file!
   [token file-id]
@@ -69,17 +82,17 @@
 
 (defn download-file!
   [token file-path]
-  (let [response (http/get (file-download-url token file-path)
-                           {:as :byte-array
-                            :throw-exceptions false
-                            :socket-timeout 70000
-                            :conn-timeout 10000})]
+  (let [response (perform-http! "downloadFile"
+                   #(http/get (file-download-url token file-path)
+                              {:as :byte-array
+                               :throw-exceptions false
+                               :socket-timeout 70000
+                               :conn-timeout 10000}))]
     (if (<= 200 (:status response 0) 299)
       (:body response)
       (throw (ex-info "Telegram file download failed"
                       {:type :telegram-file-download-error
-                       :status (:status response)
-                       :file-path file-path})))))
+                       :status (:status response)})))))
 
 (defn get-updates!
   [token {:keys [offset timeout limit]
@@ -87,9 +100,16 @@
   (request! token "getUpdates"
             (cond-> {:timeout timeout
                      :limit limit
-                     :allowed_updates ["message" "callback_query"
-                                       "stopped_message_generation"]}
+                     :allowed_updates ["message" "callback_query" "stopped_message_generation"
+                                       "message_reaction" "message_reaction_count"]}
               offset (assoc :offset offset))))
+
+(defn set-message-reaction!
+  [token chat-id message-id emoji]
+  (request! token "setMessageReaction"
+            {:chat_id chat-id
+             :message_id message-id
+             :reaction (if emoji [{:type "emoji" :emoji emoji}] [])}))
 
 (defn- text-payload
   [text]
@@ -106,6 +126,26 @@
 
 (declare send-message!)
 
+(defn deliver-rich-chunks!
+  "Fall back from the first failed chunk. The fallback receives the failure,
+   the number already sent, and the remaining chunks."
+  [chunks send-chunk! fallback!]
+  (loop [idx 0 sent []]
+    (if-let [chunk (get chunks idx)]
+      (let [outcome (try
+                      {:result (send-chunk! idx chunk)}
+                      (catch InterruptedException e (throw e))
+                      (catch Exception e {:error e}))]
+        (if-let [error (:error outcome)]
+          (let [{:keys [type status]} (ex-data error)]
+            (if (or (= :telegram-transport-error type)
+                    (= 429 status)
+                    (and status (<= 500 status)))
+              (throw error)
+              (into sent (fallback! error idx (subvec chunks idx)))))
+          (recur (inc idx) (conj sent (:result outcome)))))
+      sent)))
+
 (defn- input-rich-message
   [markdown {:keys [media is-rtl? skip-entity-detection?]}]
   (cond-> {:markdown markdown}
@@ -114,57 +154,54 @@
     (some? skip-entity-detection?)
     (assoc :skip_entity_detection (boolean skip-entity-detection?))))
 
+(defn- send-rich-chunk!
+  [token chat-id chunk opts]
+  (request! token "sendRichMessage"
+            (without-link-preview
+             (cond-> {:chat_id chat-id
+                      :rich_message (input-rich-message chunk opts)}
+               (:reply-markup opts)
+               (assoc :reply_markup (:reply-markup opts))
+               (:ephemeral-message-parameters opts)
+               (assoc :ephemeral_message_parameters (:ephemeral-message-parameters opts))))))
+
 (defn- send-rich-chunks!
   [token chat-id markdown opts]
   (let [chunks (rich/final-chunks nil markdown)
-        reply-markup (:reply-markup opts)
         ephemeral-message-parameters (:ephemeral-message-parameters opts)]
     (when (and (< 1 (count chunks))
                (or ephemeral-message-parameters (seq (:media opts))))
       (throw (ex-info "Rich messages with media or ephemeral parameters must fit in one chunk"
                       {:type :telegram-rich-message-not-single-chunk
                        :chunk-count (count chunks)})))
-    (if (seq chunks)
-      (mapv (fn [idx chunk]
-              (request! token "sendRichMessage"
-                        (without-link-preview
-                         (cond-> {:chat_id chat-id
-                                  :rich_message (input-rich-message
-                                                 chunk
-                                                 (if (zero? idx) opts {}))}
-                           (and (zero? idx) reply-markup)
-                           (assoc :reply_markup reply-markup)
-                           (and (zero? idx) ephemeral-message-parameters)
-                           (assoc :ephemeral_message_parameters
-                                  ephemeral-message-parameters)))))
-            (range)
-            chunks)
-      [])))
+    (mapv (fn [idx chunk]
+            (send-rich-chunk! token chat-id chunk (when (zero? idx) opts)))
+          (range)
+          chunks)))
+
+(defn- send-legacy-chunks!
+  [token chat-id text reply-markup]
+  (mapv (fn [idx chunk]
+          (request! token "sendMessage"
+                    (without-link-preview
+                     (cond-> (assoc (text-payload chunk) :chat_id chat-id)
+                       (and (zero? idx) reply-markup) (assoc :reply_markup reply-markup)))))
+        (range)
+        (fmt/chunk-markdown (str text) max-source-chars)))
 
 (defn- send-rich-or-legacy!
   [token chat-id text opts]
-  (try
-    (send-rich-chunks! token chat-id text opts)
-    (catch Exception _
-      (if-let [reply-markup (:reply-markup opts)]
-        (let [chunks (fmt/chunk-markdown (str text) max-source-chars)]
-          (mapv (fn [idx chunk]
-                  (request! token "sendMessage"
-                            (without-link-preview
-                             (cond-> (assoc (text-payload chunk) :chat_id chat-id)
-                               (and (zero? idx) reply-markup)
-                               (assoc :reply_markup reply-markup)))))
-                (range)
-                chunks))
-        (send-message! token chat-id text)))))
+  (deliver-rich-chunks!
+   (rich/final-chunks nil text)
+   (fn [idx chunk] (send-rich-chunk! token chat-id chunk (when (zero? idx) opts)))
+   (fn [_ idx remaining]
+     (if (zero? idx)
+       (send-legacy-chunks! token chat-id text (:reply-markup opts))
+       (into [] (mapcat #(send-message! token chat-id %)) remaining)))))
 
 (defn send-message!
   [token chat-id text]
-  (mapv (fn [chunk]
-          (request! token "sendMessage"
-                    (without-link-preview
-                     (assoc (text-payload chunk) :chat_id chat-id))))
-        (fmt/chunk-markdown (str text) max-source-chars)))
+  (send-legacy-chunks! token chat-id text nil))
 
 (defn send-message-with-reply-markup!
   [token chat-id text reply-markup]

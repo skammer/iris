@@ -6,10 +6,12 @@
    [agent.system.events :as system-events]
    [agent.telegram :as telegram]
    [agent.telegram.api :as telegram-api]
+   [agent.telegram.rich :as rich]
+   [clj-http.client :as http]
    [clojure.java.io :as io]
    [clojure.test :refer [deftest is ]]))
 
-(deftest telegram-get-updates-includes-callback-queries
+(deftest telegram-get-updates-subscribes-to-handled-update-types
   (let [calls (atom [])]
     (with-redefs [telegram-api/request! (fn [_ method body]
 	                                          (swap! calls conj {:method method :body body})
@@ -19,9 +21,38 @@
                :body {:timeout 1
                       :limit 2
                       :allowed_updates ["message" "callback_query"
-                                        "stopped_message_generation"]
+                                        "stopped_message_generation"
+                                        "message_reaction" "message_reaction_count"]
                       :offset 10}}]
              @calls)))))
+
+(deftest telegram-api-preserves-status-and-hides-the-url-from-transport-errors
+  (let [request #(telegram-api/request! "123:fixture" "getUpdates" {})
+        failure #(try (request) (catch clojure.lang.ExceptionInfo e e))]
+    (with-redefs [http/post (constantly {:status 200 :body "{\"ok\":true,\"result\":[{\"update_id\":1}]}"})]
+      (is (= [{:update_id 1}] (request))))
+    (with-redefs [http/post (constantly {:status 502 :body "<html>Bad gateway</html>"})]
+      (is (= 502 (:status (ex-data (failure))))))
+    (with-redefs [http/post (fn [url _] (throw (java.io.IOException. url)))]
+      (let [e (failure)]
+        (is (= :telegram-transport-error (:type (ex-data e))))
+        (is (nil? (ex-cause e)))
+        (is (not (.contains (pr-str (Throwable->map e)) "123:fixture")))))))
+
+(deftest rich-fallback-sends-only-the-undelivered-chunks
+  (let [calls (atom [])
+        markup {:inline_keyboard [[{:text "Yes" :callback_data "yes"}]]}]
+    (with-redefs [rich/final-chunks (fn [_ _] ["first" "second" "third"])
+                  telegram-api/request! (fn [_ method body]
+                                           (swap! calls conj [method body])
+                                           (when (= "second" (get-in body [:rich_message :markdown]))
+                                             (throw (ex-info "Rejected" {:status 400})))
+                                           true)]
+      (is (= [true true true]
+             (telegram-api/send-message-with-reply-markup! "token" 10 "original" markup))))
+    (is (= ["sendRichMessage" "sendRichMessage" "sendMessage" "sendMessage"] (mapv first @calls)))
+    (is (= [markup nil nil nil] (mapv #(get-in % [1 :reply_markup]) @calls)))
+    (is (= ["second" "third"] (mapv #(get-in % [1 :text]) (drop 2 @calls))))))
 
 (deftest telegram-send-chat-action-calls-api
   (let [calls (atom [])]

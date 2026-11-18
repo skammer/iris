@@ -26,6 +26,9 @@ with both hosted frontier models and small local models.
   Telegram summaries instead of raw internal payloads.
 - Access is deny-by-default unless the configured user/chat allowlist or
   `allow-all?` admits the update.
+- Iris can inspect recent Telegram reaction updates and set or remove a
+  reaction with `telegram_list_reactions` and `telegram_react`.
+  See [Telegram audit and usage](docs/telegram-audit.md).
 
 ### 1. Small-model reliability
 
