@@ -232,6 +232,11 @@
       (throw (ex-info "Steering requires the same execution scope as the active request"
                       {:type :steering-scope-conflict :session-id session-id})))))
 
+(defn- require-idle! [service session-id]
+  (when (get @(:session-runtimes service) session-id)
+    (throw (ex-info "Conversation already has an active or queued request"
+                    {:type :session-busy :session-id session-id}))))
+
 (defn submit-turn!
   "Admit a turn synchronously and return a promise of its persisted outcome."
   [system {:keys [session-id] :as opts}]
@@ -243,12 +248,16 @@
             owner (:request-owner service)
             durable? (requests/durable-store? store)
             request-id (or (:request-id opts) (service/request-id))
-            fingerprint (when durable? (requests/input-hash opts))]
-        (if-let [existing (when durable? (requests/get-request store request-id))]
-          (existing-outcome service (requests/verify-admission! existing session-id fingerprint))
+            fingerprint (when durable? (requests/input-hash opts))
+            previous (when durable? (requests/get-request store request-id))
+            resume! (when (and (= :interrupted (:phase previous)) (nil? (:attempt-id previous)))
+                      (:on-resume-unstarted! opts))]
+        (if (and previous (not resume!))
+          (existing-outcome service (requests/verify-admission! previous session-id fingerprint))
           (let [prompt (history/latest-user-prompt (:messages opts))
                 scope (steering-scope system opts)
-                control-command? (and (not (:loop-turn? opts)) (loop-support/control-command prompt))
+                control-command? (and (not (:loop-turn? opts)) (not (:skip-loop-command? opts))
+                                      (loop-support/control-command prompt))
                 loop-active? (and (not (:loop-turn? opts)) (loop-support/active? (:loop-state service) session-id))]
             (when (:steer? opts)
               (when (or control-command? loop-active?)
@@ -257,7 +266,14 @@
             (when (and (not control-command?) (not loop-active?)
                        (state/full? @(:session-runtimes service) session-id (:limits service)))
               (throw (ex-info "Chat queue is full" {:type :chat-overloaded :session-id session-id})))
-            (let [request (when durable? (requests/admit! store owner session-id request-id fingerprint (:on-admit! opts)))]
+            (when (:require-idle? opts)
+              (require-idle! service session-id)
+              (when loop-active?
+                (throw (ex-info "Conversation has an active loop" {:type :session-busy :session-id session-id}))))
+            (let [request (when durable?
+                            (if resume!
+                              (requests/resume-unstarted! store owner session-id request-id fingerprint resume!)
+                              (requests/admit! store owner session-id request-id fingerprint (:on-admit! opts))))]
               (if (and request (not (:new? request)))
                 (existing-outcome service request)
                 (run-admitted! system

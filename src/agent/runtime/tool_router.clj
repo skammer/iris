@@ -23,7 +23,9 @@
 
 (def ^:private all-categories #{:respond :read :write :run :search :web :plan :messaging})
 
-(def ^:private discovery-companions #{:respond :return_result :tool_result_read :tool_search})
+(def ^:private interactive-tools #{:ask_user :telegram_ask})
+
+(def ^:private discovery-companions (into #{:respond :return_result :tool_result_read :tool_search} interactive-tools))
 
 (def ^:private default-core-tools
   (into (set/union bundles/coding-tools bundles/read-only-tools) (keys bundles/legacy-aliases)))
@@ -103,6 +105,7 @@
                    (:tool-routing? profile)
                    (filterv (fn [tool]
                               (or (contains? #{:respond :return_result} (tool-name tool))
+                                  (contains? interactive-tools (tool-name tool))
                                   (seq (set/intersection categories (classify-tool tool)))))
                             tools*)
 

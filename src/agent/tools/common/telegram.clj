@@ -132,7 +132,7 @@
    {:description
     (tools/create-tool-description
      :telegram_ask
-     "Ask the current Telegram user a question with a custom reply keyboard. Use when you need the user's choice; their tap arrives as the next chat message."
+     "Ask the current Telegram user to choose an answer. This pauses the request until the user taps a choice. Call this tool by itself."
      :category :messaging
      :input-schema [:map {:closed true}
                     [:question :string]
@@ -143,7 +143,11 @@
      :operation :act)
     :execute-fn
     (fn [input context]
-      (let [chat-id (require-chat-id! context :telegram_ask)
+      (if-let [park! (:park-user-answer! context)]
+        (do
+          (require-chat-id! context :telegram_ask)
+          (park! input context))
+        (let [chat-id (require-chat-id! context :telegram_ask)
             question (:question input)
             choices (mapv str (:choices input))
             ask-id (str (java.util.UUID/randomUUID))
@@ -187,7 +191,7 @@
         {:sent true
          :chat-id chat-id
          :awaiting-reply true
-         :choices choices}))})))
+         :choices choices})))})))
 
 (defn enabled?
   [{:keys [bot-token]}]

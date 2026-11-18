@@ -16,6 +16,7 @@
    [agent.runtime.nudge :as nudge]
    [agent.runtime.result :as result-tool]
    [agent.runtime.tool-router :as tool-router]
+   [agent.runtime.user-answer :as user-answer]
    [agent.security :as security]
    [agent.util :as util]
    [clojure.string :as str]))
@@ -206,6 +207,19 @@
                      (conj final-messages {:role "assistant" :content content})
                      trace usage :approval-required stream?
                      {:approvals approvals})))
+
+(defn- user-answer-terminal!
+  [{:keys [sink base request-id stream?]} wait step-no final-messages trace usage]
+  (let [content (:question wait)
+        stop-reason :user-answer-required]
+    (runtime-events/emit! sink :message-end base
+                          {:role "assistant" :content content :final? true
+                           :stop-reason stop-reason :user-answer-wait wait
+                           :metadata {:user-answer-wait-id (:id wait)}})
+    (runtime-events/emit! sink :agent-end base {:steps (inc step-no) :stop-reason stop-reason :stream stream?})
+    (terminal-result content request-id
+                     (conj final-messages {:role "assistant" :content content})
+                     trace usage stop-reason stream? {:user-answer-wait wait})))
 
 (defn- cancelled-terminal!
   ([env e] (cancelled-terminal! env e [] [] {}))
@@ -465,10 +479,20 @@
   (when-let [calls (seq (:tool-calls llm-response))]
     (runtime-events/emit-tool-turn! event-sink base request-id llm-response calls receipts chars)))
 
+(defn- execute-tool-round! [execute! step calls user-answer-enabled?]
+  (let [tool-names (mapv calls/tool-name-of calls)]
+    (if (and user-answer-enabled? (> (count calls) 1) (some user-answer/tool-names tool-names))
+      {:receipts (mapv (fn [idx call tool-name]
+                         {:status :error :tool-name tool-name :tool-call-id (calls/call-id idx call)
+                          :input (calls/call-input call) :error-type :validation-failed
+                          :reason "Ask one question in a tool call by itself. Other calls in this batch did not execute."})
+                       (range) calls tool-names)}
+      (execute! step))))
+
 (defn- execute-turn!
   [{:keys [env event-sink base request-id doom-loop-config* execute-step-fn cancellation-token
            chat-profile* approval-fn tool-output-max-chars delta-emitted? emit-delta!
-           discard-pending-deltas! flush-pending-deltas!]}
+           discard-pending-deltas! flush-pending-deltas! user-answer-enabled?]}
    {:keys [step-no doom-loop-state trace final-messages nudge-state] :as turn}
    {:keys [executable-step step* llm-response planner-visible-messages usage* allowed-tools]}]
   (let [doom-check (doom-loop/check-step doom-loop-state doom-loop-config* executable-step)
@@ -478,14 +502,18 @@
         (discard-pending-deltas!)
         (doom-loop-terminal! env doom-check doom-loop-config* step-no
                              final-messages trace usage*))
-      (let [executed (execute-step-fn executable-step)
+      (let [executed (execute-tool-round! execute-step-fn executable-step (:tool-calls llm-response) user-answer-enabled?)
             cancelled? (cancel/cancelled? cancellation-token)
             receipts (:receipts executed)
+            wait (when user-answer-enabled?
+                   (some (fn [receipt]
+                           (when (and (= :ok (:status receipt)) (user-answer/tool-names (keyword (:tool-name receipt))))
+                             (get-in receipt [:result :user-answer-wait]))) receipts))
             doom-loop-state* (doom-loop/observe-results doom-loop-state* executable-step receipts)
             post-verdict (nudge/check-after-exec chat-profile* nudge-state {:receipts receipts})
             trace-entry {:step step-no :directives (:directives step*) :receipts receipts}
             trace* (conj trace trace-entry)]
-        (case (if cancelled? :cancelled (turn-policy/post-action post-verdict))
+        (case (cond cancelled? :cancelled wait :user-answer :else (turn-policy/post-action post-verdict))
           :cancelled
           (do
             (discard-pending-deltas!)
@@ -493,6 +521,15 @@
                                                 tool-output-max-chars)]
               (cancelled-terminal! env (cancel/cancelled-error) (into final-messages protocol)
                                    trace* usage*)))
+
+          :user-answer
+          (do
+            (discard-pending-deltas!)
+            (runtime-events/emit! event-sink :turn-end base {:step step-no :directives (:directives step*) :receipts receipts})
+            (user-answer-terminal! env wait step-no
+                                   (into final-messages (persist-tool-round! event-sink base request-id llm-response
+                                                                            receipts tool-output-max-chars))
+                                   trace* usage*))
 
           :retry
           (do

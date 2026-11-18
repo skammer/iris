@@ -170,6 +170,46 @@ profile that permits user namespaces. Missing backends return
 with the sandbox diagnostic. The filesystem tools remain available under
 their own workspace checks.
 
+### Tool result storage and recovery
+
+Saved tool output uses these limits by default. Limits count stored result bytes,
+including interrupted writes until reclaimed. A write that exceeds its quota
+publishes no result ID. Shell receipts still show the captured preview and the
+storage error.
+
+```clojure
+{:tools {:result-storage {:max-artifact-bytes 83886080
+                          :max-session-bytes 536870912
+                          :max-total-bytes 4294967296
+                          :orphan-retention-days 30}}}
+```
+
+`iris artifacts prune` previews expired unreferenced files. Add `--apply` to
+reclaim them. Session history, forks, compaction, effect receipts, and audit
+records pin their referenced results. Older EDN results remain readable.
+
+An authenticated API caller can inspect recorded effects with
+`GET /v1/sessions/{session-id}/requests/{request-id}/effects` and recover an
+eligible effect with `POST` to the same path plus `/{effect-key}/recover`.
+Use the journal request ID. Recovery verifies the original arguments,
+current tool policy, caller permissions, and the original authority. It
+allows up to three claims for an uncertain effect. Repeated workspace reads
+may observe newer workspace contents.
+
+An HTTPS mutation can opt in through `:tools :http :replay-routes`. Each
+route declares an exact `:method` and `:url`, a versioned `:contract`, and
+the provider's guaranteed deduplication `:window-seconds`. Calls eligible for
+this contract have no caller-supplied headers or query parameters. Iris sends
+the original journal key in `Idempotency-Key`, and keyed calls terminate on a
+redirect. Rotating the configured headers or contract invalidates recovery of
+earlier calls. Keep the deduplication window within the provider guarantee.
+
+### Explicit prompt templates
+
+Use `/template review <task>` or `/template plan <task>` in chat. Iris expands
+the template once for that request, keeps the user's original message in the
+transcript, and records the template source revision in prompt diagnostics.
+
 ## Cron-specific configuration
 
 Global cron defaults select scheduler behavior and the default model/profile:

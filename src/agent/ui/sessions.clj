@@ -3,6 +3,8 @@
   (:require
    [agent.chat :as chat]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.user-answer-waits :as waits]
+   [agent.runtime.user-answer :as user-answer]
    [agent.sessions.service :as sessions]
    [agent.ui.render :as ui-render]
    [clojure.string :as str]
@@ -305,6 +307,37 @@
      (if (str/blank? label) "Active branch" (str "Branch · " label))
      (when compacted? " · Earlier context summarized")]))
 
+(defn- question-response [wait error]
+  (case (:phase wait)
+    :waiting
+    [:div
+     [:form#user-answer-form
+     {"data-on:submit" "@post('/ui/chat', {contentType: 'form'})"
+      "data-indicator" "userAnswerLoading"
+      :aria-label "Answer pending question"}
+     [:input {:type "hidden" :name "session_id" :value (:session-id wait)}]
+     [:input {:type "hidden" :name "wait_id" :value (:id wait)}]
+     [:input {:type "hidden" :name "client_id" "data-attr:value" "window.irisUiClientId"}]
+     [:div.compact-form-row
+      (if (seq (:choices wait))
+        [:select {:name "wait_choice" :required true :aria-label "Answer"}
+         [:option {:value "" :disabled true :selected true} "Choose an answer"]
+         (for [[index choice] (map-indexed vector (:choices wait))]
+           [:option {:value index} choice])]
+        [:input {:type "text" :name "wait_answer" :required true :maxlength 8192
+                 :placeholder "Your answer" :aria-label "Answer"}])
+      [:button {:type "submit" "data-attr:disabled" "$userAnswerLoading"} "Answer"]
+      [:button {:type "button" "data-attr:disabled" "$userAnswerLoading"
+                "data-on:click" "@post('/ui/chat/cancel-question', {contentType: 'form', selector: '#user-answer-cancel-form'})"}
+       "Cancel question"]]
+     (when error [:div.meta {:role "alert"} error])]
+     [:form#user-answer-cancel-form {:hidden true}
+      [:input {:type "hidden" :name "session_id" :value (:session-id wait)}]
+      [:input {:type "hidden" :name "wait_id" :value (:id wait)}]]]
+    :expired [:div.meta {:role "status"} "Question expired."]
+    :cancelled [:div.meta {:role "status"} "Question cancelled."]
+    nil))
+
 (defn session-messages-fragment
   ([system session-id]
    (session-messages-fragment system session-id {}))
@@ -322,7 +355,8 @@
                       (not (str/blank? (str (:thinking streaming))))
                       (assoc :thinking (str (:thinking streaming))))
          streaming? (seq streaming*)
-         branch-node (branch-status branch)]
+         branch-node (branch-status branch)
+         question (when-not history? (waits/selected-wait (:store system) session-id user-answer/web-scope))]
      (ui-render/render
       [:chat-stream#session-messages-panel
        {:data-history (str (boolean history?))
@@ -348,4 +382,5 @@
          (list (when history? (history-button session-id nil nil "Latest"))
                [:div.empty (if history? "No messages on this page." "No messages yet.")]
                [:div#streaming-message {:hidden true}]))
+       (question-response question (:user-answer-error opts))
        [:div#chat-bottom-anchor.chat-stream__bottom-anchor {:aria-hidden "true"}]]))))
