@@ -281,7 +281,7 @@
                     (on-start! payload)))
                 (when (and event
                            (session-event? event session-id "tool-execution-end")
-                           (not (managed-question-event? opts payload)))
+                           (not (get-in payload [:receipt :result :user-answer-wait])))
                   (when (and (= "telegram_ask"
                                 (some-> (or (:tool-name payload)
                                             (get-in payload [:receipt :tool-name]))
