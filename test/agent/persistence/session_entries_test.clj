@@ -2,8 +2,10 @@
   (:require
    [agent.persistence.sqlite :as sqlite]
    [agent.persistence.sqlite.common :as common]
+   [agent.persistence.sqlite.sessions :as session-store]
    [agent.persistence.sqlite.sessions.entries :as entries]
    [agent.sessions.service :as sessions]
+   [agent.tools.common.tool-results :as tool-results]
    [clojure.java.io :as io]
    [clojure.test :refer [deftest is]]))
 
@@ -220,3 +222,72 @@
         (is (= (:id latest) (:id (sqlite/leaf-entry store sid))))
         (reset! runtimes {})
         (is (= (:id older) (get-in (sessions/select-leaf! system sid (:id older) {}) [:entry :id])))))))
+
+(deftest fork-copies-only-the-selected-lineage-and-preserves-result-ownership
+  (with-store
+    (fn [store]
+      (let [system {:store store}
+            source (:id (sqlite/create-session! store "source"))
+            other (:id (sqlite/create-session! store "other"))
+            foreign (sqlite/append-entry! store other :message {:role "user" :content "foreign"})
+            root (sqlite/append-entry! store source :message {:role "user" :content "old instruction"})
+            _ (sqlite/append-entry! store source :message
+                                    {:role "assistant" :tool-calls [{:id "old-call" :name "read" :arguments {}}]})
+            reference "9c4e5122-29a2-480c-a51f-011994f2940b"
+            _ (sqlite/append-entry! store source :message
+                                    {:role "tool" :content [{:type :tool-result :tool-call-id "old-call"
+                                                             :content "source preview" :output-ref reference}]})
+            kept (sqlite/append-entry! store source :message
+                                       {:role "user" :content "latest selected intent"
+                                        :metadata {:request-id "old-request"}})
+            summary (sqlite/append-entry! store source :compaction
+                                          {:summary "Keep the earlier instruction."
+                                           :first-kept-entry-id (:id kept)
+                                           :result-references [reference]})
+            _ (sqlite/append-entry! store source {:type :message :parent-id (:id root) :select-leaf? false
+                                                    :payload {:role "assistant" :content "departed"}})
+            _ (session-store/upsert-channel-session-mapping!
+               store {:source :telegram :external-chat-id "test-chat" :session-id source})
+            count-before (session-store/count-sessions store)]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Session ancestry is incomplete"
+                              (sessions/fork! system source {:entry-id (:id foreign)})))
+        (is (= count-before (session-store/count-sessions store)))
+        (let [fork (sessions/fork! system source {:title "forked"})
+              sid (:id fork)
+              path (sqlite/branch-path store sid)
+              context (sqlite/current-llm-context store sid)
+              tool-entry (first (filter #(= "tool" (get-in % [:payload :role])) path))
+              expected [{:session-id source :result-id reference}]]
+          (is (not= source sid))
+          (is (= "forked" (:title fork)))
+          (is (= {:session-id source :entry-id (:id summary)} (get-in fork [:metadata :forked-from])))
+          (is (= (:id summary) (:id (sqlite/leaf-entry store source))))
+          (is (= source (:session-id (sqlite/get-channel-session-mapping store :telegram "test-chat"))))
+          (is (= ["user" "assistant" "tool" "user"] (mapv :role (sqlite/list-messages store sid))))
+          (is (nil? (get-in tool-entry [:payload :content-blocks 0 :output-ref])))
+          (is (= expected (get-in tool-entry [:payload :metadata :inherited-result-references])))
+          (is (not-any? #(= "old-request" (get-in % [:payload :metadata :request-id])) path))
+          (is (= expected (get-in (first context) [:metadata :context-summary :inherited-result-references])))
+          (is (nil? (get-in (first context) [:metadata :context-summary :result-references])))
+          (is (.contains ^String (:content (first context)) "Open that session to recover it."))
+          (is (= "latest selected intent" (:content (last context)))))))))
+
+(deftest inherited-result-remains-readable-only-from-its-owner
+  (with-store
+    (fn [store]
+      (let [dir (.toFile (java.nio.file.Files/createTempDirectory
+                         "iris-fork-result-" (make-array java.nio.file.attribute.FileAttribute 0)))
+            source (:id (sqlite/create-session! store "result owner"))]
+        (try
+          (let [result-id (tool-results/save! (.getPath dir) source
+                                              #(.write ^java.io.Writer % "source-only bytes"))
+                _ (sqlite/append-entry! store source :message
+                                        {:role "tool" :content [{:type :tool-result :tool-call-id "call"
+                                                                 :output-ref result-id :content "preview"}]})
+                fork (:id (sessions/fork! {:store store} source {}))]
+            (is (= "source-only bytes" (:content (tool-results/read-result (.getPath dir) source {:result_id result-id}))))
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Result not found in this session"
+                                  (tool-results/read-result (.getPath dir) fork {:result_id result-id}))))
+          (finally
+            (doseq [file (reverse (file-seq dir))]
+              (io/delete-file file true))))))))

@@ -131,6 +131,7 @@
    :session-current-path (fn [r] (sessions/current-path (sys) r (path-param r :session-id)))
    :session-tree (fn [r] (sessions/tree (sys) r (path-param r :session-id)))
    :select-session-leaf (fn [r] (sessions/select-leaf (sys) r (path-param r :session-id)))
+   :fork-session (fn [r] (sessions/fork (sys) r (path-param r :session-id)))
    :compact-session (fn [r] (sessions/compact (sys) r (path-param r :session-id)))
 
    :chat-completions (fn [r] (chat/completions-response (sys) r))

@@ -4,6 +4,7 @@
    [agent.persistence.sqlite.common :as common]
    [agent.persistence.sqlite.sessions.queries :as queries]
    [agent.runtime.compaction-plan :as compaction-plan]
+   [agent.runtime.messages :as runtime-messages]
    [clojure.string :as str]))
 
 (def entry-types
@@ -117,6 +118,26 @@
       (throw (ex-info "Session entry not found"
                       {:type :entry-not-found :session-id session-id :entry-id id}))))
 
+(defn- insert-message-payload! [conn session-id now payload]
+  (let [{:keys [role content content-blocks tool-calls tool-call-id
+                metadata excluded-from-context?]} (payload->message payload)
+        message {:session_id session-id
+                 :role role
+                 :content content
+                 :tool_calls (when (seq tool-calls) (common/json-string tool-calls))
+                 :tool_call_id tool-call-id
+                 :metadata_json (common/json-string metadata)
+                 :excluded_from_context (if excluded-from-context? 1 0)
+                 :created_at now}]
+    (common/execute! conn (queries/insert-message-sqlvec message))
+    (let [id (:id (common/select-one conn (queries/last-insert-row-id-sqlvec) identity))]
+      (cond-> (assoc payload :message-id id :role role :content content)
+        content-blocks (assoc :content-blocks content-blocks)
+        tool-calls (assoc :tool-calls tool-calls)
+        tool-call-id (assoc :tool-call-id tool-call-id)
+        metadata (assoc :metadata metadata)
+        excluded-from-context? (assoc :excluded-from-context? true)))))
+
 (declare branch-path* compaction-placement)
 
 (defn append-entry!
@@ -138,27 +159,7 @@
                      (throw (ex-info "Invalid session compaction"
                                      {:type :validation-failed :reason reason :session-id session-id})))))
              payload* (if (= :message type*)
-                        (let [{:keys [role content content-blocks tool-calls tool-call-id
-                                      metadata excluded-from-context?]} (payload->message payload)
-                              tool-calls-json (when (seq tool-calls) (common/json-string tool-calls))
-                              message {:session_id session-id
-                                       :role role
-                                       :content content
-                                       :tool_calls tool-calls-json
-                                       :tool_call_id tool-call-id
-                                       :metadata_json (common/json-string metadata)
-                                       :excluded_from_context (if excluded-from-context? 1 0)
-                                       :created_at now}]
-                          (common/execute! conn (queries/insert-message-sqlvec message))
-                          (let [message-id (:id (common/select-one conn (queries/last-insert-row-id-sqlvec) identity))]
-                            (cond-> (assoc payload :message-id message-id
-                                           :role role
-                                           :content content)
-                              content-blocks (assoc :content-blocks content-blocks)
-                              tool-calls (assoc :tool-calls tool-calls)
-                              tool-call-id (assoc :tool-call-id tool-call-id)
-                              metadata (assoc :metadata metadata)
-                              excluded-from-context? (assoc :excluded-from-context? true))))
+                        (insert-message-payload! conn session-id now payload)
                         payload)
              entry (insert-entry-row! conn {:id id
                                             :session-id session-id
@@ -356,6 +357,105 @@
                                                   :payload payload})]
                (upsert-leaf! conn session-id (:id entry) (:created-at entry))
                (assoc entry :compacted? true)))))))))
+
+(defn- result-id-in-text [content]
+  (when (string? content)
+    (second (re-find #"^Full result saved\. Read with tool_result_read using result_id=([\da-f-]+) " content))))
+
+(defn- inherited-reference [session-id result-id]
+  {:session-id session-id :result-id result-id})
+
+(defn- inherited-output [session-id result-id content]
+  (let [local-instruction (runtime-messages/output-reference-text result-id)
+        preview (if (and (string? content) (str/starts-with? content local-instruction))
+                  (subs content (count local-instruction))
+                  (str "\n" content))]
+    (str (compaction-plan/inherited-reference-text (inherited-reference session-id result-id))
+         preview)))
+
+(defn- remap-entry-references [payload ids]
+  (let [fields [:target-id :first-kept-entry-id :previous-first-kept-entry-id
+                :previous-compaction-id :base-leaf-id]]
+    (cond-> (reduce (fn [result field]
+                     (if (contains? result field)
+                       (update result field ids)
+                       result))
+                   payload fields)
+      (map? (:source-range payload))
+      (update :source-range (fn [source-range]
+                              (update-vals source-range ids))))))
+
+(defn- fork-message-payload [source-session-id payload]
+  (let [{:keys [role content content-blocks metadata] :as message} (payload->message payload)
+        tool? (= "tool" role)
+        reference-id (when tool? (result-id-in-text content))
+        refs (into (vec (:inherited-result-references metadata))
+                   (comp (map #(or (:output-ref %) (result-id-in-text (:content %))))
+                         (keep #(when % (inherited-reference source-session-id %))))
+                   (when tool? content-blocks))
+        copied-blocks
+        (mapv (fn [block]
+                (if (= "tool-result" (some-> (:type block) name))
+                  (let [result-id (or (:output-ref block) (result-id-in-text (:content block)))
+                        pending? (= "approval-required" (some-> (:status block) name))]
+                    (cond-> (dissoc block :output-ref :raw)
+                      result-id (update :content (partial inherited-output source-session-id result-id))
+                      pending? (assoc :status :error)
+                      pending? (update :content #(str %
+                                                      "\nPending approval stays in the source session; request fresh approval here."))))
+                  block))
+              content-blocks)
+        refs* (cond-> refs reference-id (conj (inherited-reference source-session-id reference-id)))]
+    (cond-> (assoc (dissoc message :excluded-from-context?)
+                   :metadata (cond-> (select-keys metadata [:usage :thinking :activated-at])
+                               (seq refs*) (assoc :inherited-result-references (vec (distinct refs*)))))
+      (seq copied-blocks) (assoc :content-blocks copied-blocks)
+      reference-id (assoc :content (inherited-output source-session-id reference-id content)))))
+
+(defn- fork-entry-payload [source-session-id ids {:keys [type payload]}]
+  (case type
+    :message (fork-message-payload source-session-id payload)
+    (:compaction :branch_summary)
+    (let [refs (into (vec (when (sequential? (:inherited-result-references payload))
+                            (:inherited-result-references payload)))
+                     (comp (filter string?) (map (partial inherited-reference source-session-id)))
+                     (when (sequential? (:result-references payload)) (:result-references payload)))]
+      (cond-> (-> payload (dissoc :result-references) (remap-entry-references ids))
+        (seq refs) (assoc :inherited-result-references (vec (distinct refs)))))
+    :label (remap-entry-references payload ids)
+    payload))
+
+(defn fork-session!
+  "Copy the selected ancestry in one transaction. The source owns its saved results and pending work."
+  [store source-session-id {:keys [entry-id title]}]
+  (common/with-transaction
+   store
+   (fn [conn]
+     (let [source (or (common/select-one conn (queries/get-session-sqlvec {:id source-session-id}) identity)
+                      (throw (ex-info "Session not found" {:type :not-found :session-id source-session-id})))
+           source-leaf (or entry-id (current-leaf-id conn source-session-id))
+           entries (filterv #(not (get-in % [:payload :excluded-from-context?]))
+                            (branch-path* conn source-session-id source-leaf true))
+           ids (into {} (map (fn [entry] [(:id entry) (common/uuid-str)])) entries)
+           id (common/uuid-str)
+           now (common/now-str)
+           title* (or title (when (seq (:title source)) (str (:title source) " (fork)")))
+           origin {:session-id source-session-id :entry-id source-leaf}
+           metadata {:forked-from origin}]
+       (common/execute! conn (queries/create-session-sqlvec
+                              {:id id :title title* :kind "chat" :metadata_json (common/json-string metadata)
+                               :created_at now}))
+       (let [leaf (reduce (fn [parent {:keys [type created-at] entry-id* :id :as entry}]
+                            (let [payload (fork-entry-payload source-session-id ids entry)
+                                  payload* (if (= :message type)
+                                             (insert-message-payload! conn id created-at payload)
+                                             payload)]
+                              (:id (insert-entry-row! conn {:id (get ids entry-id*) :session-id id
+                                                            :parent-id parent :type type :payload payload*
+                                                            :created-at created-at}))))
+                          nil entries)]
+         (when leaf (upsert-leaf! conn id leaf now))
+         {:id id :title title* :active-mode nil :kind :chat :metadata metadata :created-at now})))))
 
 (defn current-llm-context
   ([store session-id] (current-llm-context store session-id nil))

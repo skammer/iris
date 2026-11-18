@@ -299,6 +299,8 @@
                             :source-range (compaction-plan/source-range dropped)
                             :result-references (compaction-plan/result-references
                                                 (if prior (into [prior] dropped) dropped))
+                            :inherited-result-references (compaction-plan/inherited-references
+                                                          (if prior (into [prior] dropped) dropped))
                             :dropped-count (count dropped)
                             :tokens-before (:tokens-before ctx)})
             summary-message (llm-messages/message->internal (compaction-plan/summary-message payload))

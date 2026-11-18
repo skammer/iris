@@ -108,3 +108,10 @@
   (responses/json-response
    200
    {:data (session-service/compact! system session-id)}))
+
+(defn fork [system request session-id]
+  (h/ensure-session-exists! system session-id)
+  (let [{:keys [entry_id title]} (h/read-json-body request)]
+    (responses/json-response
+     201
+     (ser/session->response (session-service/fork! system session-id {:entry-id entry_id :title title})))))

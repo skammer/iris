@@ -22,11 +22,17 @@
             url (str "http://127.0.0.1:" port "/v1/sessions/" sid "/messages")
             response (fn [query] (-> (http-get (str url query)) :body (json/parse-string true)))
             last-page (response "?scope=active&limit=1")
-            previous-page (response (str "?scope=active&before=" (get-in active [:payload :message-id])))]
+            previous-page (response (str "?scope=active&before=" (get-in active [:payload :message-id])))
+            fork-response (http-post (str "http://127.0.0.1:" port "/v1/sessions/" sid "/fork")
+                                     {:entry_id (:id archived) :title "Historical branch"})
+            fork (json/parse-string (:body fork-response) true)]
         (is (= ["selected"] (mapv :content (:data last-page))))
         (is (= (:id active) (get-in last-page [:branch :leaf_entry_id])))
         (is (true? (:more_before last-page)))
         (is (= ["root"] (mapv :content (:data previous-page))))
+        (is (= 201 (:status fork-response)))
+        (is (= {:session-id sid :entry-id (:id archived)} (get-in fork [:metadata :forked-from])))
+        (is (= ["root" "archived"] (mapv :content (sqlite/list-messages store (:id fork)))))
         (is (empty? (:data (response (str "?scope=active&before=" (get-in archived [:payload :message-id]))))))
         (is (= ["root" "archived" "selected"] (mapv :content (:data (response "?scope=audit"))))))
       (finally

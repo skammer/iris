@@ -160,3 +160,20 @@
        (when (:compacted? result)
          (notify-branch-changed! system session-id (:id result)))
        result))))
+
+(defn fork!
+  [system session-id opts]
+  (chat-service/with-session-mutation!
+   system session-id
+   (fn []
+     (let [fork (session-store/fork-session! (:store system) session-id opts)]
+       (when (:event-sink system)
+         (try
+           (events/log-event! system {:event-type :session.created
+                                      :entity-type :session
+                                      :entity-id (:id fork)
+                                      :payload {:title (:title fork)
+                                                :forked-from (get-in fork [:metadata :forked-from])}})
+           (catch Exception ex
+             (logging/log-error! :session/fork-event-failed ex {:session-id (:id fork)}))))
+       fork))))

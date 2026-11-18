@@ -67,29 +67,47 @@
               (distinct))
         messages))
 
+(defn inherited-references [messages]
+  (into [] (comp (mapcat #(concat (get-in % [:metadata :inherited-result-references])
+                                  (:inherited-result-references (summary-context %))))
+                 (distinct))
+        messages))
+
+(defn inherited-reference-text [{:keys [session-id result-id]}]
+  (str "Saved result " result-id " belongs to source session " session-id
+       ". Open that session to recover it."))
+
 (def ^:private compaction-heading "Context summary for compacted earlier conversation:")
 (def ^:private branch-heading "Context from a previously selected branch:")
 
 (defn summary-message
   ([payload] (summary-message payload :compaction))
-  ([{:keys [summary result-references first-kept-entry-id source-range]} kind]
+  ([{:keys [summary result-references inherited-result-references first-kept-entry-id source-range summary-version]} kind]
    {:role "user"
     :content (str (if (= kind :branch-summary) branch-heading compaction-heading)
                   "\n" summary
                   (when (seq result-references)
                     (str "\nSaved tool results. Use tool_result_read with result_id and offset=0: "
-                         (str/join ", " result-references))))
+                         (str/join ", " result-references)))
+                  (when (seq inherited-result-references)
+                    (str "\n" (str/join "\n" (map inherited-reference-text inherited-result-references)))))
     :metadata {:context-summary (cond-> {:kind (name kind)}
                                   first-kept-entry-id (assoc :first-kept-entry-id first-kept-entry-id)
                                   source-range (assoc :source-range source-range)
-                                  (seq result-references) (assoc :result-references result-references))}}))
+                                  (seq result-references) (assoc :result-references result-references)
+                                  (seq inherited-result-references) (assoc :inherited-result-references inherited-result-references)
+                                  (or summary-version (seq inherited-result-references))
+                                  (assoc :summary-length (count (str summary))))}}))
 
 (defn summary-text [message]
-  (let [text (llm-messages/content-text message)]
+  (let [text (llm-messages/content-text message)
+        start (inc (count compaction-heading))
+        length (:summary-length (summary-context message))]
     (if (and (= "compaction" (:kind (summary-context message)))
              (str/starts-with? text (str compaction-heading "\n")))
-      (first (str/split (subs text (inc (count compaction-heading)))
-                        #"\nSaved tool results\. Use tool_result_read" 2))
+      (if (and (nat-int? length) (<= (+ start length) (count text)))
+        (subs text start (+ start length))
+        (first (str/split (subs text start) #"\nSaved tool results\. Use tool_result_read" 2)))
       text)))
 
 (defn- describe-message [message]

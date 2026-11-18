@@ -46,6 +46,7 @@
 (def list-entries entries/list-entries)
 (def leaf-entry entries/leaf-entry)
 (def select-leaf! entries/select-leaf!)
+(def fork-session! entries/fork-session!)
 (def branch-path entries/branch-path)
 (def session-tree entries/session-tree)
 (def current-llm-context entries/current-llm-context)

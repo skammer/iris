@@ -81,6 +81,8 @@
                                       :previous-first-kept-entry-id (:first-kept-entry-id prior)
                                       :source-range (plan/source-range prefix)
                                       :result-references result-references
+                                      :inherited-result-references (plan/inherited-references
+                                                                    (cond-> prefix prior (conj previous-message)))
                                       :tokens-before tokens-before
                                       :details {:file-history (merge-file-history prior file-path)}})
                     tokens-after (+ (- (peek totals) (nth totals cut))
@@ -114,6 +116,7 @@
        :summary (str "Departed branch " (:id (peek old-path)) " contained:\n"
                      (str/join "\n" lines))
        :result-references (plan/result-references messages)
+       :inherited-result-references (plan/inherited-references messages)
        :details {:coverage coverage
                  :old-file-history (file-history departed)}})))
 
