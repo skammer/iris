@@ -126,6 +126,7 @@
    :set-session-mode (fn [r] (sessions/set-mode (sys) r (path-param r :session-id)))
    :set-session-project (fn [r] (sessions/set-project (sys) r (path-param r :session-id)))
    :list-session-messages (fn [r] (sessions/list-messages (sys) r (path-param r :session-id)))
+   :get-chat-request (fn [r] (chat/request-response (sys) r (path-param r :session-id) (path-param r :request-id)))
    :append-session-entry (fn [r] (sessions/append-entry (sys) r (path-param r :session-id)))
    :list-session-entries (fn [r] (sessions/list-entries (sys) r (path-param r :session-id)))
    :session-current-path (fn [r] (sessions/current-path (sys) r (path-param r :session-id)))

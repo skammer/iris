@@ -18,15 +18,24 @@
     (try
       (let [session-id (-> (http-post (str base-url "/v1/sessions") {:title "idempotency"})
                            :body (json/parse-string true) :id)
+            other-id (-> (http-post (str base-url "/v1/sessions") {:title "separate"})
+                         :body (json/parse-string true) :id)
             request {:session_id session-id :request_id "browser-123" :prompt "persist once"}
             response (submit request)
             repeated (submit request)
             streamed (http-post-legacy (str base-url "/v1/chat/completions") (assoc request :stream true))
+            status (-> (http-get (str base-url "/v1/sessions/" session-id "/requests/browser-123"))
+                       :body (json/parse-string true))
             history (-> (http-get (str base-url "/v1/sessions/" session-id "/messages")) :body (json/parse-string true))]
         (is (= [200 200 200] (mapv :status [response repeated streamed])))
         (is (= "browser-123" (-> repeated :body (json/parse-string true) :request_id)))
         (is (str/includes? (:body streamed) "test-response"))
         (is (= ["persist once" "test-response"] (mapv :content (:data history))))
+        (is (= "completed" (get-in status [:data :phase])))
+        (is (vector? (:invocations status)))
+        (is (= [] (:approval-waits status)))
+        (is (= 404 (:status (http-get (str base-url "/v1/sessions/" other-id "/requests/"
+                                           (get-in status [:data :request-id]))))))
         (is (= 409 (:status (submit (assoc request :prompt "different")))))
         (is (= 400 (:status (submit (dissoc request :session_id)))))
         (is (= 400 (:status (submit (-> request (dissoc :request_id) (assoc :steer true)))))))
