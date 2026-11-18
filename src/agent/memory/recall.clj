@@ -2,6 +2,7 @@
   "Unified memory recall records. SQLite search stays an implementation detail."
   (:require
    [agent.memory.core :as memory]
+   [agent.runtime.cancel :as cancel]
    [cheshire.core :as json]))
 
 (defn- event-text [event]
@@ -129,12 +130,18 @@
   "Return compact normalized recall records for chat/API/tool callers."
   ([memory-service query] (recall memory-service query {}))
   ([memory-service query opts]
-   (let [started (System/nanoTime)
+   (let [_ (cancel/throw-if-cancelled! opts)
+         started (System/nanoTime)
          search (memory/search-memory memory-service query opts)
+         _ (cancel/throw-if-cancelled! opts)
          vault (memory/search-vault memory-service query opts)
+         _ (cancel/throw-if-cancelled! opts)
          limit (max 1 (long (or (:limit opts) 10)))
+         ranked (if-let [id (:exclude-message-id opts)]
+                  (remove #(and (= :message (:surface %)) (= id (get-in % [:item :id]))) (:ranked search))
+                  (:ranked search))
          results (diverse-top-results
-                  (concat (map ranked->result (:ranked search))
+                  (concat (map ranked->result ranked)
                           (map vault->result vault))
                   limit)
          latency-ms (long (/ (- (System/nanoTime) started) 1000000))]

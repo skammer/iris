@@ -11,7 +11,7 @@
    [agent.util :as util]
    [clojure.set :as set])
   (:import
-   (java.util.concurrent Callable ExecutorCompletionService Executors TimeUnit)))
+   (java.util.concurrent Callable ExecutionException ExecutorCompletionService Executors TimeUnit)))
 
 (def ^:private default-mode :policy)
 (def ^:private default-max-parallelism 6)
@@ -155,16 +155,43 @@
                     :tool-call-id (:tool-call-id preflight)}
                    (if (map? payload) payload {:value payload})))))
 
+(defn- settle-tool! [opts context description intent? result]
+  (let [result (if-let [preserve! (:preserve-result! opts)] (preserve! context result) result)]
+    (when (and intent? (:settle-tool-intent! opts))
+      (try
+        ((:settle-tool-intent! opts) context description result)
+        (catch Exception e
+          (throw (ex-info "Required tool settlement failed"
+                          {:type :chat-persistence-failed :operation :settle-tool-effect} e)))))
+    result))
+
 (defn- execute-preflight! [registry preflight opts]
   (cancel/throw-if-cancelled! opts)
   (let [sink (:event-sink opts)
         start (now-ns)
+        intent? (volatile! false)
         ;; :preflighted? tells execute-tool that allow-list/permission/validation
         ;; already ran here and that this layer owns the tool-execution events
         ;; (it carries tool-call-id/source-index that chat + UI correlate on).
         ;; execute-tool still enforces approval and runs its registry hooks.
-        context* (assoc (:context preflight)
+        execution (assoc (:context preflight) :tool-call-id (:tool-call-id preflight))
+        context* (assoc execution
                         :preflighted? true
+                        :record-tool-intent!
+                        (when (some? (:tool-step execution))
+                          (when-let [record! (:record-tool-intent! opts)]
+                            (fn [description input]
+                              (cancel/throw-if-cancelled! opts)
+                              (try
+                                (record! execution description input)
+                                (vreset! intent? true)
+                                (catch Exception e
+                                  (if (= :effect-already-recorded (:type (ex-data e)))
+                                    (throw e)
+                                    (throw (ex-info "Required tool intent failed"
+                                                    {:type :chat-persistence-failed :operation :record-tool-effect}
+                                                    e))))))))
+
                         :cancellation-token (cancel/cancellation-token opts)
                         :save-tool-output! (when-let [save! (:save-tool-output! opts)]
                                              #(save! (:context preflight) %))
@@ -176,48 +203,45 @@
             {:tool-name (name (:tool-name preflight))
              :tool-call-id (:tool-call-id preflight)
              :source-index (:source-index preflight)})
-    (try
-      (let [raw-result (tools/execute-tool registry (:tool-name preflight) (:input preflight) context*)
-            result* (merge (outcome/result-fields (:tool-name preflight) raw-result)
-                           {:source-index (:source-index preflight)
-                            :tool-call-id (:tool-call-id preflight)
-                            :tool-name (:tool-name preflight)
-                            :input (:input preflight)
-                            :terminate? (true? (:terminate raw-result))
-                            :duration-ms (util/duration-ms start)})
-            override (when-let [after (:after-tool-call opts)]
-                       (try
-                         (after (assoc preflight
-                                       :context context*
-                                       :result result*
-                                       :duration-ms (:duration-ms result*)))
-                         (catch Exception e
-                           {:diagnostics [{:code :after-tool-call-failed :message (.getMessage e)}]})))
-            result (cond-> result*
-                     (contains? override :result) (assoc :result (:result override))
-                     (contains? override :status) (assoc :status (:status override))
-                     (contains? override :terminate?) (assoc :terminate? (:terminate? override))
-                     (contains? override :terminate) (assoc :terminate? (:terminate override))
-                     (:diagnostics override) (assoc :diagnostics (:diagnostics override)))
-            result (if-let [preserve! (:preserve-result! opts)]
-                     (preserve! context* result)
-                     result)]
-        (event! sink
-                :tool-execution-end
-                (event-base (assoc result :context context*))
-                (receipt-payload (assoc result :call (:call preflight)) (name (:status result))))
-        result)
-      (catch Exception e
-        (let [result (assoc (error-result preflight e)
-                            :duration-ms (util/duration-ms start))
-              result (if-let [preserve! (:preserve-result! opts)]
-                       (preserve! context* result)
-                       result)]
-          (event! sink
-                  :tool-execution-end
-                  (event-base (assoc result :context context*))
-                  (receipt-payload (assoc result :call (:call preflight)) "error"))
-          result)))))
+    (let [result
+          (try
+            (let [raw-result (tools/execute-tool registry (:tool-name preflight) (:input preflight) context*)
+                  result* (merge (outcome/result-fields (:tool-name preflight) raw-result)
+                                 {:source-index (:source-index preflight)
+                                  :tool-call-id (:tool-call-id preflight)
+                                  :tool-name (:tool-name preflight)
+                                  :input (:input preflight)
+                                  :terminate? (true? (:terminate raw-result))
+                                  :duration-ms (util/duration-ms start)})
+                  override (when-let [after (:after-tool-call opts)]
+                             (try
+                               (after (assoc preflight
+                                             :context context*
+                                             :result result*
+                                             :duration-ms (:duration-ms result*)))
+                               (catch Exception e
+                                 {:diagnostics [{:code :after-tool-call-failed :message (.getMessage e)}]})))]
+              (cond-> result*
+                (contains? override :result) (assoc :result (:result override))
+                (contains? override :status) (assoc :status (:status override))
+                (contains? override :terminate?) (assoc :terminate? (:terminate? override))
+                (contains? override :terminate) (assoc :terminate? (:terminate override))
+                (:diagnostics override) (assoc :diagnostics (:diagnostics override))))
+            (catch Exception e
+              (when (= :chat-persistence-failed (:type (ex-data e))) (throw e))
+              (let [error (if (and (instance? InterruptedException e) (cancelled? opts))
+                            (cancel/cancelled-error)
+                            e)]
+                (assoc (error-result preflight error) :duration-ms (util/duration-ms start)))))
+          result (settle-tool! opts context* (:description preflight) @intent? result)
+          publish! #(event! sink
+                            :tool-execution-end
+                            (event-base (assoc result :context context*))
+                            (receipt-payload (assoc result :call (:call preflight)) (name (:status result))))]
+      (if-let [complete! (:complete-tool! opts)]
+        (complete! result publish!)
+        (publish!))
+      result)))
 
 (defn- emit-preflight-error! [sink preflight result]
   (event! sink
@@ -255,14 +279,27 @@
      :messages (mapv tool-result-message ordered)
      :terminate? (and (seq ordered) (every? :terminate? ordered))}))
 
+(defn- stopped-receipt [opts preflight]
+  (let [result (error-result preflight (cancel/cancelled-error))]
+    (emit-preflight-error! (:event-sink opts) preflight result)
+    result))
+
 (defn- execute-sequential! [registry preflights opts]
   (mapv (fn [preflight]
-          (cancel/throw-if-cancelled! opts)
-          (if-let [error (:preflight-error preflight)]
-            (let [result (error-result preflight error)]
-              (emit-preflight-error! (:event-sink opts) preflight result)
-              result)
-            (execute-preflight! registry preflight opts)))
+          (if (and (:settle-cancelled? opts) (cancelled? opts))
+            (stopped-receipt opts preflight)
+            (do
+              (cancel/throw-if-cancelled! opts)
+              (if-let [error (:preflight-error preflight)]
+                (let [result (error-result preflight error)]
+                  (emit-preflight-error! (:event-sink opts) preflight result)
+                  result)
+                (try
+                  (execute-preflight! registry preflight opts)
+                  (catch Exception e
+                    (if (and (:settle-cancelled? opts) (= :chat-cancelled (:type (ex-data e))))
+                      (stopped-receipt opts preflight)
+                      (throw e))))))))
         preflights))
 
 (defn- execute-parallel! [registry preflights opts]
@@ -273,12 +310,24 @@
         pool-size (max 1 (min (count ready) max-parallelism))
         pool (Executors/newFixedThreadPool pool-size)
         ecs (ExecutorCompletionService. pool)
-        futures (atom [])]
+        futures (atom [])
+        completed (atom {})
+        sealed? (volatile! false)
+        lock (Object.)
+        worker-opts (assoc opts
+                           :event-sink (fn [event]
+                                         (locking lock
+                                           (when-not @sealed? (util/emit! (:event-sink opts) event))))
+                           :complete-tool! (fn [result publish!]
+                                             (locking lock
+                                               (when-not @sealed?
+                                                 (swap! completed assoc (:source-index result) result)
+                                                 (publish!)))))]
     (try
       (doseq [preflight ready]
         (cancel/throw-if-cancelled! opts)
         (swap! futures conj
-               (.submit ecs ^Callable #(execute-preflight! registry preflight opts))))
+               (.submit ecs ^Callable #(execute-preflight! registry preflight worker-opts))))
       (loop [remaining (count ready)
              results (mapv (fn [preflight]
                              (let [result (error-result preflight (:preflight-error preflight))]
@@ -289,22 +338,32 @@
           results
           (if-let [future (.poll ecs 100 TimeUnit/MILLISECONDS)]
             (let [_ (cancel/throw-if-cancelled! opts)
-                  result (.get future)]
+                  result (try (.get future)
+                              (catch ExecutionException e (throw (.getCause e))))]
               (recur (dec remaining) (conj results result)))
             (do
               (cancel/throw-if-cancelled! opts)
               (recur remaining results)))))
       (catch Exception e
-        (when (or (= :chat-cancelled (some-> e ex-data :type))
-                  (cancelled? opts))
-          (doseq [future @futures]
-            (.cancel future true))
-          (.shutdownNow pool))
-        (throw e))
+        (let [stopped? (or (= :chat-cancelled (:type (ex-data e))) (cancelled? opts))]
+          (when stopped?
+            (doseq [future @futures]
+              (.cancel future true))
+            (.shutdownNow pool))
+          (if (and stopped? (:settle-cancelled? opts))
+            (do
+              (.awaitTermination pool 5 TimeUnit/SECONDS)
+              (let [snapshot (locking lock
+                               (vreset! sealed? true)
+                               @completed)]
+                (mapv #(or (get snapshot (:source-index %))
+                           (stopped-receipt opts %))
+                      preflights)))
+            (throw e))))
       (finally
         (when-not (.isShutdown pool)
-          (.shutdown pool))
-        (.awaitTermination pool 5 TimeUnit/SECONDS)))))
+          (.shutdown pool)
+          (.awaitTermination pool 5 TimeUnit/SECONDS))))))
 
 (defn- approval-sensitive-call? [preflight]
   (or (:sensitive? preflight)

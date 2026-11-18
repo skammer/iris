@@ -6,7 +6,7 @@
    [agent.chat.history :as history]
    [agent.chat.service :as service]
    [agent.chat.util :as chat-util]
-   [agent.persistence.sqlite :as sqlite]))
+   [agent.runtime.compaction :as compaction]))
 
 (defn loop-event-sink
   [system subscribers]
@@ -50,10 +50,7 @@
         (and session-id
              (chat-util/same-event-type? event :message-update)
              (contains? #{:context-compacted "context-compacted"} (:kind payload)))
-        (sqlite/append-entry! (:store system)
-                              session-id
-                              {:type :compaction
-                               :payload (:compaction payload)})
+        (compaction/commit-compaction! (:store system) session-id (:compaction payload))
 
         (chat-util/same-event-type? event :message-end)
         (let [{:keys [role content final? tool-turn? audit?]} payload

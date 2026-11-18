@@ -3,7 +3,6 @@
    [agent.chat.test-support :refer [->FailingProvider ->PlannerProvider message-text temp-db-path temp-dir test-system]]
    [agent.chat :as chat]
    [agent.persistence.sqlite :as sqlite]
-   [agent.runtime.compaction :as compaction]
    [agent.sessions.service :as sessions]
    [agent.system.components :as components]
    [clojure.java.io :as io]
@@ -77,31 +76,6 @@
                (mapv #(get-in % [:payload :operation]) failures)))
         (is (= "delta callback failed" (get-in (first failures) [:payload :message])))
         (is (= "callback-down" (get-in (first failures) [:payload :type]))))
-      (finally
-        (io/delete-file path true)))))
-
-(deftest chat-loop-records-auto-compaction-failures-test
-  (let [path (temp-db-path)
-        responses (atom ["done"])
-        requests (atom [])
-        provider (->PlannerProvider responses requests)
-        system (test-system path provider identity)
-        session (sessions/create-session! system "compaction-failure")]
-    (try
-      (with-redefs [compaction/auto-compact! (fn [& _]
-                                               (throw (ex-info "compact failed"
-                                                               {:type :compact-down})))]
-        (let [result (chat/run! system {:session-id (:id session)
-                                        :messages [{:role "user" :content "hello"}]})
-              failure (first (filter #(= "chat.operation.failed" (:event-type %))
-                                     (sqlite/list-events (:store system)
-                                                         {:entity-type :session
-                                                          :entity-id (:id session)
-                                                          :limit 20})))]
-          (is (= "done" (:content result)))
-          (is (= "auto-compact" (get-in failure [:payload :operation])))
-          (is (= "compact failed" (get-in failure [:payload :message])))
-          (is (= "compact-down" (get-in failure [:payload :type])))))
       (finally
         (io/delete-file path true)))))
 

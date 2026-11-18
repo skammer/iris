@@ -488,6 +488,8 @@
 
                            (:reason approval-decision)
                            (assoc :approval-reason (:reason approval-decision)))]
+           (when-let [record! (:record-tool-intent! context**)]
+             (record! tool-description (effect-input validated-input)))
            (let [run-hook (fn [details]
                             (when-let [postprocess (:after-execute registry)]
                               (try

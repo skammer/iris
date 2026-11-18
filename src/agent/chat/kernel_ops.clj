@@ -4,6 +4,7 @@
   (:require
    [agent.chat.util :as util]
    [agent.kernel.ops :as kernel-ops]
+   [agent.persistence.sqlite.effects :as effects]
    [agent.runtime.calls :as runtime-calls]
    [agent.runtime.tools :as runtime-tools]
    [agent.tools.common.tool-results :as tool-results]
@@ -18,6 +19,9 @@
          {:user (or session-id "chat")
           :session-id session-id
           :request-id request-id
+          :request-attempt-id (:request-attempt-id extra-context)
+          :delegated? (true? (:delegated? extra-context))
+          :permission-profile (or (:permission-profile extra-context) :chat)
           :workspace-root (:workspace-root extra-context)
           :working-dir (:working-dir extra-context)
           :permissions (or (:permissions extra-context)
@@ -64,13 +68,17 @@
                                                            extra-context (merge context (or (:context call) {})))]
                            (enforce-action! tool-name* input context*)
                            (assoc call :context context*)))
-                       calls)]
-      (let [data-dir (get-in system [:config :iris :data-dir])]
-        (runtime-tools/execute-batch! (:tool-registry system)
+                       calls)
+          data-dir (get-in system [:config :iris :data-dir])]
+      (runtime-tools/execute-batch! (:tool-registry system)
                                       calls*
                                       {}
-                                      (cond-> (select-keys opts [:mode :tool-execution-modes :max-parallelism
-                                                                 :cancellation-token :event-sink :cancelled?])
+                                      (cond-> (assoc (select-keys opts [:mode :tool-execution-modes :max-parallelism
+                                                                        :cancellation-token :event-sink :cancelled?])
+                                                     :settle-cancelled? true)
+                                        (and (:store system) session-id)
+                                        (assoc :record-tool-intent! (partial effects/start! (:store system))
+                                               :settle-tool-intent! (partial effects/settle! (:store system)))
                                         (and data-dir session-id)
                                         (assoc :save-tool-output! (fn [_ write!] (tool-results/save! data-dir session-id write!))
-                                               :preserve-result! (fn [_ receipt] (tool-results/preserve! data-dir session-id receipt)))))))))
+                                               :preserve-result! (fn [_ receipt] (tool-results/preserve! data-dir session-id receipt))))))))

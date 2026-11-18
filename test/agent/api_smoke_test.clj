@@ -148,7 +148,7 @@
       (doseq [path ["/overview" "/chat" "/tools" "/memory" "/magi" "/cron" "/logs"]]
         (let [{:keys [status body]} (helpers/http-get (str base-url path))]
           (is (= 200 status) path)
-          (is (str/includes? body "datastar.js") path))))))
+          (is (str/includes? body "/public/web-components.js") path))))))
 
 (deftest ui-events-page-smoke
   (with-server nil

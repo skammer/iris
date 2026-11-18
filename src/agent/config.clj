@@ -477,35 +477,35 @@
 
 (defn- load-context-files
   [global-dir local-dir]
-  (let [local-exists? (.exists local-dir)]
-    (into {}
-          (map (fn [name]
-                 (let [global-content (read-context-file (io/file global-dir name) name true)
-                       local-content (when local-exists?
-                                       (read-context-file (io/file local-dir name) name false))]
-                   [name (str global-content local-content)])))
-          markdown-file-names)))
+  (let [sections (into []
+                       (mapcat (fn [name]
+                                 (keep (fn [[scope dir required?]]
+                                         (when-let [content (read-context-file (io/file dir name) name required?)]
+                                           {:scope scope :name name :content content}))
+                                       [[:global global-dir true] [:local local-dir false]])))
+                       markdown-file-names)
+        contexts (reduce (fn [out {:keys [name content]}]
+                           (update out name str content))
+                         {} sections)]
+    {:contexts contexts
+     :context-sections sections
+     :context (str/join "\n" (map contexts markdown-file-names))}))
 
 (defn- iris-runtime-config
   [global-dir local-dir contexts]
-  {:iris {:config-dir (.getPath global-dir)
-          :local-config-dir (.getPath local-dir)
-          :data-dir (.getPath (data-dir global-dir))
-          :context-files markdown-file-names
-          :contexts contexts
-          :context (str/join "\n" (map contexts markdown-file-names))}})
+  {:iris (merge contexts
+                {:config-dir (.getPath global-dir)
+                 :local-config-dir (.getPath local-dir)
+                 :data-dir (.getPath (data-dir global-dir))
+                 :context-files markdown-file-names})})
 
 (defn refresh-contexts
   "Reload Markdown context files into an already loaded runtime config."
   [cfg]
   (let [global-dir (io/file (get-in cfg [:iris :config-dir]))
-        local-dir (io/file (get-in cfg [:iris :local-config-dir]))
-        contexts (load-context-files global-dir local-dir)]
-    (-> cfg
-        (assoc-in [:iris :contexts] contexts)
-        (assoc-in [:iris :context-files] markdown-file-names)
-        (assoc-in [:iris :context]
-                  (str/join "\n" (map contexts markdown-file-names))))))
+        local-dir (io/file (get-in cfg [:iris :local-config-dir]))]
+    (update cfg :iris merge (load-context-files global-dir local-dir)
+            {:context-files markdown-file-names})))
 
 (defn- finalize-data-paths
   [cfg global-dir]

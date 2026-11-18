@@ -10,6 +10,7 @@
    [agent.llm.messages :as llm-messages]
    [agent.memory.core :as memory]
    [agent.persistence.sqlite :as sqlite]
+   [agent.runtime.approval-wait :as approval-wait]
    [agent.runtime.compaction :as compaction]
    [agent.runtime.messages :as runtime-messages]
    [agent.sessions.service :as sessions]
@@ -244,6 +245,9 @@
         (is (= "shell" (:tool-name approval)))
         (is (= (:id session) (:requested-by approval)))
         (is (= "Agent requested shell" (:reason approval)))
+        (is (= {:phase :waiting :session-id (:id session) :request-id (:request-id result) :step 0}
+               (select-keys (approval-wait/public-state (:store system) (:id approval))
+                            [:phase :session-id :request-id :step])))
         ;; default TTL is [:tools :approvals :ttl-seconds] = 900
         (is (<= 895 ttl-seconds 960))
         (is (str/starts-with? (:content (last messages))
@@ -321,10 +325,9 @@
         (is (= "IRIS CONTEXT" (message-text (nth planner-messages 1))))
         (is (str/includes? (message-text (nth planner-messages 2)) "## Coding Mode"))
         (is (str/includes? (message-text (nth planner-messages 3)) "Use review checklist."))
-        (is (str/starts-with? (message-text (nth planner-messages 4))
-                              "Relevant memory JSON: "))
-        (is (= "user" (:role (nth planner-messages 5))))
-        (is (= "please /review this" (message-text (nth planner-messages 5)))))
+        (is (not-any? #(str/starts-with? (message-text %) "Relevant memory JSON: ") planner-messages))
+        (is (= "user" (:role (last planner-messages))))
+        (is (= "please /review this" (message-text (last planner-messages)))))
       (finally
         (sqlite/close-store! (:store system))
         (io/delete-file (io/file skill-dir "SKILL.md") true)
@@ -332,7 +335,7 @@
         (.delete root)
         (io/delete-file path true)))))
 
-(deftest run-turn-triggers-auto-compaction-for-session-test
+(deftest run-turn-uses-only-request-context-compaction-test
   (let [path (harness/temp-db-path)
         responses (atom ["done"])
         requests (atom [])
@@ -346,11 +349,8 @@
                                                nil)]
         (turn/run-turn! system {:session-id (:id session)
                                 :messages [{:role "user" :content "hello"}]}))
-      (is (= 1 (count @calls)))
-      (let [[store session-id chat-cfg] (first @calls)]
-        (is (identical? (:store system) store))
-        (is (= (:id session) session-id))
-        (is (= (get-in system [:config :chat]) chat-cfg)))
+      (is (empty? @calls))
+      (is (= "hello" (-> @requests first :request :messages last message-text)))
       (finally
         (io/delete-file path true)))))
 
@@ -587,4 +587,61 @@
         (is (= runtime-messages/max-steps-content (:content (last messages))))
         (is (= "assistant" (:role (last messages)))))
       (finally
+        (io/delete-file path true)))))
+
+(defn- offered-tool-names [request]
+  (into #{} (map #(get-in % [:function :name])) (:tools request)))
+
+(deftest adopted-read-only-bundle-and-foreground-child-test
+  (let [path (harness/temp-db-path)
+        root (temp-dir)
+        parent-call (tool-call-response "subagent" {:task "Inspect the source." :bundle "read-only"})
+        requests (atom [])
+        provider (chat-test/->PlannerProvider (atom [parent-call "Child evidence." "Parent result."]) requests)
+        system (test-system path provider
+                            #(-> %
+                                 no-extractor
+                                 (assoc-in [:tools :permissions :chat] [:filesystem-read :agent-delegate])))
+        session (sessions/create-session! system "Parent")]
+    (try
+      (let [result (turn/run-turn! system
+                                  {:session-id (:id session)
+                                   :messages [{:role "user" :content "Delegate source review."}]
+                                   :tool-bundle :read-only
+                                   :chat-profile {:subagents? true}
+                                   :context {:workspace-root (.getPath root)}})
+            planners (map :request (invoke-requests @requests))
+            child (some #(when (= :subagent (keyword (get-in % [:metadata :session-role]))) %)
+                        (sqlite/list-sessions (:store system)))]
+        (is (= "Parent result." (:content result)))
+        (is (contains? (offered-tool-names (first planners)) "subagent"))
+        (is (= #{"find" "grep" "ls" "read"}
+               (disj (offered-tool-names (second planners)) "tool_result_read")))
+        (is (= (:id session) (get-in child [:metadata :parent-session-id])))
+        (is (= ["Inspect the source." "Child evidence."]
+               (mapv :content (sqlite/list-messages (:store system) (:id child))))))
+      (finally
+        (sqlite/close-store! (:store system))
+        (io/delete-file root true)
+        (io/delete-file path true)))))
+
+(deftest search-activates-an-authorized-tool-for-the-following-request
+  (let [path (harness/temp-db-path)
+        requests (atom [])
+        provider (chat-test/->PlannerProvider
+                  (atom [(tool-call-response "tool_search" {:query "fs_list" :limit 1}) "Done."])
+                  requests)
+        system (test-system path provider no-extractor)
+        session (sessions/create-session! system "Discovery")]
+    (try
+      (let [result (turn/run-turn! system {:session-id (:id session)
+                                           :messages [{:role "user" :content "Find a directory tool."}]
+                                           :chat-profile {:tool-discovery? true :core-tools []}})
+            planners (map :request (invoke-requests @requests))]
+        (is (= "Done." (:content result)))
+        (is (contains? (offered-tool-names (first planners)) "tool_search"))
+        (is (not (contains? (offered-tool-names (first planners)) "fs_list")))
+        (is (contains? (offered-tool-names (second planners)) "fs_list")))
+      (finally
+        (sqlite/close-store! (:store system))
         (io/delete-file path true)))))

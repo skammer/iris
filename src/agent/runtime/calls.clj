@@ -4,7 +4,7 @@
    [cheshire.core :as json]))
 
 (def fs-mutation-tools
-  #{:fs_write :fs_create :fs_replace :fs_delete :fs_mkdir})
+  #{:fs_write :fs_create :fs_replace :fs_delete :fs_mkdir :edit :write})
 
 (defn tool-name-of
   "Tool name of a call/receipt map, as a keyword."
@@ -32,3 +32,11 @@
                malformed))
            arguments))
        {})))
+
+
+(defn complete-arguments? [call]
+  (let [raw (or (get-in call [:function :arguments]) (:arguments call) (:input call) (:args call))]
+    (or (map? raw)
+        (and (string? raw)
+             (try (map? (json/parse-string raw true))
+                  (catch Exception _ false))))))

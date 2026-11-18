@@ -1,6 +1,7 @@
 (ns agent.runtime.loop-test
   (:require
    [agent.kernel.schema :as kernel-schema]
+   [agent.llm.messages :as llm-messages]
    [agent.runtime.loop :as runtime-loop]
    [agent.runtime.messages :as runtime-messages]
    [cheshire.core :as json]
@@ -322,6 +323,67 @@
     (is (some #(= :context-budget (get-in % [:payload :kind])) @events))
     (is (some #(= :context-warning (get-in % [:payload :kind])) @events))
     (is (some #(= :context-compacted (get-in % [:payload :kind])) @events))))
+
+(deftest steering-arriving-during-projection-is-included-before-generation
+  (let [pending (atom [])
+        projections (atom [])
+        calls (atom [])
+        {:keys [result]}
+        (run-loop {:take-steering! #(first (reset-vals! pending []))
+                   :context-pack-fn (fn [{:keys [messages]}]
+                                      (when (empty? @projections)
+                                        (reset! pending [{:role "user" :content "Use the second approach"}]))
+                                      (swap! projections conj messages)
+                                      {:messages messages})
+                   :planner-fn (fn [_ {:keys [messages]}]
+                                 (swap! calls conj (mapv llm-messages/content-text messages))
+                                 (complete-step "done"))})]
+    (is (= :completed (:stop-reason result)))
+    (is (= 2 (count @projections)))
+    (is (= [["hi" "Use the second approach"]] @calls))))
+
+(deftest provider-context-overflow-retries-after-measurable-shrink-only
+  (doseq [[shrinks? expected] [[true :completed] [false :context-overflow]]]
+    (let [attempts (atom 0)
+          packs (atom [])
+          {:keys [result]}
+          (run-loop {:context-pack-fn (fn [{:keys [overflow-retry? messages]}]
+                                       (swap! packs conj (boolean overflow-retry?))
+                                       {:messages messages
+                                        :tokens-after (if (and overflow-retry? shrinks?) 70 100)})
+                     :planner-fn (fn [_ _]
+                                   (if (= 1 (swap! attempts inc))
+                                     (throw (ex-info "provider limit" {:type :context-overflow}))
+                                     (complete-step "done")))})]
+      (is (= [false true] @packs))
+      (is (= (if shrinks? 2 1) @attempts))
+      (is (= expected (:stop-reason result))))))
+
+(deftest thinking-delta-prevents-fallback-but-does-not-suppress-the-final-content
+  (let [fallbacks (atom 0)
+        options {:stream? true
+                 :fallback-fn (fn [_] (swap! fallbacks inc) {:content "fallback"})}
+        plan (fn [f]
+               (assoc options :planner-fn (fn [_ {:keys [on-thinking-delta]}]
+                                            (on-thinking-delta "considering")
+                                            (f))))]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"request failed"
+                          (run-loop (plan #(throw (ex-info "request failed" {}))))))
+    (is (zero? @fallbacks))
+    (let [{:keys [events result]} (run-loop (plan #(complete-step "done")))]
+      (is (= :completed (:stop-reason result)))
+      (is (some #(= "done" (get-in % [:payload :delta])) @events)))))
+
+(deftest length-stop-never-executes-a-partial-argument-document
+  (let [executed? (atom false)
+        {:keys [result]}
+        (run-loop {:planner-fn (fn [_ _]
+                                 (-> (tool-step "call_1" :fs_write {:path "x" :content "changed"})
+                                     (assoc-in [:llm-response :stop-reason] "length")
+                                     (assoc-in [:llm-response :tool-calls 0 :function :arguments] "{\"path\":\"x\"")))
+                   :execute-step-fn (fn [_] (reset! executed? true))})]
+    (is (= :max-tokens (:stop-reason result)))
+    (is (false? @executed?))))
 
 (deftest context-pack-output-becomes-next-step-history-test
   (let [calls (atom 0)

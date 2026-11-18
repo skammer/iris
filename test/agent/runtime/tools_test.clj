@@ -330,3 +330,51 @@
     (is (= :ok (:status receipt)))
     (is (= {:value 2} (:result receipt)))
     (is (= :after-tool-call-failed (get-in receipt [:diagnostics 0 :code])))))
+
+(deftest tool-intent-and-outcome-commit-once-even-if-publication-fails
+  (let [order (atom [])
+        reg (registry (test-tool :write (fn [_ _] (swap! order conj :effect) "saved") :operation :act))]
+    (is (thrown-with-msg?
+         clojure.lang.ExceptionInfo #"observer failure"
+         (runtime-tools/execute-batch!
+          reg [{:tool-name :write :input {:value 1} :id "test-write"}]
+          {:permissions #{:write} :tool-step 0}
+          {:record-tool-intent! (fn [_ _ _] (swap! order conj :intent))
+           :preserve-result! (fn [_ receipt] (swap! order conj :artifact) (assoc receipt :output-ref "test-artifact"))
+           :settle-tool-intent! (fn [_ _ receipt]
+                                  (is (= [:ok "test-artifact"] ((juxt :status :output-ref) receipt)))
+                                  (swap! order conj :settled))
+           :event-sink (fn [event]
+                         (when (= :tool-execution-end (:event-type event))
+                           (swap! order conj :publication)
+                           (throw (ex-info "observer failure" {}))))})))
+    (is (= [:intent :effect :artifact :settled :publication] @order))))
+
+(deftest parallel-stop-keeps-settled-sibling-and-one-terminal-event-per-call
+  (let [completed (promise)
+        slow-started (promise)
+        release (promise)
+        cancelled (atom false)
+        events (atom [])
+        reg (registry (safe-read-tool :slow (fn [_ _] (deliver slow-started true) @release))
+                      (safe-read-tool :fast (constantly "ready")))
+        run (future
+              (runtime-tools/execute-batch!
+               reg [{:tool-name :slow :input {:value 1}}
+                    {:tool-name :fast :input {:value 2}}]
+               {:permissions #{:slow :fast}}
+               {:cancellation-token cancelled :settle-cancelled? true
+                :event-sink (fn [event]
+                              (when (= :tool-execution-end (:event-type event))
+                                (swap! events conj (get-in event [:payload :tool-name]))
+                                (when (= "fast" (get-in event [:payload :tool-name]))
+                                  (deliver completed true))))}))]
+    (try
+      (is (true? (deref slow-started 2000 nil)))
+      (is (true? (deref completed 2000 nil)))
+      (reset! cancelled true)
+      (let [results (:results (deref run 7000 nil))]
+        (is (= [:error :ok] (mapv :status results)))
+        (is (= :chat-cancelled (:error-type (first results))))
+        (is (= {"slow" 1 "fast" 1} (frequencies @events))))
+      (finally (deliver release "released")))))

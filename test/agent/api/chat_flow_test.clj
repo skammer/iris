@@ -32,7 +32,10 @@
         (is (str/includes? (:body streamed) "test-response"))
         (is (= ["persist once" "test-response"] (mapv :content (:data history))))
         (is (= "completed" (get-in status [:data :phase])))
-        (is (vector? (:invocations status)))
+        (let [model-phase (some #(when (= "model" (:phase %)) %) (:invocations status))]
+          (is (= "chat" (get-in model-phase [:contract :permission-profile])))
+          (is (seq (get-in model-phase [:contract :tools])))
+          (is (re-matches #"[0-9a-f]{64}" (or (get-in model-phase [:contract :prompt-revision]) ""))))
         (is (= [] (:approval-waits status)))
         (is (= 404 (:status (http-get (str base-url "/v1/sessions/" other-id "/requests/"
                                            (get-in status [:data :request-id]))))))
