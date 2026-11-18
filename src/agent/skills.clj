@@ -72,10 +72,12 @@
   (boolean (and (string? value)
                 (re-matches #"[A-Za-z0-9][A-Za-z0-9_-]*" value))))
 
-(defn- load-skill-file [skill-dir source]
-  (let [skill-file (io/file skill-dir "SKILL.md")]
-    (when (.isFile skill-file)
-      (let [content (slurp skill-file)
+(declare content-revision)
+
+(defn- load-source [skill-file source]
+  (let [skill-dir (.getParentFile ^java.io.File skill-file)]
+    (when (and (.isFile skill-file) (not (Files/isSymbolicLink (.toPath skill-file))))
+      (let [content (slurp skill-file :encoding "UTF-8")
             [frontmatter body] (parse-frontmatter* content)
             frontmatter (or frontmatter {})
             name (or (:name frontmatter) (.getName skill-dir))
@@ -87,16 +89,22 @@
           {:name name
            :description description
            :body body
+           :revision (content-revision content)
+           :manual-only? (= "true" (some-> (:disable-model-invocation frontmatter) str/lower-case))
            :path (.getAbsolutePath skill-file)
            :base-dir (.getAbsolutePath skill-dir)
            :source source})))))
 
+(defn- load-skill-file [skill-dir source]
+  (load-source (io/file skill-dir "SKILL.md") source))
+
 (defn load-skills-from-dir
   [dir source]
-  (if-let [root (existing-dir dir)]
+  (if-let [root (some-> (existing-dir dir) .getCanonicalFile)]
     (let [direct (load-skill-file root source)
           children (->> (.listFiles root)
-                        (filter #(.isDirectory %))
+                        (filter #(and (.isDirectory %)
+                                      (not (Files/isSymbolicLink (.toPath %)))))
                         (map #(load-skill-file % source))
                         (remove nil?))]
       (->> (cond-> children direct (conj direct))
@@ -104,31 +112,35 @@
            vec))
     []))
 
+(defn- file-stamp [^java.io.File file]
+  (when (.isFile file)
+    [(.getAbsolutePath file) (.lastModified file) (.length file)
+     (try (Files/getAttribute (.toPath file) "unix:ctime" (make-array java.nio.file.LinkOption 0))
+          (catch UnsupportedOperationException _ nil)
+          (catch java.io.IOException _ nil))]))
+
 (defn- dir-fingerprint
-  "Cheap staleness stamp for one skills dir: the set of [SKILL.md path,
-  lastModified] pairs found by a shallow listing. Covers existence (new or
-  deleted skill dirs change the set) and edits (mtime changes); never reads
-  file contents."
+  "Cheap staleness stamp. Track ctime on platforms that expose it."
   [dir]
   (if-let [root (existing-dir dir)]
     (let [root-skill (io/file root "SKILL.md")]
       (->> (cond-> (vec (.listFiles root))
              (.isFile root-skill) (conj root))
            (filter #(.isDirectory %))
-           (keep (fn [skill-dir]
-                   (let [skill-file (io/file skill-dir "SKILL.md")]
-                     (when (.isFile skill-file)
-                       [(.getAbsolutePath skill-file) (.lastModified skill-file)]))))
+           (keep #(file-stamp (io/file % "SKILL.md")))
            set))
     #{}))
 
 (defn- registry-fingerprint [registry]
-  (mapv dir-fingerprint (:dirs registry)))
+  [(mapv dir-fingerprint (:dirs registry))
+   (mapv #(file-stamp (io/file (:skill-path %))) (:bundle-sources registry))])
 
 (defn create-registry
-  [{:keys [dirs bundle-dirs]
+  [{:keys [dirs bundle-dirs bundle-sources write-dir]
     :or {dirs ["skills"]}}]
-  {:dirs (vec (concat dirs bundle-dirs))
+  {:dirs (vec (distinct (concat dirs (when write-dir [write-dir]) bundle-dirs)))
+   :bundle-sources (vec bundle-sources)
+   :write-dir (or write-dir (last dirs))
    ;; Registry-scoped scan cache: {:fingerprint <registry-fingerprint>
    ;;                              :skills <list-skills result>}.
    :cache (atom nil)})
@@ -153,80 +165,73 @@
                        :description-present? (not (str/blank? description))})))
     {:name name :description description :body body}))
 
+(def ^:private skill-write-lock (Object.))
+
+(defn- publish! [^java.io.File path content new?]
+  (let [target (.toPath path)
+        parent (.getParent target)
+        attrs (make-array java.nio.file.attribute.FileAttribute 0)]
+    (Files/createDirectories parent attrs)
+    (let [temp (Files/createTempFile parent ".skill-" ".md" attrs)]
+      (try
+        (spit (.toFile temp) content :encoding "UTF-8")
+        (if new?
+          (Files/createLink target temp)
+          (Files/move temp target
+                      (into-array java.nio.file.CopyOption
+                                  [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING])))
+        (finally (Files/deleteIfExists temp))))))
+
 (defn install-proposed-skill!
-  "Validate and atomically activate one reviewed SKILL.md draft. Never overwrites."
+  "Publish a reviewed skill atomically in the writable filesystem root."
   [registry content]
-  (let [{:keys [name]} (validate-proposed-skill! content)
-        root (some-> (:dirs registry) last io/file)]
-    (when-not root
-      (throw (ex-info "Invalid proposed SKILL.md"
-                      {:type :invalid-skill-proposal
-                       :name name
-                       :description-present? true})))
-    (when (some #(= name (:name %)) (list-skills registry))
-      (throw (ex-info "Skill already exists; propose an update instead"
-                      {:type :skill-exists :name name})))
-    (let [dir (io/file root name)
-          file (io/file dir "SKILL.md")]
-      (when (.exists file)
-        (throw (ex-info "Skill target already exists"
-                        {:type :skill-exists :name name :path (.getAbsolutePath file)})))
-      (.mkdirs dir)
-      (spit file content)
-      (if-let [loaded (load-skill-file dir :filesystem)]
-        (do
-          (some-> (:cache registry) (reset! nil))
-          loaded)
-        (do
-          (io/delete-file file true)
-          (throw (ex-info "Proposed skill failed registry validation"
-                          {:type :invalid-skill-proposal :name name})))))))
+  (locking skill-write-lock
+    (let [{:keys [name]} (validate-proposed-skill! content)
+          root (some-> (:write-dir registry) io/file .getCanonicalFile)]
+      (when-not root
+        (throw (ex-info "No writable skill directory" {:type :invalid-skill-proposal :name name})))
+      (when (get (skill-map registry) name)
+        (throw (ex-info "Skill already exists; propose an update instead" {:type :skill-exists :name name})))
+      (let [dir (io/file root name)
+            file (io/file dir "SKILL.md")]
+        (when (or (Files/isSymbolicLink (.toPath dir))
+                  (Files/isSymbolicLink (.toPath file)))
+          (throw (ex-info "Skill target must not be a symbolic link" {:type :invalid-skill-proposal :name name})))
+        (try
+          (publish! file content true)
+          (catch java.nio.file.FileAlreadyExistsException _
+            (throw (ex-info "Skill target already exists" {:type :skill-exists :name name}))))
+        (some-> (:cache registry) (reset! nil))
+        (load-source file :filesystem)))))
 
 (defn update-proposed-skill!
-  "Atomically replace one existing skill after explicit proposal approval."
-  [registry skill-name expected-revision content]
-  (let [{proposed-name :name} (validate-proposed-skill! content)
-        skill (get (skill-map registry) skill-name)]
-    (when-not skill
-      (throw (ex-info "Skill not found" {:type :not-found :skill-name skill-name})))
-    (when-not (= skill-name proposed-name)
-      (throw (ex-info "Skill update cannot rename a skill"
-                      {:type :skill-rename-not-supported
-                       :skill-name skill-name
-                       :proposed-name proposed-name})))
-    (let [path (io/file (:path skill))
-          before (slurp path)
-          actual-revision (content-revision before)]
-      (when-not (= expected-revision actual-revision)
-        (throw (ex-info "Skill changed after proposal creation"
-                        {:type :stale-skill-revision
-                         :skill-name skill-name
-                         :expected-revision expected-revision
-                         :actual-revision actual-revision})))
-      (let [temp (Files/createTempFile (.toPath (.getParentFile path))
-                                       ".skill-update-"
-                                       ".md"
-                                       (make-array java.nio.file.attribute.FileAttribute 0))]
-        (try
-          (spit (.toFile temp) content)
-          (Files/move temp
-                      (.toPath path)
-                      (into-array java.nio.file.CopyOption
-                                  [StandardCopyOption/ATOMIC_MOVE
-                                   StandardCopyOption/REPLACE_EXISTING]))
-          (some-> (:cache registry) (reset! nil))
-          (let [updated (get (skill-map registry) skill-name)]
-            (when-not updated
-              (throw (ex-info "Updated skill failed registry validation"
-                              {:type :invalid-skill-proposal :skill-name skill-name})))
-            updated)
-          (catch Exception e
-            (when (.exists path)
-              (spit path before)
-              (some-> (:cache registry) (reset! nil)))
-            (throw e))
-          (finally
-            (Files/deleteIfExists temp)))))))
+  "Atomically replace one reviewed filesystem skill at the recorded revision."
+  ([registry skill-name expected-revision content]
+   (update-proposed-skill! registry skill-name nil expected-revision content))
+  ([registry skill-name expected-path expected-revision content]
+   (locking skill-write-lock
+     (let [{proposed-name :name} (validate-proposed-skill! content)
+           skill (get (skill-map registry) skill-name)]
+       (when-not skill
+         (throw (ex-info "Skill not found" {:type :not-found :skill-name skill-name})))
+       (when-not (= skill-name proposed-name)
+         (throw (ex-info "Skill update cannot rename a skill"
+                         {:type :skill-rename-not-supported :skill-name skill-name :proposed-name proposed-name})))
+       (let [file (io/file (:path skill))
+             canonical (.getCanonicalPath file)
+             actual (content-revision (slurp file :encoding "UTF-8"))]
+         (when (or (not= :filesystem (:source skill))
+                   (not= canonical (.getAbsolutePath file))
+                   (and expected-path (not= canonical (.getCanonicalPath (io/file expected-path)))))
+           (throw (ex-info "Skill source changed after proposal creation"
+                           {:type :stale-skill-source :skill-name skill-name})))
+         (when-not (= expected-revision actual)
+           (throw (ex-info "Skill changed after proposal creation"
+                           {:type :stale-skill-revision :skill-name skill-name
+                            :expected-revision expected-revision :actual-revision actual})))
+         (publish! file content false)
+         (some-> (:cache registry) (reset! nil))
+         (load-source file :filesystem))))))
 
 (defn uninstall-proposed-skill! [registry path]
   (let [file (io/file path)
@@ -237,8 +242,11 @@
     (some-> (:cache registry) (reset! nil))))
 
 (defn- scan-skills [registry]
-  (->> (:dirs registry)
-       (mapcat #(load-skills-from-dir % :filesystem))
+  (->> (concat (mapcat #(load-skills-from-dir % :filesystem) (:dirs registry))
+               (keep (fn [{:keys [skill-path id version]}]
+                       (when-let [skill (load-source (io/file skill-path) :bundle)]
+                         (assoc skill :bundle-id id :bundle-version version)))
+                     (:bundle-sources registry)))
        (sort-by :name)
        vec))
 
@@ -271,13 +279,21 @@
   [registry]
   (->> (list-skills registry)
        dedupe-by-name
-       (mapv #(select-keys % [:name :description :path :base-dir :source]))))
+       (mapv #(select-keys % [:name :description :path :base-dir :source :revision :manual-only?]))))
 
 (defn skill-map
   [registry]
   (into {}
         (map (juxt :name identity))
         (dedupe-by-name (list-skills registry))))
+
+(defn model-catalog [registry]
+  (filterv (complement :manual-only?) (skill-catalog registry)))
+
+(defn read-skill [registry name]
+  (when-let [{:keys [path source]} (get (skill-map registry) name)]
+    (let [fresh (load-source (io/file path) source)]
+      (when (= name (:name fresh)) fresh))))
 
 (defn filter-catalog
   [catalog prefix]
@@ -308,7 +324,7 @@
     (paginate filtered {:page page :page-size page-size})))
 
 (def ^:private slash-token-re
-  #"(^|[\t ])\/([A-Za-z0-9][A-Za-z0-9_-]*)")
+  #"(^|[\t ])\/([A-Za-z0-9][A-Za-z0-9_-]*)(?=$|[\t ,:;!?)]|\.(?=$|\s))")
 
 (def ^:private skill-link-re
   #"\[\/([A-Za-z0-9][A-Za-z0-9_-]*)\]\((?:iris|coddy)-skill:([A-Za-z0-9][A-Za-z0-9_-]*)\)")
@@ -335,7 +351,8 @@
             (recur (rest lines) in-fence? acc)
 
             :else
-            (let [acc* (reduce (fn [acc [_ label href]]
+            (let [line (str/replace line #"`+[^`]*`+" " ")
+                  acc* (reduce (fn [acc [_ label href]]
                                  (if (= label href) (add! acc label) acc))
                                acc
                                (re-seq skill-link-re line))
@@ -349,8 +366,7 @@
 
 (defn invoked-skills
   [registry text]
-  (let [by-name (skill-map registry)]
-    (vec (keep by-name (parse-invoked-skill-names text)))))
+  (into [] (keep #(read-skill registry %)) (parse-invoked-skill-names text)))
 
 (defn invoked-skills-section
   [registry text]
@@ -358,8 +374,9 @@
     (when (seq skills)
       (str "## User-invoked slash skill instructions\n\n"
            (str/join "\n\n"
-                     (map (fn [{:keys [name body]}]
-                            (str "### /" name "\n\n" (str/trim body)))
+                     (map (fn [{:keys [name body base-dir revision]}]
+                            (str "### /" name "\nRevision: " revision
+                                 "\nBase directory: " base-dir "\n\n" (str/trim body)))
                           skills))))))
 
 (defn registry-health

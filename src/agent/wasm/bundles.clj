@@ -219,6 +219,11 @@
            (sort-by (juxt :id :version :root))
            vec))))
 
+(defn bundle-skill-sources [cfg]
+  (into [] (comp (filter :skill-path)
+                 (map #(select-keys % [:id :version :skill-path])))
+        (discover-bundles cfg)))
+
 (defn bundle-skill-dirs
   [cfg]
   (->> (discover-bundles cfg)

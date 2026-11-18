@@ -189,3 +189,23 @@
     (is (str/includes? section "scripts/extract.py"))
     (is (.isFile (io/file "skills/tavily-search/scripts/search.py")))
     (is (.isFile (io/file "skills/tavily-search/scripts/extract.py")))))
+
+(deftest slash-parser-ignores-inline-code-and-path-prefixes
+  (is (= ["plan"]
+         (skills/parse-invoked-skill-names
+          "Open /review/docs.md. Ignore `example /debug`. Then /plan."))))
+
+(deftest exact-bundle-skill-source
+  (let [root (temp-dir)
+        nested (io/file root "deep" "docs" "guide.md")
+        sibling (spit-skill root "hidden" "Undeclared")
+        registry (skills/create-registry {:dirs []
+                                          :bundle-sources [{:id "example" :version "1" :skill-path (.getPath nested)}]})]
+    (try
+      (io/make-parents nested)
+      (spit nested "---\nname: guide\ndescription: Exact file\n---\nRead this.")
+      (is (= ["guide"] (mapv :name (skills/skill-catalog registry))))
+      (is (= :bundle (:source (skills/read-skill registry "guide"))))
+      (finally
+        (delete-skill-dir sibling)
+        (doseq [file (reverse (file-seq root))] (io/delete-file file true))))))

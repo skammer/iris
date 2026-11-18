@@ -22,21 +22,22 @@
      :category :system
      :input-schema [:map {:closed true}
                     [:prefix {:optional true} [:maybe :string]]
-                    [:limit {:optional true} [:maybe [:int {:min 1}]]]]
+                    [:limit {:optional true} [:maybe [:int {:min 1}]]]
+                    [:offset {:optional true} [:int {:min 0}]]]
      :operation :read
      :routing-categories #{:read :search :plan :write :run}
      :parallel-safe? true
      :source :builtin)
     :execute-fn
-    (fn [{:keys [prefix limit]} _context]
+    (fn [{:keys [prefix limit offset] :or {offset 0}} _context]
       (let [limit* (normalized-limit limit)
-            catalog (skills/filter-catalog
-                     (skills/skill-catalog skills-registry)
-                     prefix)
-            items (subvec (vec catalog) 0 (min limit* (count catalog)))]
-        {:skills (mapv public-skill items)
-         :count (count items)
-         :truncated? (> (count catalog) limit*)}))
+            catalog (skills/filter-catalog (skills/model-catalog skills-registry) prefix)
+            start (min offset (count catalog))
+            end (min (+ start limit*) (count catalog))]
+        {:skills (mapv public-skill (subvec catalog start end))
+         :count (- end start)
+         :truncated? (< end (count catalog))
+         :next_offset (when (< end (count catalog)) end)}))
     :health-fn
     (fn []
       {:healthy true
@@ -57,16 +58,14 @@
      :source :builtin)
     :execute-fn
     (fn [{skill-name :name} _context]
-      (if-let [{:keys [name description body path]}
-               (get (skills/skill-map skills-registry) skill-name)]
-        (str "# Skill /" name "\n\n"
-             "Revision: " (skills/content-revision (slurp path)) "\n\n"
-             description "\n\n"
-             body)
-        (throw (tools/validation-error
-                "skill not found"
-                {:name skill-name
-                 :available (mapv :name (skills/skill-catalog skills-registry))}))))
+      (let [{:keys [name description body revision base-dir manual-only?]}
+            (skills/read-skill skills-registry skill-name)]
+        (if (and name (not manual-only?))
+          (str "# Skill /" name "\n\n"
+               "Revision: " revision "\n"
+               "Base directory: " base-dir "\n\n"
+               description "\n\n" body)
+          (throw (tools/validation-error "skill not found or requires user activation" {:name skill-name})))))
     :health-fn
     (fn []
       {:healthy true

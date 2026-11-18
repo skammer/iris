@@ -167,6 +167,7 @@
             _ (skills/update-proposed-skill!
                (:skills-registry system)
                (:target-id proposal)
+               (:target-path proposal)
                (:base-revision proposal)
                (:proposed-content proposal))]
         (try
@@ -176,6 +177,7 @@
             (skills/update-proposed-skill!
              (:skills-registry system)
              (:target-id proposal)
+             (:target-path proposal)
              (:proposed-revision proposal)
              before)
             (throw e))))
