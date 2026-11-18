@@ -333,10 +333,8 @@
 
 (deftest tool-intent-and-outcome-commit-once-even-if-publication-fails
   (let [order (atom [])
-        reg (registry (test-tool :write (fn [_ _] (swap! order conj :effect) "saved") :operation :act))]
-    (is (thrown-with-msg?
-         clojure.lang.ExceptionInfo #"observer failure"
-         (runtime-tools/execute-batch!
+        reg (registry (test-tool :write (fn [_ _] (swap! order conj :effect) "saved") :operation :act))
+        batch (runtime-tools/execute-batch!
           reg [{:tool-name :write :input {:value 1} :id "test-write"}]
           {:permissions #{:write} :tool-step 0}
           {:record-tool-intent! (fn [_ _ _] (swap! order conj :intent))
@@ -347,7 +345,11 @@
            :event-sink (fn [event]
                          (when (= :tool-execution-end (:event-type event))
                            (swap! order conj :publication)
-                           (throw (ex-info "observer failure" {}))))})))
+                           (throw (ex-info "observer failure" {}))))})
+        receipt (first (:results batch))]
+    (is (= :ok (:status receipt)))
+    (is (= "test-artifact" (:output-ref receipt)))
+    (is (= :tool-event-publication-failed (get-in receipt [:diagnostics 0 :code])))
     (is (= [:intent :effect :artifact :settled :publication] @order))))
 
 (deftest parallel-stop-keeps-settled-sibling-and-one-terminal-event-per-call

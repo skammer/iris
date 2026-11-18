@@ -234,14 +234,19 @@
                             e)]
                 (assoc (error-result preflight error) :duration-ms (util/duration-ms start)))))
           result (settle-tool! opts context* (:description preflight) @intent? result)
-          publish! #(event! sink
-                            :tool-execution-end
-                            (event-base (assoc result :context context*))
-                            (receipt-payload (assoc result :call (:call preflight)) (name (:status result))))]
+          publish! (fn []
+                     (try
+                       (event! sink :tool-execution-end
+                               (event-base (assoc result :context context*))
+                               (receipt-payload (assoc result :call (:call preflight)) (name (:status result))))
+                       result
+                       (catch Exception e
+                         (when (= :chat-persistence-failed (:type (ex-data e))) (throw e))
+                         (update result :diagnostics (fnil conj [])
+                                 {:code :tool-event-publication-failed :message (.getMessage e)}))))]
       (if-let [complete! (:complete-tool! opts)]
         (complete! result publish!)
-        (publish!))
-      result)))
+        (publish!)))))
 
 (defn- emit-preflight-error! [sink preflight result]
   (event! sink
@@ -316,13 +321,18 @@
         lock (Object.)
         worker-opts (assoc opts
                            :event-sink (fn [event]
-                                         (locking lock
-                                           (when-not @sealed? (util/emit! (:event-sink opts) event))))
+                                         (when-not @sealed? (util/emit! (:event-sink opts) event)))
                            :complete-tool! (fn [result publish!]
-                                             (locking lock
-                                               (when-not @sealed?
-                                                 (swap! completed assoc (:source-index result) result)
-                                                 (publish!)))))]
+                                             (let [idx (:source-index result)
+                                                   track? (locking lock
+                                                            (when-not @sealed?
+                                                              (swap! completed assoc idx result)
+                                                              true))]
+                                               (if track?
+                                                 (let [published (publish!)]
+                                                   (swap! completed assoc idx published)
+                                                   published)
+                                                 result))))]
     (try
       (doseq [preflight ready]
         (cancel/throw-if-cancelled! opts)
