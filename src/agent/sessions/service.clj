@@ -118,12 +118,10 @@
 
 (defn select-leaf!
   [system session-id entry-id {:keys [branch-summary?]}]
-  (let [store (:store system)
-        old-leaf (some-> (sqlite/leaf-entry store session-id) :id)
-        summary (when (and branch-summary? old-leaf entry-id (not= old-leaf entry-id))
-                  (compaction/store-branch-summary! store session-id old-leaf entry-id))]
-    (cond-> {:entry (sqlite/select-leaf! store session-id entry-id)}
-      summary (assoc :branch-summary summary))))
+  (let [store (:store system)]
+    (if branch-summary?
+      (compaction/select-branch-with-summary! store session-id entry-id)
+      {:entry (sqlite/select-leaf! store session-id entry-id)})))
 
 (defn compact!
   [system session-id]

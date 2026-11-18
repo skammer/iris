@@ -340,7 +340,7 @@ order by created_at desc, rowid desc
 limit 1
 
 -- :name get-session-leaf-selection :? :1
-select s.leaf_entry_id
+select s.leaf_entry_id, s.updated_at
 from session_leaf_selection s
 where s.session_id = :session_id
 limit 1

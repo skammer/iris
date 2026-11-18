@@ -1,7 +1,8 @@
 (ns agent.runtime.compaction
-  "Session entry compaction planning and deterministic summary storage."
+  "Plan and commit branch-scoped session compactions."
   (:require
-   [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.sessions.entries :as entries]
+   [agent.runtime.compaction-plan :as plan]
    [agent.runtime.tokens :as tokens]
    [clojure.string :as str]))
 
@@ -11,103 +12,7 @@
    :keep-recent-tokens 2048
    :max-summary-input-tokens 8192})
 
-(defn- entry-tokens [entry]
-  (tokens/estimate (:payload entry)))
-
-(defn- total-tokens [entries]
-  (reduce + 0 (map entry-tokens entries)))
-
-(defn- message-role [entry]
-  (or (get-in entry [:payload :role])
-      (get-in entry [:payload :message :role])))
-
-(defn- tool-result-entry? [entry]
-  (and (= :message (:type entry))
-       (= "tool" (message-role entry))))
-
-(defn- recent-start-index [entries keep-recent-tokens]
-  (loop [idx (dec (count entries))
-         tokens 0]
-    (if (neg? idx)
-      0
-      (let [tokens* (+ tokens (entry-tokens (nth entries idx)))]
-        (if (> tokens* keep-recent-tokens)
-          (inc idx)
-          (recur (dec idx) tokens*))))))
-
-(defn- safe-cut-index [entries thresholds]
-  (let [idx (recent-start-index entries (:keep-recent-tokens thresholds))]
-    (loop [i idx]
-      (cond
-        (>= i (count entries)) (max 0 (dec (count entries)))
-        (tool-result-entry? (nth entries i)) (recur (inc i))
-        :else i))))
-
-(defn- take-summary-input [entries max-tokens]
-  (loop [remaining entries
-         tokens 0
-         acc []]
-    (if-let [entry (first remaining)]
-      (let [tokens* (+ tokens (entry-tokens entry))]
-        (if (> tokens* max-tokens)
-          acc
-          (recur (rest remaining) tokens* (conj acc entry))))
-      acc)))
-
-(defn- previous-summary [entries]
-  (some (fn [entry]
-          (when (= :compaction (:type entry))
-            (get-in entry [:payload :summary])))
-        (reverse entries)))
-
-(defn- prepare-compaction
-  ([entries] (prepare-compaction entries {} nil))
-  ([entries thresholds] (prepare-compaction entries thresholds nil))
-  ([entries thresholds prior-summary]
-   (let [thresholds* (merge default-thresholds thresholds)
-         tokens-before (+ (total-tokens entries)
-                          (tokens/estimate (or prior-summary "")))
-         limit (- (:max-context-tokens thresholds*)
-                  (:reserve-output-tokens thresholds*))]
-     (when (> tokens-before limit)
-       (let [cut-idx (safe-cut-index entries thresholds*)
-             cut (subvec (vec entries) 0 cut-idx)
-             kept (subvec (vec entries) cut-idx)
-             first-kept (:id (first kept))
-             oversized? (and (= 1 (count kept))
-                             (> (entry-tokens (first kept))
-                                (:keep-recent-tokens thresholds*)))]
-         {:cut-index cut-idx
-          :summary-input (take-summary-input cut (:max-summary-input-tokens thresholds*))
-          :kept kept
-          :first-kept-entry-id first-kept
-          :tokens-before tokens-before
-          :previous-summary (or prior-summary (previous-summary cut))
-          :oversized-single-turn? oversized?
-          :thresholds thresholds*})))))
-
-(defn- entry-summary-line [entry]
-  (let [payload (:payload entry)
-        text (or (:content payload)
-                 (:summary payload)
-                 (:label payload)
-                 (pr-str payload))]
-    (str (:id entry) " " (name (:type entry)) ": "
-         (subs (str/replace (str text) #"\s+" " ")
-               0
-               (min 180 (count (str/replace (str text) #"\s+" " ")))))))
-
-(defn- deterministic-summary [plan]
-  (let [lines (map entry-summary-line (:summary-input plan))]
-    (str "Compacted " (count (:summary-input plan)) " entries; "
-         "tokens before " (:tokens-before plan) "."
-         (when-let [prev (:previous-summary plan)]
-           (str "\nPrevious compacted context:\n"
-                (subs prev 0 (min 2000 (count prev)))))
-         (when (seq lines)
-           (str "\n" (str/join "\n" (take 12 lines)))))))
-
-(defn- file-history [entries]
+(defn- file-history [path]
   (reduce (fn [acc entry]
             (let [details (or (get-in entry [:payload :details])
                               (get-in entry [:payload :metadata])
@@ -116,71 +21,108 @@
                   (update :files-read into (or (:files-read details) (:read-files details) []))
                   (update :files-touched into (or (:files-touched details) (:touched-files details) [])))))
           {:files-read [] :files-touched []}
-          entries))
+          path))
 
-(defn- store-compaction! [store session-id plan]
-  (let [summary (or (:summary plan) (deterministic-summary plan))
-        details (merge {:thresholds (:thresholds plan)
-                        :oversized-single-turn? (:oversized-single-turn? plan)
-                        :file-history (file-history (:summary-input plan))}
-                       (:details plan))]
-    (sqlite/append-entry! store session-id
-                          {:type :compaction
-                           :payload {:summary summary
-                                     :first-kept-entry-id (:first-kept-entry-id plan)
-                                     :tokens-before (:tokens-before plan)
-                                     :details details}})))
+(defn- merge-file-history [prior path]
+  (merge-with (fn [a b] (into [] (distinct) (concat a b)))
+              (get-in prior [:details :file-history])
+              (file-history path)))
+
+(defn commit-compaction! [store session-id candidate]
+  (entries/commit-compaction! store session-id candidate))
+
+(defn- compaction-item [entry]
+  (or (entries/entry->llm-message entry true)
+      (when (= :custom (:type entry))
+        {:role "data" :content (get-in entry [:payload :content])
+         :compaction-hidden? true})))
+
+(defn- recent-start [sizes minimum]
+  (loop [idx (dec (count sizes)) size 0]
+    (if (neg? idx)
+      0
+      (let [next-size (+ size (nth sizes idx))]
+        (if (> next-size minimum)
+          (inc idx)
+          (recur (dec idx) next-size))))))
+
+(defn- compact-path! [store session-id path branch-state opts]
+  (let [{prior-entry :entry start :cut-index} (entries/active-compaction path)
+        prior (:payload prior-entry)
+        raw (subvec path start)
+        messages (into [] (keep compaction-item) raw)
+        sizes (mapv tokens/estimate messages)
+        totals (vec (reductions + 0 sizes))
+        limit (- (:max-context-tokens opts) (:reserve-output-tokens opts))
+        previous-message (when prior (plan/summary-message prior))
+        tokens-before (+ (peek totals) (if prior (tokens/estimate previous-message) 0))]
+    (if (<= tokens-before limit)
+      {:compacted? false}
+      (let [latest-user (last (keep-indexed #(when (plan/user-turn? %2) %1) messages))
+            last-keepable (or latest-user (dec (count messages)))
+            max-cut (min last-keepable (recent-start sizes (:keep-recent-tokens opts)))
+            cut (plan/choose-cut messages 1 max-cut
+                                 #(<= (+ (- (peek totals) (nth totals %))
+                                         (min 150 (quot (nth totals %) 2)))
+                                      limit))]
+        (if-not cut
+          {:compacted? false :reason :no-progress}
+          (let [prefix (subvec messages 0 cut)
+                first-kept (:id (nth messages cut))
+                file-path (take-while #(not= first-kept (:id %)) raw)
+                result-references (plan/result-references (cond-> prefix prior (conj previous-message)))
+                summary (plan/summarize-prefix prefix (:summary prior) (assoc opts :config opts))]
+            (if-not summary
+              {:compacted? false :reason :summary-unavailable}
+              (let [candidate (merge summary
+                                     {:branch-state branch-state
+                                      :reason (or (:reason opts) :manual)
+                                      :first-kept-entry-id first-kept
+                                      :previous-first-kept-entry-id (:first-kept-entry-id prior)
+                                      :source-range (plan/source-range prefix)
+                                      :result-references result-references
+                                      :tokens-before tokens-before
+                                      :details {:file-history (merge-file-history prior file-path)}})
+                    tokens-after (+ (- (peek totals) (nth totals cut))
+                                    (tokens/estimate (plan/summary-message candidate)))
+                    result (commit-compaction! store session-id
+                                               (assoc candidate :tokens-after tokens-after))]
+                (cond-> result
+                  (:compacted? result) (assoc :plan (dissoc candidate :branch-state :summary)))))))))))
 
 (defn compact-session!
   ([store session-id] (compact-session! store session-id {}))
   ([store session-id thresholds]
-   (let [path (sqlite/branch-path store session-id)
-         prior (last (filter #(= :compaction (:type %)) path))
-         first-kept-id (get-in prior [:payload :first-kept-entry-id])
-         active (if first-kept-id
-                  (let [entries (vec (drop-while #(not= first-kept-id (:id %)) path))]
-                    (if (seq entries) entries path))
-                  path)
-         active* (vec (remove #(= :compaction (:type %)) active))
-         prior-summary (get-in prior [:payload :summary])]
-     (if-let [plan (prepare-compaction active* thresholds prior-summary)]
-       (if (= first-kept-id (:first-kept-entry-id plan))
-         {:compacted? false :reason :no-progress}
-         (assoc (store-compaction! store session-id plan)
-                :compacted? true
-                :plan (dissoc plan :summary-input :kept)))
-       {:compacted? false}))))
+   (let [state (entries/branch-state store session-id)
+         path (entries/branch-path store session-id (:leaf-id state))]
+     (compact-path! store session-id path state (merge default-thresholds thresholds)))))
 
-(defn- common-ancestor-id [old-path new-path]
-  (loop [old old-path
-         new new-path
-         common nil]
-    (if (and (seq old) (seq new) (= (:id (first old)) (:id (first new))))
-      (recur (rest old) (rest new) (:id (first old)))
-      common)))
+(defn- common-ancestor-count [old-path new-path]
+  (count (take-while (fn [[old new]] (= (:id old) (:id new)))
+                     (map vector old-path new-path))))
 
 (defn- branch-summary [old-path new-path]
-  (let [ancestor (common-ancestor-id old-path new-path)
-        after-ancestor (fn [path]
-                         (->> path
-                              (drop-while #(not= ancestor (:id %)))
-                              rest
-                              vec))]
-    {:from-id ancestor
-     :summary (str "Branch switch from " (count (after-ancestor old-path))
-                   " old entries to " (count (after-ancestor new-path))
-                   " new entries.")
-     :details {:old-file-history (file-history (after-ancestor old-path))
-               :new-file-history (file-history (after-ancestor new-path))}}))
+  (let [shared (common-ancestor-count old-path new-path)
+        departed (subvec old-path shared)
+        messages (into [] (keep #(entries/entry->llm-message % true)) departed)
+        {:keys [lines coverage]} (plan/sample-prefix messages 720)]
+    (when (seq messages)
+      {:from-id (when (pos? shared) (:id (nth old-path (dec shared))))
+       :source-leaf-id (:id (peek old-path))
+       :target-leaf-id (:id (peek new-path))
+       :source-range (plan/source-range messages)
+       :summary (str "Departed branch " (:id (peek old-path)) " contained:\n"
+                     (str/join "\n" lines))
+       :result-references (plan/result-references messages)
+       :details {:coverage coverage
+                 :old-file-history (file-history departed)}})))
+
+(defn select-branch-with-summary! [store session-id target-id]
+  (entries/select-branch-with-summary! store session-id nil target-id branch-summary))
 
 (defn store-branch-summary! [store session-id old-leaf-id new-leaf-id]
-  (let [summary (branch-summary (sqlite/branch-path store session-id old-leaf-id)
-                                (sqlite/branch-path store session-id new-leaf-id))]
-    (sqlite/append-entry! store session-id
-                          {:type :branch_summary
-                           :parent-id (:from-id summary)
-                           :payload summary})))
+  (:branch-summary
+   (entries/select-branch-with-summary! store session-id old-leaf-id new-leaf-id branch-summary)))
 
 (defn auto-compact! [store session-id cfg]
-  (let [thresholds (:compaction cfg)]
-    (compact-session! store session-id thresholds)))
+  (compact-session! store session-id (assoc (:compaction cfg) :reason :threshold)))
