@@ -48,11 +48,23 @@
              (with-state system
                (session-service/set-project! system session-id project-id)))})))
 
-(defn list-messages [system _request session-id]
+(defn list-messages [system request session-id]
   (h/ensure-session-exists! system session-id)
-  (responses/json-response 200
-                           {:data (mapv ser/message->response
-                                        (session-service/list-messages system session-id))}))
+  (let [query (get-in request [:parameters :query])]
+    (if (= "active" (:scope query))
+      (let [{:keys [messages branch more-before? more-after?]}
+            (session-service/active-message-page system session-id (select-keys query [:before :after :limit]))]
+        (responses/json-response 200
+                                 {:data (mapv ser/message->response messages)
+                                  :branch {:leaf_entry_id (:leaf-id branch)
+                                           :label (:label branch)
+                                           :branched (:branched? branch)
+                                           :compacted (:compacted? branch)}
+                                  :more_before more-before?
+                                  :more_after more-after?}))
+      (responses/json-response 200
+                               {:data (mapv ser/message->response
+                                            (session-service/list-messages system session-id))}))))
 
 (defn append-entry [system request session-id]
   (h/ensure-session-exists! system session-id)

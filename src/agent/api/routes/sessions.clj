@@ -26,6 +26,13 @@
 (def ^:private set-session-mode-body
   [:map [:mode [:maybe schemas/NonBlankString]]])
 
+(def ^:private message-query
+  [:map
+   [:scope {:optional true} [:enum "active" "audit"]]
+   [:before {:optional true} :int]
+   [:after {:optional true} :int]
+   [:limit {:optional true} :int]])
+
 (def routes
   [["/v1/sessions" {:get {:handler/id :list-sessions
                            :parameters {:query [:map [:kind {:optional true} [:enum "chat" "cron"]]]}}
@@ -36,7 +43,8 @@
                                             :parameters {:body set-session-mode-body}}}]
    ["/v1/sessions/:session-id/project" {:post {:handler/id :set-session-project
                                                :parameters {:body set-session-project-body}}}]
-   ["/v1/sessions/:session-id/messages" {:get {:handler/id :list-session-messages}}]
+   ["/v1/sessions/:session-id/messages" {:get {:handler/id :list-session-messages
+                                             :parameters {:query message-query}}}]
    ["/v1/sessions/:session-id/entries" {:get {:handler/id :list-session-entries}
                                         :post {:handler/id :append-session-entry
                                                :parameters {:body append-entry-body}}}]

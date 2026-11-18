@@ -3,6 +3,7 @@
    [agent.ui.test-support :refer [temp-db-path]]
    [agent.chat :as chat]
    [agent.persistence.sqlite :as sqlite]
+   [agent.sessions.service :as sessions]
    [agent.ui :as ui]
    [agent.ui.render :as ui-render]
    [clojure.java.io :as io]
@@ -10,6 +11,60 @@
    [clojure.test :refer [deftest is testing]])
   (:import
    (org.jsoup Jsoup)))
+
+(deftest selected-branch-scopes-the-transcript-and-tool-details
+  (let [path (temp-db-path)
+        store (sqlite/create-store {:path path})]
+    (try
+      (let [sid (:id (sqlite/create-session! store "branches"))
+            system {:store store}
+            root (sqlite/append-entry! store sid :message {:role "user" :content "shared request"})
+            call (sqlite/append-entry! store sid :message
+                                       {:role "assistant"
+                                        :tool-calls [{:id "call-x" :type "function"
+                                                      :function {:name "read" :arguments "{}"}}]})
+            departed (sqlite/append-entry! store sid :message
+                                           {:role "tool" :tool-call-id "call-x" :content "departed evidence"
+                                            :metadata {:usage {:tokens 90}}})
+            selected (sqlite/append-entry! store sid {:type :message :parent-id (:id call)
+                                                       :payload {:role "tool" :tool-call-id "call-x"
+                                                                 :content "selected evidence"
+                                                                 :metadata {:usage {:tokens 7}}}})
+            next-turn (sqlite/append-entry! store sid :message {:role "user" :content "continue selected"})
+            _ (sqlite/append-entry! store sid {:type :label :select-leaf? false
+                                               :payload {:target-id (:id selected) :label "Evidence review"}})
+            ids (fn [path] (mapv #(get-in % [:payload :message-id]) path))
+            call-id (get-in call [:payload :message-id])
+            selected-context (sessions/active-message-page system sid {:limit 2 :include-usage? true})
+            html (ui/session-messages-fragment system sid)
+            doc (Jsoup/parse html)]
+        (is (= (ids [selected next-turn]) (mapv :id (:messages selected-context))))
+        (is (:more-before? selected-context))
+        (is (= (ids [root call])
+               (mapv :id (:messages (sessions/active-message-page system sid
+                                     {:before (get-in selected [:payload :message-id]) :limit 2})))))
+        (is (= (ids [call selected]) (mapv :id (sessions/active-tool-detail-messages system sid (str call-id) "call-x"))))
+        (is (empty? (sessions/active-tool-detail-messages system sid
+                                                         (get-in departed [:payload :message-id]) "call-x")))
+        (is (= "Branch · Evidence review" (.text (.selectFirst doc ".chat-branch-status"))))
+        (is (= (:id next-turn) (.attr (.selectFirst doc "#session-messages-panel") "data-branch-leaf")))
+        (is (str/includes? html "selected evidence"))
+        (is (not (str/includes? html "departed evidence")))
+        (is (= 7 (:total-tokens (ui-render/thread-stats (:usage-messages selected-context)))))
+        (is (= (ids [root call departed selected next-turn]) (mapv :id (sqlite/list-messages store sid))))
+        (sessions/select-leaf! system sid (:id departed) {})
+        (let [reopened (sqlite/create-store {:path path})]
+          (try
+            (let [reopened-system {:store reopened}]
+              (is (= (ids [root call departed])
+                     (mapv :id (:messages (sessions/active-message-page reopened-system sid {})))))
+              (is (= (ids [call departed])
+                     (mapv :id (sessions/active-tool-detail-messages reopened-system sid call-id "call-x")))))
+            (finally
+              (sqlite/close-store! reopened)))))
+      (finally
+        (sqlite/close-store! store)
+        (io/delete-file path true)))))
 
 (deftest create-session-form-posts-explicit-form-and-clears-on-success
   (let [path (temp-db-path)

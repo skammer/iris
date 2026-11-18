@@ -997,6 +997,20 @@ textarea {
 
 .chat-history-nav { display: flex; justify-content: center; gap: 6px; flex: 0 0 auto; }
 .chat-history-nav .chat-history-more { margin: 4px 0; }
+.chat-branch-status {
+  flex: 0 0 auto;
+  align-self: stretch;
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  padding: 2px 12px;
+  line-height: 18px;
+  background: var(--surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#session-messages-panel[data-branch-info="true"] > .thread-stats { top: 22px; }
 
 iris-chat-composer { display: contents; }
 iris-markdown { display: block; }

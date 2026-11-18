@@ -2,7 +2,9 @@
   "Session store facade with system event logging."
   (:require
    [agent.chat.service :as chat-service]
+   [agent.logging :as logging]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.sessions :as session-store]
    [agent.prompts :as prompts]
    [agent.runtime.compaction :as compaction]
    [agent.system.events :as events]
@@ -95,6 +97,12 @@
   [system session-id]
   (sqlite/list-messages (:store system) session-id))
 
+(defn active-message-page [system session-id opts]
+  (session-store/active-message-page (:store system) session-id opts))
+
+(defn active-tool-detail-messages [system session-id message-id call-id]
+  (session-store/active-tool-detail-messages (:store system) session-id message-id call-id))
+
 (defn append-entry!
   [system session-id {:keys [id parent-id type payload select-leaf?]}]
   (chat-service/with-session-mutation!
@@ -119,20 +127,36 @@
   [system session-id]
   (sqlite/session-tree (:store system) session-id))
 
+(defn- notify-branch-changed! [system session-id leaf-id]
+  (when (:event-sink system)
+    (try
+      (events/log-event! system {:event-type :session.branch.changed
+                                 :entity-type :session
+                                 :entity-id session-id
+                                 :payload {:leaf-id leaf-id}})
+      (catch Exception ex
+        (logging/log-error! :session/branch-event-failed ex {:session-id session-id})))))
+
 (defn select-leaf!
   [system session-id entry-id {:keys [branch-summary?]}]
   (chat-service/with-session-mutation!
    system session-id
    (fn []
-     (let [store (:store system)]
-       (if branch-summary?
-         (compaction/select-branch-with-summary! store session-id entry-id)
-         {:entry (sqlite/select-leaf! store session-id entry-id)})))))
+     (let [store (:store system)
+           result (if branch-summary?
+                    (compaction/select-branch-with-summary! store session-id entry-id)
+                    {:entry (sqlite/select-leaf! store session-id entry-id)})]
+       (notify-branch-changed! system session-id (get-in result [:entry :id]))
+       result))))
 
 (defn compact!
   [system session-id]
   (chat-service/with-session-mutation!
    system session-id
-   #(compaction/compact-session! (:store system)
-                                 session-id
-                                 (get-in system [:config :chat :compaction]))))
+   (fn []
+     (let [result (compaction/compact-session! (:store system)
+                                              session-id
+                                              (get-in system [:config :chat :compaction]))]
+       (when (:compacted? result)
+         (notify-branch-changed! system session-id (:id result)))
+       result))))

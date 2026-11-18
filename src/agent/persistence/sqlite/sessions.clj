@@ -24,6 +24,8 @@
 (def count-messages messages/count-messages)
 (def list-recent-messages messages/list-recent-messages)
 (def message-page messages/message-page)
+(def active-message-page messages/active-message-page)
+(def active-tool-detail-messages messages/active-tool-detail-messages)
 (def session-thread-stats messages/session-thread-stats)
 (def list-messages-after messages/list-messages-after)
 (def update-message-runtime-flags! messages/update-message-runtime-flags!)
