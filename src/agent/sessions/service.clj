@@ -1,6 +1,7 @@
 (ns agent.sessions.service
   "Session store facade with system event logging."
   (:require
+   [agent.chat.service :as chat-service]
    [agent.persistence.sqlite :as sqlite]
    [agent.prompts :as prompts]
    [agent.runtime.compaction :as compaction]
@@ -96,13 +97,15 @@
 
 (defn append-entry!
   [system session-id {:keys [id parent-id type payload select-leaf?]}]
-  (sqlite/append-entry! (:store system)
-                        session-id
-                        {:id id
-                         :parent-id parent-id
-                         :type type
-                         :payload (or payload {})
-                         :select-leaf? (not (false? select-leaf?))}))
+  (chat-service/with-session-mutation!
+   system session-id
+   #(sqlite/append-entry! (:store system)
+                           session-id
+                           {:id id
+                            :parent-id parent-id
+                            :type type
+                            :payload (or payload {})
+                            :select-leaf? (not (false? select-leaf?))})))
 
 (defn list-entries
   [system session-id]
@@ -118,13 +121,18 @@
 
 (defn select-leaf!
   [system session-id entry-id {:keys [branch-summary?]}]
-  (let [store (:store system)]
-    (if branch-summary?
-      (compaction/select-branch-with-summary! store session-id entry-id)
-      {:entry (sqlite/select-leaf! store session-id entry-id)})))
+  (chat-service/with-session-mutation!
+   system session-id
+   (fn []
+     (let [store (:store system)]
+       (if branch-summary?
+         (compaction/select-branch-with-summary! store session-id entry-id)
+         {:entry (sqlite/select-leaf! store session-id entry-id)})))))
 
 (defn compact!
   [system session-id]
-  (compaction/compact-session! (:store system)
-                               session-id
-                               (get-in system [:config :chat :compaction])))
+  (chat-service/with-session-mutation!
+   system session-id
+   #(compaction/compact-session! (:store system)
+                                 session-id
+                                 (get-in system [:config :chat :compaction]))))
