@@ -11,6 +11,7 @@
    [agent.skills :as skills]
    [agent.nrepl :as nrepl]
    [agent.system :as system]
+   [agent.tools.common.tool-results :as tool-results]
    [agent.wasm.bundles :as wasm-bundles]
    [clojure.string :as str]))
 
@@ -41,6 +42,7 @@
     "  clojure -M -m agent.core bundle enable bundle.id [version]"
     "  clojure -M -m agent.core bundle disable bundle.id"
     "  clojure -M -m agent.core skills [prefix]"
+    "  clojure -M -m agent.core artifacts prune [--apply]"
     "  clojure -M -m agent.core cron list|create|get|update|pause|resume|run|delete|runs|status"
     "  clojure -M -m agent.core loop --prompt \"task\" --plan LOOP_PLAN.md --max 10"
     "  clojure -M -m agent.core serve"
@@ -109,10 +111,10 @@
           "--no-session"
           (recur (next remaining) (assoc parsed :no-session? true))
 
-          (if (and (contains? #{"serve" "loop" "skills" "config" "bundle" "cron"} arg)
+          (if (and (contains? #{"serve" "loop" "skills" "config" "bundle" "cron" "artifacts"} arg)
                    (empty? (:prompt-parts parsed))
                    (nil? (:command parsed)))
-            (if (= "cron" arg)
+            (if (contains? #{"cron" "artifacts"} arg)
               (recur nil (assoc parsed :command arg :command-args (vec (rest remaining))))
               (recur (next remaining) (assoc parsed :command arg)))
             (recur (next remaining) (update parsed :prompt-parts conj arg))))))))
@@ -425,6 +427,14 @@
 
       (= "skills" command)
       (with-system! config-path #(print-skills! % prompt))
+
+      (= "artifacts" command)
+      (let [argv (:command-args parsed)]
+        (when-not (contains? #{["prune"] ["prune" "--apply"]} argv)
+          (throw (ex-info "Use artifacts prune [--apply]" {:type :invalid-cli-args})))
+        (with-system! config-path
+          #(print-edn! (tool-results/prune-orphans! (:store %) (get-in % [:config :iris :data-dir])
+                                                   (tool-results/storage-policy %) (= 2 (count argv))))))
 
       (= "cron" command)
       (with-system! config-path #(cron-cli/run! % (:command-args parsed)))

@@ -1,6 +1,7 @@
 (ns agent.prompts
   "Classpath-backed prompt templates."
   (:require
+   [agent.security :as security]
    [clojure.java.io :as io]
    [clojure.string :as str]))
 
@@ -28,11 +29,25 @@
                       {:type :prompt-resource-not-found
                        :path path})))))
 
-(defn render
-  [prompt-name values]
+(defn- render-text [text values]
   (let [bindings (into {} (map (fn [[key value]] [(name key) (str (or value ""))])) values)]
-    (str/replace (load-prompt prompt-name) #"\{\{([^{}]+)\}\}"
+    (str/replace text #"\{\{([^{}]+)\}\}"
                  (fn [[placeholder key]] (get bindings key placeholder)))))
+
+(defn render [prompt-name values]
+  (render-text (load-prompt prompt-name) values))
+
+(defn expand-command
+  "Resolve the explicit user command. Its original message stays in history."
+  [prompt]
+  (when (and (string? prompt) (re-find #"^\s*/template(?:\s|$)" prompt))
+    (let [[_ name request] (re-matches #"(?s)\s*/template\s+([a-z-]+)\s+(.+)" prompt)]
+      (when-not (and (contains? #{"review" "plan"} name) (not (str/blank? request)))
+        (throw (ex-info "Use /template review <task> or /template plan <task>"
+                        {:type :validation-failed})))
+      (let [source (load-prompt (str "templates/" name))]
+        {:name name :revision (security/sha256-hex source)
+         :content (render-text source {:request request})}))))
 
 (defn list-modes []
   bundled-mode-names)

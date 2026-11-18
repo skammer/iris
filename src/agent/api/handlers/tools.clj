@@ -5,6 +5,7 @@
    [agent.api.responses :as responses]
    [agent.api.serializers :as ser]
    [agent.runtime.approval-wait :as approval-wait]
+   [agent.runtime.effect-recovery :as recovery]
    [agent.tools.approvals :as tool-approvals]
    [agent.tools.service :as tool-service]
    [clojure.string :as str]))
@@ -60,6 +61,13 @@
   (responses/json-response 200
                            {:data (mapv ser/tool->response
                                         (tool-service/list-tools system))}))
+
+(defn list-effects [system session-id request-id]
+  (responses/json-response 200 {:data (recovery/list-effects system session-id request-id)}))
+
+(defn recover-effect [system session-id request-id key]
+  (responses/json-response 200 {:data (recovery/recover! system session-id request-id key
+                                                         (configured-tool-permissions system :api))}))
 
 (defn execute-tool [system request tool-name]
   (let [body (h/read-json-body request)

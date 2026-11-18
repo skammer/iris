@@ -69,7 +69,8 @@
                            (enforce-action! tool-name* input context*)
                            (assoc call :context context*)))
                        calls)
-          data-dir (get-in system [:config :iris :data-dir])]
+          data-dir (get-in system [:config :iris :data-dir])
+          storage-policy (tool-results/storage-policy system)]
       (runtime-tools/execute-batch! (:tool-registry system)
                                       calls*
                                       {}
@@ -80,5 +81,7 @@
                                         (assoc :record-tool-intent! (partial effects/start! (:store system))
                                                :settle-tool-intent! (partial effects/settle! (:store system)))
                                         (and data-dir session-id)
-                                        (assoc :save-tool-output! (fn [_ write!] (tool-results/save! data-dir session-id write!))
-                                               :preserve-result! (fn [_ receipt] (tool-results/preserve! data-dir session-id receipt))))))))
+                                        (assoc :save-tool-output! (fn [context write!]
+                                                                   (tool-results/save! data-dir session-id storage-policy context write!))
+                                               :preserve-result! (fn [context receipt]
+                                                                   (tool-results/preserve! data-dir session-id storage-policy context receipt))))))))

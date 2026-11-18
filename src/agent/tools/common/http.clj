@@ -2,6 +2,7 @@
   "HTTP request tool with method allowlisting, bounded response handling, JSON
    parsing, and private-address protection for agent-initiated network calls."
   (:require
+   [agent.security :as security]
    [agent.tools.core :as tools]
    [cheshire.core :as json]
    [clj-http.client :as http]
@@ -191,6 +192,26 @@
         (assoc :url url)
         (assoc :method method))))
 
+(defn- replay-policy [config {:keys [method url headers params]}]
+  (when (and (empty? headers) (empty? params) (str/starts-with? url "https://")
+             (contains? #{:post :put :patch :delete} method))
+    (some (fn [{route-url :url route-method :method :keys [contract window-seconds]}]
+            (when (and (= url route-url) (= method (normalize-method route-method))
+                       (string? contract) (not (str/blank? contract))
+                       (integer? window-seconds) (<= 1 window-seconds 604800))
+              {:strategy :idempotent :window-seconds window-seconds
+               :contract (security/sha256-hex
+                          (security/canonical-json ["http-idempotency/v1" contract method url
+                                                    window-seconds (:default-headers config)]))}))
+          (:replay-routes config))))
+
+(defn- with-effect-key [headers effect-key]
+  (if effect-key
+    (into {"Idempotency-Key" effect-key}
+          (remove (fn [[k _]] (= "idempotency-key" (str/lower-case (name k)))))
+          headers)
+    headers))
+
 (defn create-http-tool
   [opts]
   (let [config (merge default-config opts)]
@@ -219,6 +240,7 @@
        :read-only-actions (when (:parallel-safe-read-methods? config) #{:get :head})
        :parallel-safe-actions (when (:parallel-safe-read-methods? config) #{:get :head}))
       :validate-fn validate-input
+      :recovery-fn (partial replay-policy config)
       :health-fn (fn []
                    {:healthy true
                    :details {:timeout-ms (:timeout-ms config)
@@ -227,7 +249,7 @@
                               :allow-private? (:allow-private? config)
                               :max-redirects (:max-redirects config)}})
       :execute-fn
-      (fn [input _context]
+      (fn [input {:keys [effect-key]}]
         (let [timeout-ms (min (long (or (:timeout-ms input) (:timeout-ms config)))
                               (long (:max-timeout-ms config)))
               request-opts (fn [{:keys [url host addresses]} headers initial?]
@@ -247,7 +269,7 @@
                                       :accept :json)))
               response (loop [url (:url input)
                               redirects-left (:max-redirects config)
-                              headers (merge (:default-headers config) (:headers input))]
+                              headers (with-effect-key (merge (:default-headers config) (:headers input)) effect-key)]
                          (let [target (validate-url! config url)
                                response (http/request (request-opts target headers
                                                                    (= redirects-left (:max-redirects config))))
@@ -256,6 +278,9 @@
                                     (response-location response))
                              (do
                                (close-body! response)
+                               (when effect-key
+                                 (throw (tools/tool-error :http-error "An idempotent operation cannot follow a redirect"
+                                                          {:status 502})))
                                (when (zero? redirects-left)
                                  (throw (tools/tool-error :too-many-redirects
                                                           "HTTP redirect limit exceeded"

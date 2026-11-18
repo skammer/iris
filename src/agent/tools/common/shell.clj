@@ -304,17 +304,21 @@
                            (or (> bytes limit) (not complete?))))
                        streams)))
     (try
-      (save! (fn [writer]
-               (doseq [{:keys [file label progress]} streams]
-                 (let [{:keys [bytes captured-bytes complete?]} @progress]
-                   (when label (.write ^java.io.Writer writer (str label ":\n")))
-                   (with-open [reader (io/reader file :encoding "UTF-8")]
-                     (io/copy reader writer))
-                   (when (or (not complete?) (< captured-bytes bytes))
-                     (.write ^java.io.Writer writer
-                             (str "\n[Capture incomplete. Saved " captured-bytes " of " bytes " observed bytes.]")))
-                   (when label (.write ^java.io.Writer writer "\n"))))))
-      (catch Exception _ nil))))
+      {:output-ref
+       (save! (fn [writer]
+                {:capture
+                 (mapv (fn [{:keys [file label progress]}]
+                         (let [{:keys [bytes captured-bytes complete?] :as captured} @progress]
+                           (when label (.write ^java.io.Writer writer (str label ":\n")))
+                           (with-open [reader (io/reader file :encoding "UTF-8")]
+                             (io/copy reader writer))
+                           (when (or (not complete?) (< captured-bytes bytes))
+                             (.write ^java.io.Writer writer
+                                     (str "\n[Capture incomplete. Saved " captured-bytes " of " bytes " observed bytes.]")))
+                           (when label (.write ^java.io.Writer writer "\n"))
+                           (assoc captured :stream (or label "combined"))))
+                       streams)}))}
+      (catch Exception e {:capture-storage-error (or (:type (ex-data e)) :artifact-write-failed)}))))
 
 (defn- tail-lines [text]
   (->> (str/split-lines text) (take-last 2000) (str/join "\n")))
@@ -371,7 +375,7 @@
                   preview (if bash? (tail-lines (:text out)) (:text out))
                   stdout-truncated? (or (> (:bytes out) preview-limit)
                                         (< (count preview) (count (str/replace (:text out) #"\r?\n$" ""))))
-                  output-ref (save-capture! save! streams stdout-truncated?)
+                  {:keys [output-ref capture-storage-error]} (save-capture! save! streams stdout-truncated?)
                   exit (when-not (.isAlive process) (.exitValue process))
                   message (case stopped
                             :timeout (str "Command timed out after " timeout-ms " ms")
@@ -388,10 +392,13 @@
                                   :stdout-truncated? stdout-truncated?
                                   :stderr-truncated? (> (or (:bytes err) 0) preview-limit)}
                            output-ref (assoc :output-ref output-ref)
+                           capture-storage-error (assoc :capture-storage-error capture-storage-error)
                            stopped (assoc :error-type stopped :reason message)
                            bash? (assoc :result-text
                                         (str preview
                                              (when stdout-truncated? "\n[Showing the end of command output.]")
+                                             (when capture-storage-error
+                                               (str "\n[Full output storage failed (" (name capture-storage-error) ").]"))
                                              (when message (str "\n" message)))))]
               (if (and stopped (not bash?))
                 (throw (tools/tool-error stopped message {:argv argv :timeout-ms timeout-ms :result result}))
