@@ -62,6 +62,7 @@
                       :connection-timeout-ms 30000
                       :destructive-reset-on-drift? false}}
    :chat {:max-steps defaults/chat-max-steps
+          :reload-drain-timeout-ms 30000
           :profiles {:default {:small-model? false
                               :respond-tool? false
                               :force-tool-choice? false

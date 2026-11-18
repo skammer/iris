@@ -25,6 +25,15 @@
 (defn cancel-session! [system session-id]
   (queue/cancel-session! system session-id))
 
+(defn cancel-request! [system session-id request-id]
+  (queue/cancel-request! system session-id request-id))
+
+(defn with-admission! [system f]
+  (queue/with-admission! system f))
+
+(defn submit-turn! [system opts]
+  (queue/submit-turn! system opts))
+
 (defn streaming-state [system session-id]
   (service/streaming-state system session-id))
 

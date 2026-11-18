@@ -44,8 +44,9 @@ set status = :status,
     finished_at = :finished_at,
     updated_at = :updated_at
 where id = :id
+  and status not in ('TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED')
 
--- :name cancel-task :! :n
+-- :name cancel-task :? :1
 update chat_tasks
 set status = 'TASK_STATE_CANCELED',
     error = coalesce(error, 'Task canceled'),
@@ -53,6 +54,7 @@ set status = 'TASK_STATE_CANCELED',
     updated_at = :updated_at
 where id = :id
   and status not in ('TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED')
+returning *
 
 -- :name cancel-session-tasks :! :n
 update chat_tasks

@@ -202,6 +202,9 @@
 (defn cancel-task! [store task-id]
   (tasks/cancel-task! store task-id))
 
+(defn try-cancel-task! [store task-id]
+  (tasks/try-cancel-task! store task-id))
+
 (defn cancel-session-tasks! [store session-id]
   (tasks/cancel-session-tasks! store session-id))
 

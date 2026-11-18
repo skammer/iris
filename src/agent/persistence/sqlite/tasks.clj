@@ -122,15 +122,19 @@
                            :updated_at now})))))
   (get-task store task-id))
 
-(defn cancel-task! [store task-id]
+(defn try-cancel-task! [store task-id]
   (let [now (common/now-str)]
     (common/with-connection
       store
       (fn [conn]
-        (common/execute! conn (cancel-task-sqlvec {:id task-id
-                                                  :finished_at now
-                                                  :updated_at now})))))
-  (get-task store task-id))
+        (some-> (common/select-one conn (cancel-task-sqlvec {:id task-id
+                                                           :finished_at now
+                                                           :updated_at now}) identity)
+                row->task)))))
+
+(defn cancel-task! [store task-id]
+  (or (try-cancel-task! store task-id)
+      (get-task store task-id)))
 
 (defn cancel-session-tasks! [store session-id]
   (let [now (common/now-str)]
