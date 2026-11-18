@@ -214,3 +214,23 @@ Baseline with isolated replay fixtures and the existing Iris test harness. Inclu
 - The same Pi checkout built successfully. **174 focused coding-agent tests** passed across eight files covering builtin tools, search, cancellation, truncation, edit behavior and schemas. These results establish the reference baseline for Iris parity fixtures.
 - The initial review's isolated Iris test run covered 15 namespaces with **153 tests and 474 assertions**, all passing. It exercised the current context, compaction, tool-results, batch, skills, lifecycle, SQLite session, MCP, filesystem, shell, A2A, and CLI fixtures.
 - Local probes reproduced lost shell tail output, successful wrappers around returned failures, same-mtime stale skills, unintended slash activations, recursive template substitution, an irreducible request exceeding the pack limit, old-summary omission, and the invalid branch-selection mutation. Lifecycle races and live provider behavior remain source findings or proposed acceptance tests.
+
+## Implementation follow-up
+
+Iris now uses its native JVM and SQLite runtime for request ownership. The pinned Pi-durable prototype runs the equivalent read-only evidence workflow in a separate database. The prototype exercised duplicate submissions, crash recovery, a parked decision across restart, authority revocation, child cancellation, observer reattachment, and page recovery. The native path retains the existing providers, permissions, session entries, and artifact readers. Its restart checks recovered an already committed answer and exposed an uncertain effect without repeating it. [Pi-durable probe](scripts/pi-durable-probe.mjs), [Iris request recovery](src/agent/persistence/sqlite/requests.clj), [effect journal](src/agent/persistence/sqlite/effects.clj).
+
+| Area | Implemented behavior |
+| --- | --- |
+| Tools and evidence | Coding and Read-only bundles, scoped foreground delegation, MAGI Read-only evidence, bounded discovery, paged MCP discovery, typed tool outcomes, and seekable result artifacts. |
+| Lifecycle | Stable request IDs for Web, Telegram, A2A, and Cron. Explicit Web steering at generation boundaries. Per-request A2A stop, provider stream cancellation, reload drain, and distinct Cron delivery settlement. |
+| Approvals and diagnostics | SQLite parks a reviewed effect with its exact arguments and captured authority. Explicit execution checks the current scope and branch and claims the effect once. `GET /v1/sessions/{session-id}/requests/{request-id}` exposes redacted model and tool contracts, recorded provider attempts, and approval wait status. |
+| Context and sessions | Capability-driven prompt sections, pinned skills, candidate-specific budgeting, one measured overflow retry, compaction lineage with recoverable references, branch-scoped paging, and source-owned forked artifacts. |
+
+The workspace process backend uses Darwin Seatbelt. Linux currently rejects workspace-isolated `bash`. The filesystem tools continue to enforce the assigned scope. Remaining kernel work includes Linux process confinement, a general user-answer wait, replay policies for resumable or provider-idempotent effects, and restartable MAGI phases and child joins. The implemented recovery path gives ambiguous effects an inspectable outcome. Prompt template commands, provider cache benchmarking, artifact retention and quotas, and cohort migration with rollback also remain open. [Workspace backend](src/agent/tools/workspace_process.clj).
+
+### Local acceptance
+
+- The full isolated Iris suite passed **955 tests and 4,066 assertions**. `clj-kondo --lint src test` passed with zero errors or warnings.
+- The packaged JAR opened an isolated SQLite database and applied migrations for the effect journal, approval waits, and invocation contracts. `iris skills` completed from that JAR.
+- The Darwin execution fixture allowed reads and writes inside the assigned workspace and denied access to a sibling file and a loopback listener. Its opt-in check uses `IRIS_TEST_WORKSPACE_PROCESS=1` on an unsandboxed Darwin host. [Isolation fixture](test/agent/tools/workspace_process_test.clj).
+- Channel, model, and delivery checks used local fixtures, including silent SSE cancellation, late HTTP steering, expired and revoked approval waits, Cron delivery recovery, and reconnecting to the selected session branch. Chromium covered the branch view at desktop and mobile widths.
