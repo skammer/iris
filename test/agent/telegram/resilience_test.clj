@@ -69,11 +69,13 @@
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path :evict-on-close? true})
         offset (promise)
+        reply (promise)
         service (telegram/create-service
                  (system-for store "955:fixture")
                  (assoc no-send :get-updates-fn
                         (fn [opts]
                           (deliver offset (:offset opts))
+                          @reply
                           (throw (ex-info "Conflict" {:type :telegram-api-error :status 409})))))]
     (try
       (sqlite/save-channel-offset! store "telegram:955" 99000)
@@ -82,6 +84,8 @@
                         "2020-01-01T00:00:00Z" "telegram:955"]))
       (telegram/start! service)
       (is (nil? (deref offset 3000 ::timeout)))
+      (is (false? (:healthy (telegram/health-check service))))
+      (deliver reply true)
       (is (eventually #(= :backoff (:state (telegram/health-check service)))))
       (let [health (telegram/health-check service)]
         (is (false? (:healthy health)))
@@ -89,6 +93,7 @@
         (is (some? (:retry-at health)))
         (is (:dispatcher-running health)))
       (finally
+        (deliver reply true)
         (telegram/stop! service 1000)
         (sqlite/close-store! store)
         (io/delete-file path true)))))

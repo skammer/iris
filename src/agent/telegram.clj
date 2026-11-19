@@ -204,7 +204,7 @@
         finalized? (atom false)
         suppress-approval-final? (atom false)
         request-id (:request-id opts)
-        stopped? (:stopped? opts)
+        stopped? (or (:stopped? opts) (atom false))
         finalize! (:finalize! stream-controls)
         flush-tool-calls! (:flush! tool-call-controls)]
     (try
@@ -833,10 +833,12 @@
         overdue (filterv #(= ::timeout (await-worker (:done %) deadline))
                          (vals (some-> service :workers deref deref)))]
     (doseq [{:keys [cancelled?]} overdue] (reset! cancelled? true))
-    (doseq [[key {:keys [future session-id] :as active}] @(:active-tasks opts)]
-      (when (or (nil? future) (= ::timeout (await-worker future deadline)))
-        (stop-chat! system opts key session-id active true)))
-    (doseq [{:keys [future]} overdue] (future-cancel future))))
+    (try
+      (doseq [[key {:keys [future session-id] :as active}] @(:active-tasks opts)]
+        (when (or (nil? future) (= ::timeout (await-worker future deadline)))
+          (stop-chat! system opts key session-id active true)))
+      (finally
+        (doseq [{:keys [future]} overdue] (future-cancel future))))))
 
 (defn stop!
   ([service] (stop! service 5000))
@@ -869,17 +871,22 @@
   (boolean (and worker (not (realized? worker)))))
 
 (defn health-check [service]
-  (let [{:keys [state poll-started-at] :as status} (some-> service :status deref)
+  (let [{:keys [state poll-started-at last-success-at last-error dispatcher-error] :as status}
+        (some-> service :status deref)
         enabled (boolean (enabled? service))
+        started (boolean (some-> service :running? deref))
         polling (worker-running? (some-> service :future deref))
         dispatching (worker-running? (some-> service :dispatcher deref :worker))
         stalled? (boolean (and (= :polling state) poll-started-at
                                (.isBefore ^Instant poll-started-at (.minusSeconds (Instant/now) 95))))]
     (merge (into {} (map (fn [[k v]] [k (if (instance? Instant v) (str v) v)]))
                  (dissoc status :cursor-at))
-           {:healthy (or (not enabled) (and polling dispatching (not stalled?) (nil? (:last-error status))))
+           {:state (if (and started (not polling)) :worker-exited state)
+            :healthy (or (not enabled)
+                         (boolean (and polling dispatching last-success-at (not stalled?)
+                                       (nil? last-error) (nil? dispatcher-error))))
             :enabled enabled
-            :started (boolean (some-> service :running? deref))
+            :started started
             :running polling
             :dispatcher-running dispatching
             :stalled stalled?
