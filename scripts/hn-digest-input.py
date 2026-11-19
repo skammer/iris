@@ -1,0 +1,135 @@
+"""Collect the first ten HN stories, article excerpts, and discussion quotes."""
+
+import ipaddress
+import json
+import re
+import socket
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urljoin, urlsplit
+
+import trafilatura
+import urllib3
+from lxml import html
+
+
+HN = "https://news.ycombinator.com/"
+MAX_PAGE_BYTES = 2_000_000
+
+
+def fetch(url):
+    for _ in range(4):
+        parts = urlsplit(url)
+        port = {"http": 80, "https": 443}.get(parts.scheme)
+        if not port or not parts.hostname or parts.port not in (None, port):
+            raise ValueError("Expected a public HTTP(S) URL")
+        addresses = socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)
+        address = next(
+            (entry[4][0] for entry in addresses if ipaddress.ip_address(entry[4][0]).is_global),
+            None,
+        )
+        if address is None:
+            raise ValueError("No public address")
+        if parts.scheme == "https":
+            pool = urllib3.HTTPSConnectionPool(
+                address, port=port, server_hostname=parts.hostname, assert_hostname=parts.hostname
+            )
+        else:
+            pool = urllib3.HTTPConnectionPool(address, port=port)
+        try:
+            with pool.urlopen(
+                "GET",
+                parts.path + ("?" + parts.query if parts.query else "") or "/",
+                headers={"Host": parts.hostname, "User-Agent": "Iris HN Daily Digest"},
+                redirect=False,
+                retries=False,
+                timeout=urllib3.Timeout(connect=4, read=4),
+                preload_content=False,
+            ) as response:
+                location = response.get_redirect_location()
+                if location:
+                    url = urljoin(url, location)
+                    continue
+                if response.status != 200:
+                    raise ValueError(f"HTTP {response.status}")
+                return response.read(MAX_PAGE_BYTES), url
+        finally:
+            pool.close()
+    raise ValueError("Too many redirects")
+
+
+def parse(page):
+    return html.fromstring(page, parser=html.HTMLParser(encoding="utf-8"))
+
+
+def excerpt(text, limit):
+    text = " ".join(text.split())
+    if len(text) > limit:
+        return text[:limit - 1].rsplit(" ", 1)[0] + "…"
+    return text
+
+
+def count(text):
+    match = re.match(r"\d+", text.strip())
+    return int(match[0]) if match else 0
+
+
+def stories():
+    page, _ = fetch(HN)
+    for row in parse(page).xpath("//tr[@class='athing submission']")[:10]:
+        story_id = row.attrib["id"]
+        link = row.xpath(".//span[@class='titleline']/a[1]")[0]
+        discussion = f"item?id={story_id}"
+        details = row.getnext()
+        yield {
+            "title": link.text_content(),
+            "url": urljoin(HN, link.attrib["href"]),
+            "thread": urljoin(HN, discussion),
+            "score": count(details.xpath("string(.//span[@class='score'])")),
+            "comments": count(details.xpath("string(.//td[@class='subtext']/span/a[last()])")),
+        }
+
+
+def article(url):
+    try:
+        page, final_url = fetch(url)
+        text = trafilatura.extract(page, url=final_url, include_comments=False, include_tables=False)
+        return excerpt(text, 600) if text else None
+    except (OSError, ValueError, urllib3.exceptions.HTTPError):
+        return None
+
+
+def quotes(url):
+    try:
+        page, _ = fetch(url)
+        comments = parse(page).xpath("//div[contains(concat(' ', @class, ' '), ' commtext ')]")
+    except (OSError, ValueError, urllib3.exceptions.HTTPError):
+        return []
+    snippets = []
+    for comment in comments:
+        for controls in comment.xpath(".//div[@class='reply']"):
+            controls.drop_tree()
+        text = excerpt(comment.text_content(), 180)
+        if len(text) >= 40:
+            snippets.append(text)
+        if len(snippets) == 2:
+            break
+    return snippets
+
+
+def main():
+    items = list(stories())
+    if len(items) != 10:
+        raise SystemExit(f"Expected 10 stories, found {len(items)}")
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        pending = [
+            (pool.submit(article, item["url"]), pool.submit(quotes, item["thread"]))
+            for item in items
+        ]
+        for item, (article_task, quotes_task) in zip(items, pending):
+            item["article"] = article_task.result()
+            item["quotes"] = quotes_task.result()
+            print(json.dumps(item, ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()
