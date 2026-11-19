@@ -96,7 +96,7 @@
     (deliver registered true)))
 
 (defn dispatch!
-  [{:keys [store source running? workers process! report!]}]
+  [{:keys [store source running? workers status process! report!]}]
   (while @running?
     (try
       (let [busy (keys @workers)
@@ -117,8 +117,10 @@
                         (catch Exception e
                           (report! :finish-update 1000 e)
                           (Thread/sleep 1000)))))))
+      (when (:dispatcher-error @status) (swap! status dissoc :dispatcher-error))
       (Thread/sleep 100)
       (catch InterruptedException e (throw e))
       (catch Exception e
+        (swap! status assoc :dispatcher-error (or (:type (ex-data e)) :dispatch-failed))
         (report! :dispatch-updates 1000 e)
         (Thread/sleep 1000)))))

@@ -106,10 +106,10 @@
               #(some-> (:memory-magi-review-service system) memory-magi-review/stop!))
   (safe-stop! :agent.system.lifecycle/memory-idle-stop-failed
               #(some-> (:memory-idle-service system) memory-idle/stop!))
+  (safe-stop! :agent.system.lifecycle/telegram-stop-failed
+              #(some-> (:telegram-service system) channel-adapters/stop-adapter!))
   (let [chat-stop (safe-stop! :agent.system.lifecycle/chat-stop-failed
                               #(some-> (:chat-service system) chat/stop!))]
-    (safe-stop! :agent.system.lifecycle/telegram-stop-failed
-                #(some-> (:telegram-service system) channel-adapters/stop-adapter!))
     (safe-stop! :agent.system.lifecycle/api-stop-failed
                 #(stop-api-server! system))
     chat-stop))
