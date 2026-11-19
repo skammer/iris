@@ -111,6 +111,7 @@
   [system chat-id operation f]
   (try
     (f)
+    (catch InterruptedException e (throw e))
     (catch Exception e
       (telegram-operation-failed! system chat-id operation e)
       nil)))
