@@ -23,6 +23,11 @@
                                     model (get-in cfg [:llm :providers provider-key :model])]
                                 (-> cfg
                                     (assoc-in [:memory :notes :extractor :enabled] false)
+                                    (assoc-in [:chat :compaction :reserve-output-tokens] 1024)
+                                    (update-in [:llm :providers provider-key] merge
+                                               {:context-window 262144
+                                                :max-output-tokens 32768
+                                                :max-tokens 32768})
                                     (assoc-in [:llm :providers provider-key :models model :chat-profile]
                                               {:small-model? false})))))
         session (sessions/create-session! system "truncation")]
@@ -33,6 +38,7 @@
             next-result (chat/run! system {:session-id (:id session)
                                            :messages [{:role "user" :content "smaller"}]})
             next-request-messages (get-in (second @requests) [:request :messages])]
+        (is (= [32768 32768] (mapv #(get-in % [:request :max-tokens]) @requests)))
         (is (= runtime-messages/max-tokens-content (:content first-result)))
         (is (= ["too big" "partial output" runtime-messages/max-tokens-content]
                (mapv :content first-messages)))
