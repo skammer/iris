@@ -11,20 +11,26 @@
    [agent.llm.messages :as llm-messages]
    [agent.logging :as logging]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.requests :as requests]
+   [agent.persistence.sqlite.telegram-inbox :as inbox]
    [agent.persistence.sqlite.user-answer-waits :as answer-waits]
    [agent.runtime.user-answer :as user-answer]
    [agent.telegram.api :as tg-api]
    [agent.telegram.approvals :as tg-approvals]
    [agent.telegram.commands :as tg-commands]
+   [agent.telegram.maintenance :as tg-maintenance]
    [agent.telegram.media :as tg-media]
    [agent.telegram.reactions :as tg-reactions]
    [agent.telegram.rich :as tg-rich]
    [agent.telegram.sessions :as tg-sessions]
    [agent.telegram.streaming :as tg-streaming]
+   [agent.telegram.topics :as topics]
+   [agent.telegram.transport :as tg-transport]
    [agent.telegram.user-answers :as tg-user-answers]
    [clojure.core.async :as async]
    [clojure.java.io :as io]
-   [clojure.string :as str]))
+   [clojure.string :as str])
+  (:import (java.time Instant)))
 
 (defn- id-set [ids]
   (set (map str (or ids []))))
@@ -60,24 +66,30 @@
        (not (get-in update [:message_reaction :user :is_bot]))))
 
 (defn- stop-chat!
-  [system opts chat-id session-id]
-  (when-let [finalize! (:finalize! (get @(:active-tasks opts) chat-id))]
-    (finalize!))
-  (chat/cancel-session! system session-id)
-  (when-let [task (:future (get @(:active-tasks opts) chat-id))]
-    (future-cancel task))
-  (swap! (:active-tasks opts) dissoc chat-id)
-  {:content "Stopping."})
+  ([system opts key session-id]
+   (stop-chat! system opts key session-id (get @(:active-tasks opts) key) false))
+  ([system opts key session-id active only-this?]
+   (when (= active (get @(:active-tasks opts) key))
+     (when-let [stopped? (:stopped? active)] (reset! stopped? true))
+     (if (and only-this? (:request-id active))
+       (chat/cancel-request! system session-id (:request-id active))
+       (chat/cancel-session! system session-id))
+     (when-let [finalize! (:finalize! active)] (finalize!))
+     (when-let [task (:future active)] (future-cancel task))
+     (swap! (:active-tasks opts) #(if (= active (get % key)) (dissoc % key) %)))
+   {:content "Stopping."}))
 
 (defn- deref-if-needed [value]
   (if (instance? clojure.lang.IDeref value) @value value))
 
 (defn- active-generation
   [opts chat-id draft-id]
-  (let [active (get @(:active-tasks opts) chat-id)]
-    (when (and active
-               (= draft-id (deref-if-needed (:draft-id active))))
-      active)))
+  (when (pos-int? draft-id)
+    (some (fn [[key active]]
+            (when (and (= chat-id (or (:chat-id active) key))
+                       (= draft-id (deref-if-needed (:draft-id active))))
+              [key active]))
+          @(:active-tasks opts))))
 
 (defn- telegram-operation-failed!
   [system chat-id operation error]
@@ -141,17 +153,20 @@
       (Long/parseLong value*)
       value*)))
 
-(defn- lifecycle-chat-ids [system]
+(defn- lifecycle-chats [system]
   (when-let [store (:store system)]
     (->> (sqlite/list-channel-session-mappings store :telegram)
-         (keep #(some-> (:external-chat-id %) parse-chat-id))
+         (map (fn [{:keys [metadata external-chat-id]}]
+                (or (:chat metadata) {:id (parse-chat-id external-chat-id)})))
+         (map #(select-keys % [:id :thread-id]))
          distinct
          vec)))
 
 (defn- notify-lifecycle!
   [system config opts operation content]
-  (doseq [chat-id (lifecycle-chat-ids system)]
-    (send-lifecycle-message! system config opts chat-id operation content)))
+  (doseq [{:keys [id thread-id]} (lifecycle-chats system)]
+    (binding [tg-api/*destination* (tg-api/destination (:store system) id thread-id)]
+      (send-lifecycle-message! system config opts id operation content))))
 
 (defn- session-history
   [system session-id]
@@ -189,7 +204,7 @@
         finalized? (atom false)
         suppress-approval-final? (atom false)
         request-id (:request-id opts)
-        admission (:admission opts)
+        stopped? (:stopped? opts)
         finalize! (:finalize! stream-controls)
         flush-tool-calls! (:flush! tool-call-controls)]
     (try
@@ -197,17 +212,16 @@
         (try
           (async/>!! result-ch
                      {:result (chat/run! system
-                                         (cond-> {:session-id session-id
+                                         {:session-id session-id
                                                   :request-id request-id
                                                   :messages messages
-                                                  :context (assoc (:message-context opts)
-                                                                  :telegram-chat-id chat-id)
+                                                  :context (:message-context opts)
+                                                  :start! (:start! opts)
+                                                  :on-resume-unstarted! (constantly nil)
                                                   :submission-scope :telegram
                                                   :user-answer-channel (:user-answer-channel opts)
-                                                  :stream? true}
-                                           admission (assoc :on-admitted! #(deliver admission {:ok true}))))})
+                                                  :stream? true})})
           (catch Throwable t
-            (when admission (deliver admission {:error t}))
             (async/>!! result-ch {:error t}))))
       (loop [result-value nil
              terminal? false
@@ -216,7 +230,7 @@
           (if-let [error (:error result-value)]
             (throw error)
             (do
-              (when (and finalize! (not @finalized?) (not @suppress-approval-final?)
+              (when (and finalize! (not @stopped?) (not @finalized?) (not @suppress-approval-final?)
                          (not= :user-answer-required (get-in result-value [:result :stop-reason])))
                 (finalize! (:content (:result result-value))))
               (:result result-value)))
@@ -238,7 +252,7 @@
                             (when (or (nil? request-id) (= request-id (:request-id event)))
                               event))
                     payload (:payload event)]
-                (when (and event
+                (when (and (not @stopped?) event
                            (session-event? event session-id "message-update")
                            (string? (:delta payload)))
                   (when flush-tool-calls! (flush-tool-calls!))
@@ -247,13 +261,13 @@
                     (reset! saw-delta? true)
                     (when-let [on-delta (:on-delta stream-controls)]
                       (on-delta (:delta payload)))))
-                (when (and event
+                (when (and (not @stopped?) event
                            (session-event? event session-id "message-update")
                            (string? (:thinking-delta payload)))
                   (when flush-tool-calls! (flush-tool-calls!))
                   (when-let [on-thinking-delta (:on-thinking-delta stream-controls)]
                     (on-thinking-delta (:thinking-delta payload))))
-                (when (and event
+                (when (and (not @stopped?) event
                            (session-event? event session-id "message-end")
                            (:tool-turn? payload)
                            (= "assistant" (:role payload)))
@@ -263,7 +277,7 @@
                     (when-let [on-delta (:on-delta stream-controls)]
                       (on-delta (:content payload))))
                   (reset! saw-delta? false))
-                (when (and event
+                (when (and (not @stopped?) event
                            (session-event? event session-id "message-end")
                            (:final? payload))
                   (when flush-tool-calls! (flush-tool-calls!))
@@ -276,19 +290,19 @@
                     (when finalize! (finalize! (:content payload))))
                   (reset! finalized? true)
                   (reset! saw-delta? false))
-                (when (and event
+                (when (and (not @stopped?) event
                            (session-event? event session-id "tool-execution-update")
                            (= :approval-required (keyword (:kind payload))))
                   (when flush-tool-calls! (flush-tool-calls!))
                   (reset! suppress-approval-final? true)
                   (doseq [approval (:approvals payload)]
                     (tg-approvals/send-card! safe-telegram! system config opts chat-id approval)))
-                (when (and event
+                (when (and (not @stopped?) event
                            (session-event? event session-id "tool-execution-start")
                            (not (managed-question-event? opts payload)))
                   (when-let [on-start! (:on-start! tool-call-controls)]
                     (on-start! payload)))
-                (when (and event
+                (when (and (not @stopped?) event
                            (session-event? event session-id "tool-execution-end")
                            (not (get-in payload [:receipt :result :user-answer-wait])))
                   (when (and (= "telegram_ask"
@@ -302,7 +316,7 @@
                   (when-let [on-end! (:on-end! tool-call-controls)]
                     (on-end! {:receipt (:receipt payload)
                               :tool-call (:tool-call payload)})))
-                (when (and event
+                (when (and (not @stopped?) event
                            (terminal-session-event? event session-id)
                            flush-tool-calls!)
                   (flush-tool-calls!))
@@ -345,23 +359,31 @@
   [system config opts chat chat-id session-id messages]
   (let [token (:bot-token config)
         reply-keyboard-active? (atom false)
+        stopped? (atom false)
+        request-id (or (:request-id opts) (str "telegram-turn:" (random-uuid)))
+        key (topics/conversation-key chat)
+        active-tasks (:active-tasks opts)
         opts (assoc opts
+                    :request-id request-id
+                    :stopped? stopped?
+                    :message-context (merge (topics/context chat) (:message-context opts))
                     :clear-reply-keyboard? true
                     :reply-keyboard-active? reply-keyboard-active?)
         send! (if (tg-rich/enabled? config)
                 (rich-send-fn system config opts)
                 (or (:send-message-fn opts)
                     (fn [cid text] (tg-api/send-message! token cid text))))
-        stop-typing! (tg-streaming/start-typing-indicator! safe-telegram! system config opts chat-id)
+        stop-typing! (atom nil)
         stream-controls (tg-streaming/build-controls safe-telegram! system config opts chat chat-id)
-        _ (when (and stream-controls (:active-tasks opts))
-            (swap! (:active-tasks opts)
-                   (fn [tasks]
-                     (if (contains? tasks chat-id)
-                       (update tasks chat-id assoc
-                               :draft-id (:draft-id stream-controls)
-                               :finalize! (:finalize! stream-controls))
-                       tasks))))
+        active {:request-id request-id :chat-id chat-id :session-id session-id :stopped? stopped?
+                :draft-id (:draft-id stream-controls)
+                :finalize! (when-let [finalize! (:finalize! stream-controls)]
+                             (bound-fn [] (finalize!)))}
+        start! (bound-fn []
+                 (when-not (some-> (:worker-cancelled? opts) deref)
+                   (when active-tasks (swap! active-tasks assoc key active))
+                   (reset! stop-typing! (tg-streaming/start-typing-indicator! safe-telegram! system config opts chat-id))
+                   true))
         tool-call-controls (tg-streaming/build-tool-call-controls
                             safe-telegram!
                             system
@@ -372,23 +394,27 @@
                             chat-id
                             stream-controls)
         result (try
-                 (run-chat-events! system config opts chat-id session-id messages
+                 (run-chat-events! system config (assoc opts :start! start!) chat-id session-id messages
                                    stream-controls tool-call-controls reply-keyboard-active?)
                  (finally
-                   (stop-typing!)
+                   (when active-tasks
+                     (swap! active-tasks #(if (= active (get % key)) (dissoc % key) %)))
+                   (when-let [stop! @stop-typing!] (stop!))
                    (when-let [stop-tool-calls! (:stop! tool-call-controls)]
                      (stop-tool-calls!))
                    (when-let [stop-controls! (:stop! stream-controls)]
                      (stop-controls!))))
         final (or (:content result) "")]
-    (if (= :user-answer-required (:stop-reason result))
+    (cond
+      @stopped? nil
+      (= :user-answer-required (:stop-reason result))
       (let [wait (or (:user-answer-wait result)
                      (some-> (answer-waits/for-request (:store system) session-id (:request-id result))
                              user-answer/public-state))]
         (safe-telegram! system chat-id :question-delivery
                         #(tg-user-answers/deliver-question! system config opts chat-id wait)))
-      (when-not (:finalize! stream-controls)
-        (send! chat-id (if (str/blank? final) "(no response)" final))))
+      (not (:finalize! stream-controls))
+      (send! chat-id (if (str/blank? final) "(no response)" final)))
     final))
 
 (defn- run-chat!
@@ -405,31 +431,7 @@
 
 (defn- run-chat-async!
   [system config opts chat chat-id session-id user-text]
-  (let [active-tasks (:active-tasks opts)
-        task-id (str (java.util.UUID/randomUUID))
-        admission (when (:wait-for-admission? opts) (promise))
-        opts (assoc opts :admission admission)
-        registered (promise)
-        task (future
-               @registered
-               (try
-                 (run-chat! system config opts chat chat-id session-id user-text)
-                 (catch Throwable error
-                   (when admission (deliver admission {:error error}))
-                   (throw error))
-                 (finally
-                   (swap! active-tasks
-                          (fn [tasks]
-                            (if (= task-id (get-in tasks [chat-id :id]))
-                              (dissoc tasks chat-id)
-                              tasks))))))]
-    (swap! active-tasks assoc chat-id {:id task-id
-                                       :future task
-                                       :session-id session-id})
-    (deliver registered true)
-    (when admission
-      (when-let [error (:error @admission)] (throw error)))
-    task))
+  (future (run-chat! system config opts chat chat-id session-id user-text)))
 
 (defn- update-request-id [config update]
   (when-let [update-id (:update_id update)]
@@ -437,10 +439,21 @@
 
 (defn- message-context [message]
   (let [reply (:reply_to_message message)]
-    (cond-> {:telegram-message-id (:message_id message)}
+    (cond-> (assoc (topics/context (topics/chat message)) :telegram-message-id (:message_id message))
       (and (pos-int? (:message_id reply))
-           (= (get-in message [:chat :id]) (get-in reply [:chat :id])))
+           (= (get-in message [:chat :id]) (get-in reply [:chat :id]))
+           (= (topics/thread-id message) (topics/thread-id reply)))
       (assoc :telegram-reply-message-id (:message_id reply)))))
+
+(defn- routed-chat [store config message]
+  (when-let [chat (topics/chat message)]
+    (if (or (:thread-id chat) (not (:message_id message)))
+      chat
+      (let [thread (topics/thread-for store (tg-api/bot-id (:bot-token config)) (:id chat) (:message_id message))]
+        (cond-> chat (pos-int? thread) (assoc :thread-id thread))))))
+
+(defn- stop-command? [text]
+  (and (string? text) (boolean (re-find #"(?i)^\s*/stop(?:@[a-z0-9_]+)?(?:\s|$)" text))))
 
 (defn- respond-to-question! [system config opts chat-id user-id response ack!]
   (try
@@ -453,14 +466,14 @@
         (ack! (.getMessage e))
         (throw e)))))
 
-(defn process-update!
+(defn- process-routed-update!
   [system config {:keys [send-message-fn] :as opts} update]
   (let [opts (cond-> opts
                (nil? (:active-tasks opts)) (assoc :active-tasks (atom {})))
         callback-query (:callback_query update)
         stopped-generation (:stopped_message_generation update)
         message (:message update)
-        chat (:chat message)
+        chat (:route-chat opts)
         chat-id (:id chat)
         text (:text message)
         question-callback (tg-user-answers/callback (:data callback-query))
@@ -478,9 +491,9 @@
 	        :blocked
 	        (let [chat-id (get-in stopped-generation [:chat :id])
 	              draft-id (:draft_id stopped-generation)]
-	          (if-let [active (active-generation opts chat-id draft-id)]
+	          (if-let [[key active] (active-generation opts chat-id draft-id)]
 	            (do
-	              (stop-chat! system opts chat-id (:session-id active))
+	              (stop-chat! system opts key (:session-id active) active true)
 	              (when-let [event-sink (:event-sink system)]
 	                (event-sink {:event-type :telegram.generation-stopped
 	                             :entity-type :telegram_chat
@@ -493,7 +506,8 @@
       (and callback-query question-callback)
       (if (allowed? config update)
         (do
-          (respond-to-question! system config opts (get-in callback-query [:message :chat :id])
+          (respond-to-question! system config (assoc opts :message-context (topics/context (:route-chat opts)))
+                                (get-in callback-query [:message :chat :id])
                                 (get-in callback-query [:from :id]) question-callback
                                 #(tg-approvals/answer-callback! safe-telegram! system config opts callback-query %))
           :processed)
@@ -514,7 +528,7 @@
 	               (run-approved-continuation! system config
                                            (assoc opts :user-answer-channel
                                                   (tg-user-answers/scope config chat-id (get-in callback-query [:from :id])))
-                                           chat chat-id session-id tool-name input result))
+	                                           (or (:route-chat opts) chat) chat-id session-id tool-name input result))
 	             system
 	             config
 	             opts
@@ -552,10 +566,16 @@
                                     (fn [cid content _] (send-plain! cid content)))
               send! (fn [cid content]
                       (send-with-markup! cid content {:remove_keyboard true}))
+              key (topics/conversation-key chat)
+              request-id (update-request-id config update)
+              replay-session (when request-id (:session-id (requests/get-request (:store system) request-id)))
               reset-policy (cond-> (:session-reset config)
-                             (get @(:active-tasks opts) chat-id) (assoc :mode :none))
-              mapping (tg-sessions/ensure-session! (:store system) chat reset-policy)]
-          (cancel-pending-reply-keyboard! system chat-id)
+                             (or replay-session (stop-command? text) (get @(:active-tasks opts) key))
+                             (assoc :mode :none))
+              mapping (if replay-session
+                        {:session-id replay-session}
+                        (tg-sessions/ensure-session! (:store system) chat reset-policy))]
+          (cancel-pending-reply-keyboard! system key)
           ((:event-sink system) {:event-type :channel.message.received
                                  :entity-type :channel
                                  :entity-id "telegram"
@@ -564,8 +584,8 @@
                                            :chat-id (str chat-id)
                                            :message-id (some-> message :message_id str)
                                            :sender-id (some-> message :from :id str)
-                                           :media-count (tg-media/count-media message)
-                                           :thread-scope (str chat-id)}})
+                                           :media-count (reduce + (map tg-media/count-media (or (:album-messages opts) [message])))
+                                           :thread-scope (str key)}})
           (when-let [reason (:reset-reason mapping)]
             (when-let [event-sink (:event-sink system)]
               (event-sink {:event-type :telegram.session.auto-reset
@@ -581,9 +601,8 @@
                                :daily "Session reset at the daily boundary."
                                "Session reset."))))
           (cond
-            (and (not (str/blank? text))
-                 (= "/stop" (-> text str/trim str/lower-case (str/split #"\s+") first)))
-            (let [result (stop-chat! system opts chat-id (:session-id mapping))]
+            (stop-command? text)
+            (let [result (stop-chat! system opts key (:session-id mapping))]
               (send! chat-id (:content result))
               :processed)
 
@@ -611,7 +630,7 @@
                     (when-let [invoked (seq (tg-commands/invoked-skill-names system (or text "")))]
                       (send! chat-id (str "Skills: "
                                           (str/join ", " (map #(str "/" %) invoked)))))
-                    (let [opts (assoc opts :request-id (update-request-id config update)
+                    (let [opts (assoc opts :request-id request-id
                                            :message-context (message-context message)
                                            :user-answer-channel (tg-user-answers/scope config chat-id (get-in message [:from :id])))]
                       (if (:async-chat? opts)
@@ -622,6 +641,22 @@
                   :processed))))))
 
       :else nil)))
+
+(defn process-update!
+  [system config opts update]
+  (let [store (:store system)
+        message (or (:message update) (get-in update [:callback_query :message]))
+        chat (if (:message update) (topics/chat message) (routed-chat store config message))
+        bot-id (tg-api/bot-id (:bot-token config))]
+    (when (and (:message update) (allowed? config update))
+      (doseq [entry (or (:album-messages opts) [message])]
+        (topics/remember! store bot-id (:id chat) (:message_id entry) (:thread-id chat)))
+      (let [reply (:reply_to_message message)]
+        (when (and reply (= (:id chat) (get-in reply [:chat :id]))
+                   (= (:thread-id chat) (topics/thread-id reply)))
+          (topics/remember! store bot-id (:id chat) (:message_id reply) (:thread-id chat)))))
+    (binding [tg-api/*destination* (tg-api/destination store (:id chat) (:thread-id chat) (:is_forum chat))]
+      (process-routed-update! system config (assoc opts :route-chat chat) update))))
 
 (declare start! stop! health-check)
 
@@ -637,34 +672,39 @@
                    :rich-messages? :boolean
                    :allowlist :map}))
 
-(defrecord TelegramService [system config running? future last-offset opts]
+(defrecord TelegramService [system config running? future last-offset opts dispatcher workers status lease]
   channels/IChannelAdapter
   (describe-adapter [_] (description))
   (adapter-health-check [this] (health-check this))
   (start-adapter! [this] (start! this))
   (stop-adapter! [this] (stop! this))
   (send-adapter-message! [_ destination message]
-    (let [message* (channels/normalize-send-message destination message)]
-      (when (seq (:attachments message*))
+    (let [{:keys [recipient content attachments thread-id]} (channels/normalize-send-message destination message)]
+      (when (seq attachments)
         (channels/unsupported-operation! :send-attachments {:adapter :telegram}))
-      (if (not= false (:rich-messages? config))
-        ((rich-send-fn system config opts) (:recipient message*) (:content message*))
-        (tg-api/send-message! (:bot-token config) (:recipient message*) (:content message*)))))
+      (binding [tg-api/*destination* (tg-api/destination (:store system) recipient thread-id)]
+        (if (not= false (:rich-messages? config))
+          ((rich-send-fn system config opts) recipient content)
+          (tg-api/send-message! (:bot-token config) recipient content)))))
   channels/IChannelTyping
-  (send-adapter-typing! [_ recipient _metadata]
-    (tg-api/send-chat-action! (:bot-token config) recipient "typing")))
+  (send-adapter-typing! [_ recipient metadata]
+    (binding [tg-api/*destination* (tg-api/destination (:store system) recipient (:thread-id metadata))]
+      (tg-api/send-chat-action! (:bot-token config) recipient "typing"))))
 
 (defn create-service
   ([system] (create-service system {}))
-   ([system opts]
-   (->TelegramService system
-                      (get-in system [:config :channel-adapters :telegram])
-                      (atom false)
-                      (atom nil)
-                      (atom nil)
-                      (merge {:active-tasks (atom {})
-                              :async-chat? true}
-                             opts))))
+  ([system opts]
+   (map->TelegramService
+    {:system system
+     :config (get-in system [:config :channel-adapters :telegram])
+     :running? (atom false)
+     :future (atom nil)
+     :last-offset (atom nil)
+     :opts (merge {:active-tasks (atom {})} opts)
+     :dispatcher (atom nil)
+     :workers (atom {})
+     :status (atom {:state :stopped})
+     :lease (atom nil)})))
 
 (defn- current-system [system]
   (if-let [system-ref (:system-ref system)]
@@ -675,35 +715,44 @@
   (and (true? (get-in service [:config :enabled]))
        (not (str/blank? (get-in service [:config :bot-token])))))
 
-(defn- process-polled-update!
-  [system config opts last-offset update]
-  (let [update-id (long (:update_id update))
-        next-offset (inc update-id)
-        system* (current-system system)
-        store (:store system*)
-        inbox-update (if (and (tg-reactions/update-payload update)
-                              (not (reaction-allowed? config update)))
-                       {:update_id update-id}
-                       update)]
-    (sqlite/upsert-channel-inbox-update! store :telegram update-id inbox-update)
-    (let [status (:status (sqlite/get-channel-inbox-update store :telegram update-id))
-          error (when-not (#{"processed" "failed"} status)
-                  (try
-                    (process-update! system* config (assoc opts :wait-for-admission? true) update)
-                    nil
-                    (catch InterruptedException e (throw e))
-                    (catch java.sql.SQLException e (throw e))
-                    (catch Exception e
-                      (if (contains? #{:chat-draining :chat-service-stopped :chat-overloaded}
-                                     (:type (ex-data e)))
-                        (throw e)
-                        e))))]
-      (when-not (#{"processed" "failed"} status)
-        (sqlite/mark-channel-inbox-update! store :telegram update-id
-                                           (if error :failed :processed) (some-> error .getMessage)))
-      (sqlite/save-channel-offset! store :telegram next-offset)
-      (reset! last-offset next-offset)
-      (if error (throw error) next-offset))))
+(defn- inbox-source [config]
+  (str "telegram:" (tg-api/bot-id (:bot-token config))))
+
+(defn- inbox-entry [store config update]
+  (let [id (:update_id update)
+        reaction (tg-reactions/update-payload update)
+        stopped (:stopped_message_generation update)
+        message (or (:message update) (get-in update [:callback_query :message]))
+        callback-id (get-in update [:callback_query :id])
+        allowed (if reaction (reaction-allowed? config update) (allowed? config update))
+        chat (when (and allowed (not reaction) (not stopped))
+               (if (:message update) (topics/chat message) (routed-chat store config message)))
+        control? (or stopped (stop-command? (:text (:message update))))
+        partition (cond
+                    (and (not allowed) callback-id) "!denied-callback"
+                    (not allowed) nil
+                    reaction (str "!reaction:" (get-in reaction [:chat :id]))
+                    control? (str "!stop:" (or (get-in stopped [:chat :id]) (:id chat)))
+                    (:id chat) (str (topics/conversation-key chat))
+                    callback-id "!callback"
+                    :else nil)]
+    {:update_id id
+     :partition partition
+     :album-id (when (and partition allowed (:message update)) (:media_group_id message))
+     :update (cond
+               (and (not allowed) callback-id) {:update_id id :denied_callback_id callback-id}
+               partition update
+               :else {:update_id id})}))
+
+(defn- process-batch! [system config opts cancelled? [update :as updates]]
+  (let [system* (current-system system)
+        album (when (get-in update [:message :media_group_id]) (mapv :message updates))
+        opts* (cond-> (assoc opts :async-chat? false :worker-cancelled? cancelled?)
+                album (assoc :album-messages album))]
+    (if-let [callback-id (:denied_callback_id update)]
+      (tg-approvals/answer-callback! safe-telegram! system* config opts*
+                                     {:id callback-id} "Not allowed." {:alert? true})
+      (process-update! system* config opts* update))))
 
 (defn- poll-error!
   [system operation delay-ms error]
@@ -719,94 +768,119 @@
       (catch Exception e
         (logging/log-error! :telegram/poll-telemetry-failed e {:operation operation})))))
 
-(defn- poll-retry-delay-ms [backoff-ms error]
-  (let [retry-after (get-in (ex-data error) [:body :parameters :retry_after])]
-    (if (pos-int? retry-after)
-      (max backoff-ms (* 1000 (long retry-after)))
-      backoff-ms)))
-
-(defn- poll!
-  [system config opts running? last-offset get-updates-fn poll-options]
-  (loop [backoff-ms 1000]
-    (when @running?
-      (let [result (try
-                     {:updates (get-updates-fn (assoc poll-options :offset @last-offset))}
-                     (catch InterruptedException e (throw e))
-                     (catch Exception e {:error e}))]
-        (if-let [error (:error result)]
-          (let [delay-ms (poll-retry-delay-ms backoff-ms error)]
-            (when @running?
-              (poll-error! system :get-updates delay-ms error)
-              (Thread/sleep delay-ms))
-            (recur (min 30000 (* 2 backoff-ms))))
-          (do
-            (try
-              (doseq [update (:updates result) :while @running?]
-                (process-polled-update! system config opts last-offset update))
-              (catch InterruptedException e (throw e))
-              (catch Exception e
-                (when @running?
-                  (poll-error! system :process-update 1000 e)
-                  (Thread/sleep 1000))))
-            (recur 1000)))))))
+(defn- maintenance! [store system running?]
+  (let [directory (some-> (get-in system [:config :iris :data-dir]) (io/file "telegram-media"))]
+    (while @running?
+      (try
+        (tg-maintenance/sweep! store directory (Instant/now))
+        (catch InterruptedException e (throw e))
+        (catch Exception e
+          (logging/log-error! :telegram/maintenance-failed e {})))
+      (Thread/sleep (* 24 60 60 1000)))))
 
 (defn start!
   [service]
   (when (enabled? service)
-    (let [{:keys [system config running? last-offset opts]} service
-          worker (:future service)
-          get-updates-fn (or (:get-updates-fn opts)
-                             #(tg-api/get-updates! (:bot-token config) %))
-          poll-timeout (or (:poll-timeout-seconds config) 30)
-          poll-limit (or (:poll-limit config) 100)
-          initial-offset (or (:next_offset (sqlite/get-channel-offset (:store system) :telegram))
-                             @last-offset)]
-      (when-not @running?
-        (reset! last-offset initial-offset)
-        (notify-lifecycle! system config opts
-                           :agent-start-notification
-                           agent-started-content)
-        (reset! running? true)
-        (reset! worker
-                (future
-                  (poll! system config opts running? last-offset get-updates-fn
-                         {:timeout poll-timeout :limit poll-limit}))))))
+    (locking service
+      (let [{:keys [system config running? last-offset opts status dispatcher workers lease]} service
+            worker (:future service)
+            store (:store (current-system system))
+            source (inbox-source config)
+            bot-id (tg-api/bot-id (:bot-token config))]
+        (when-not @running?
+          (if-let [release! (tg-transport/acquire-poller! bot-id)]
+            (try
+              (let [offset (sqlite/get-channel-offset store source)
+                    report! (partial poll-error! system)
+                    fetch! (or (:get-updates-fn opts) #(tg-api/get-updates! (:bot-token config) %))
+                    ;; Each start owns its own gate, so a slow request from a stopped poller
+                    ;; cannot enqueue updates under a later start.
+                    gate (atom true)
+                    worker-pool (atom {})
+                    transport {:store store :source source :running? gate :last-offset last-offset
+                               :status status :fetch! fetch! :report! report!
+                               :poll-options {:timeout (or (:poll-timeout-seconds config) 30)
+                                              :limit (or (:poll-limit config) 100)}
+                               :accept! #(inbox/enqueue! store source (mapv (partial inbox-entry store config) %))
+                               :workers worker-pool
+                               :process! (partial process-batch! system config opts)}]
+                (reset! last-offset (:next_offset offset))
+                (reset! status (cond-> {:state :starting}
+                                 (:updated_at offset) (assoc :cursor-at (Instant/parse (:updated_at offset)))))
+                (notify-lifecycle! system config opts :agent-start-notification agent-started-content)
+                (reset! lease release!)
+                (reset! workers worker-pool)
+                (reset! running? true)
+                (reset! dispatcher {:gate gate
+                                    :worker (future (tg-transport/dispatch! transport))
+                                    :maintenance (future (maintenance! store system gate))})
+                (reset! worker (future (tg-transport/poll! transport))))
+              (catch Exception e
+                (release!)
+                (throw e)))
+            (reset! status {:state :lease-conflict :last-error {:type :poller-already-running}}))))))
   service)
 
-(defn- drain-active-tasks!
-  [service timeout-ms]
-  (let [deadline (+ (System/nanoTime) (* 1000000 (long timeout-ms)))
-        system (current-system (:system service))
-        opts (:opts service)]
-    (doseq [[chat-id {:keys [future session-id]}] @(:active-tasks opts)]
-      (when future
-        (let [remaining (max 0 (quot (- deadline (System/nanoTime)) 1000000))
-              result (try (deref future remaining ::timeout)
-                          (catch java.util.concurrent.CancellationException _ nil)
-                          (catch java.util.concurrent.ExecutionException _ nil))]
-          (when (= ::timeout result)
-            (stop-chat! system opts chat-id session-id)))))))
+(defn- await-worker [worker deadline]
+  (try
+    (deref worker (max 0 (quot (- deadline (System/nanoTime)) 1000000)) ::timeout)
+    (catch java.util.concurrent.CancellationException _ nil)
+    (catch java.util.concurrent.ExecutionException _ nil)))
+
+(defn- drain-active-tasks! [service deadline]
+  (let [system (current-system (:system service))
+        opts (:opts service)
+        overdue (filterv #(= ::timeout (await-worker (:done %) deadline))
+                         (vals (some-> service :workers deref deref)))]
+    (doseq [{:keys [cancelled?]} overdue] (reset! cancelled? true))
+    (doseq [[key {:keys [future session-id] :as active}] @(:active-tasks opts)]
+      (when (or (nil? future) (= ::timeout (await-worker future deadline)))
+        (stop-chat! system opts key session-id active true)))
+    (doseq [{:keys [future]} overdue] (future-cancel future))))
 
 (defn stop!
   ([service] (stop! service 5000))
   ([service timeout-ms]
    (when service
-     (let [was-running? @(:running? service)]
-       (reset! (:running? service) false)
-       (when-let [f @(:future service)]
-         (deref f timeout-ms ::timeout)
-         (future-cancel f))
-       (reset! (:future service) nil)
-       (when was-running?
-         (drain-active-tasks! service timeout-ms)
-         (cancel-all-pending-reply-keyboards! (current-system (:system service)))
-         (notify-lifecycle! (:system service) (:config service) (:opts service)
-                            :agent-stop-notification
-                            agent-stopped-content))))
+     (locking service
+       (when @(:running? service)
+         (let [{:keys [gate worker maintenance]} @(:dispatcher service)
+               deadline (+ (System/nanoTime) (* 1000000 (long timeout-ms)))]
+           (reset! (:running? service) false)
+           (reset! gate false)
+           (try
+             (when-let [poller @(:future service)]
+               (future-cancel poller))
+             (when (= ::timeout (await-worker worker deadline)) (future-cancel worker))
+             (future-cancel maintenance)
+             (drain-active-tasks! service deadline)
+             (cancel-all-pending-reply-keyboards! (current-system (:system service)))
+             (notify-lifecycle! (:system service) (:config service) (:opts service)
+                                :agent-stop-notification agent-stopped-content)
+             (finally
+               (when-let [release! @(:lease service)] (release!))
+               (reset! (:lease service) nil)
+               (reset! (:future service) nil)
+               (reset! (:dispatcher service) nil)
+               (reset! (:status service) {:state :stopped})))))))
    service))
 
+(defn- worker-running? [worker]
+  (boolean (and worker (not (realized? worker)))))
+
 (defn health-check [service]
-  {:healthy true
-   :enabled (boolean (enabled? service))
-   :running (boolean (some-> service :running? deref))
-   :last-offset (some-> service :last-offset deref)})
+  (let [{:keys [state poll-started-at] :as status} (some-> service :status deref)
+        enabled (boolean (enabled? service))
+        polling (worker-running? (some-> service :future deref))
+        dispatching (worker-running? (some-> service :dispatcher deref :worker))
+        stalled? (boolean (and (= :polling state) poll-started-at
+                               (.isBefore ^Instant poll-started-at (.minusSeconds (Instant/now) 95))))]
+    (merge (into {} (map (fn [[k v]] [k (if (instance? Instant v) (str v) v)]))
+                 (dissoc status :cursor-at))
+           {:healthy (or (not enabled) (and polling dispatching (not stalled?) (nil? (:last-error status))))
+            :enabled enabled
+            :started (boolean (some-> service :running? deref))
+            :running polling
+            :dispatcher-running dispatching
+            :stalled stalled?
+            :last-offset (some-> service :last-offset deref)})))

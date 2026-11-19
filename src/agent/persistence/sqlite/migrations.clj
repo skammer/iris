@@ -10,7 +10,7 @@
    (java.nio.charset StandardCharsets)
    (java.security MessageDigest)))
 
-(def latest-schema-version 24)
+(def latest-schema-version 25)
 
 (def ^:private metadata-table "schema_migration_meta")
 
@@ -134,6 +134,11 @@
     :id "024-telegram-reactions"
     :name "telegram-reactions"
     :up-resource "agent/persistence/sqlite/migrations/024-telegram-reactions.up.sql"
+    :irreversible? true}
+   {:version 25
+    :id "025-telegram-inbox"
+    :name "telegram-inbox"
+    :up-resource "agent/persistence/sqlite/migrations/025-telegram-inbox.up.sql"
     :irreversible? true}])
 
 (defn descriptor-by-version [version]

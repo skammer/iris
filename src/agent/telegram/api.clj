@@ -1,12 +1,15 @@
 (ns agent.telegram.api
   "Telegram Bot API client and send helpers."
   (:require
+   [agent.logging :as logging]
    [agent.telegram.format :as fmt]
    [agent.telegram.rich :as rich]
+   [agent.telegram.topics :as topics]
    [cheshire.core :as json]
    [clj-http.client :as http]
    [clojure.java.io :as io]
-   [clojure.string :as str]))
+   [clojure.string :as str])
+  (:import (java.io ByteArrayOutputStream InputStream)))
 
 (def ^:private telegram-api "https://api.telegram.org")
 (def ^:private max-message-chars 4096)
@@ -26,6 +29,32 @@
 
 (defn bot-id [token]
   (or (second (re-find #"^(\d+):" (or token ""))) "default"))
+
+(def ^:dynamic *destination* nil)
+
+(defn destination
+  ([store chat-id thread-id] (destination store chat-id thread-id false))
+  ([store chat-id thread-id forum?]
+   {:store store :chat-id chat-id :thread-id thread-id :forum? forum?}))
+
+(def ^:private topic-methods
+  #{"sendMessage" "sendRichMessage" "sendMessageDraft" "sendRichMessageDraft"
+    "sendChatAction" "sendPhoto" "sendDocument"})
+
+(defn- target [method chat-id]
+  (when (and (topic-methods method) (some? chat-id)
+             (= (str chat-id) (str (:chat-id *destination*))))
+    *destination*))
+
+(defn- record-sent-message! [token route result]
+  (when (and (:store route) (:message_id result))
+    (try
+      (topics/remember! (:store route) (bot-id token)
+                        (or (get-in result [:chat :id]) (:chat-id route))
+                        (:message_id result) (or (topics/thread-id result) (:thread-id route)))
+      (catch Exception e
+        (logging/log-error! :telegram/message-topic-write-failed e {}))))
+  result)
 
 (defn- perform-http!
   [method f]
@@ -50,28 +79,38 @@
 
 (defn request!
   [token method body]
-  (checked-result (perform-http! method
+  (let [route (target method (:chat_id body))
+        thread-id (or (:thread-id route) (when (and (:forum? route) (= "sendChatAction" method)) 1))
+        payload (cond-> body thread-id (assoc :message_thread_id thread-id))]
+    (record-sent-message!
+     token route
+     (checked-result (perform-http! method
                     #(http/post (api-url token method)
-                                {:body (json/generate-string body)
+                                {:body (json/generate-string payload)
                                  :content-type :json
                                  :accept :json
                                  :as :text
                                  :throw-exceptions false
                                  :socket-timeout 70000
                                  :conn-timeout 10000}))
-                  method))
+                     method))))
 
 (defn multipart-request!
   [token method parts]
-  (checked-result (perform-http! method
+  (let [route (target method (some #(when (= "chat_id" (:name %)) (:content %)) parts))
+        payload (cond-> parts (:thread-id route)
+                  (conj {:name "message_thread_id" :content (str (:thread-id route))}))]
+    (record-sent-message!
+     token route
+     (checked-result (perform-http! method
                     #(http/post (api-url token method)
-                                {:multipart parts
+                                {:multipart payload
                                  :accept :json
                                  :as :text
                                  :throw-exceptions false
                                  :socket-timeout 70000
                                  :conn-timeout 10000}))
-                  method))
+                     method))))
 
 (defn get-file!
   [token file-id]
@@ -81,18 +120,32 @@
   (str telegram-api "/file/bot" token "/" file-path))
 
 (defn download-file!
-  [token file-path]
-  (let [response (perform-http! "downloadFile"
-                   #(http/get (file-download-url token file-path)
-                              {:as :byte-array
-                               :throw-exceptions false
-                               :socket-timeout 70000
-                               :conn-timeout 10000}))]
-    (if (<= 200 (:status response 0) 299)
-      (:body response)
-      (throw (ex-info "Telegram file download failed"
-                      {:type :telegram-file-download-error
-                       :status (:status response)})))))
+  ([token file-path] (download-file! token file-path (* 20 1024 1024)))
+  ([token file-path limit]
+   (when-not (and (integer? limit) (<= 0 limit))
+     (throw (ex-info "Invalid Telegram attachment byte limit" {:type :validation-failed})))
+   (perform-http!
+    "downloadFile"
+    (fn []
+      (let [{:keys [status body]}
+            (http/get (file-download-url token file-path)
+                      {:as :stream :throw-exceptions false
+                       :socket-timeout 70000 :conn-timeout 10000})]
+        (with-open [^InputStream stream (or body (InputStream/nullInputStream))]
+          (when-not (<= 200 status 299)
+            (throw (ex-info "Telegram file download failed"
+                            {:type :telegram-file-download-error :status status})))
+          (let [buffer (byte-array 16384)
+                output (ByteArrayOutputStream.)]
+            (loop [total 0]
+              (let [n (.read stream buffer 0 (int (min (alength buffer) (inc (- limit total)))))]
+                (cond
+                  (= -1 n) (.toByteArray output)
+                  (> (+ total n) limit)
+                  (throw (ex-info "Telegram attachment byte limit exceeded"
+                                  {:type :telegram-media-too-large :max-download-bytes limit}))
+                  :else (do (.write output buffer 0 n)
+                            (recur (+ total n)))))))))))))
 
 (defn get-updates!
   [token {:keys [offset timeout limit]

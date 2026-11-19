@@ -46,6 +46,7 @@
       [:map {:closed true}
        [:kind [:or [:enum :channel] [:enum "channel"]]]
        [:adapter [:or :keyword :string]]
+       [:thread-id {:optional true} [:int {:min 1}]]
        [:recipient [:or :int :string]]]]]]
    [:notify-on-error {:optional true} :boolean]])
 
@@ -58,7 +59,8 @@
 
 (defn- origin [context]
   (when-let [recipient (:telegram-chat-id context)]
-    {:adapter :telegram :recipient recipient}))
+    (cond-> {:adapter :telegram :recipient recipient}
+      (:telegram-thread-id context) (assoc :thread-id (:telegram-thread-id context)))))
 
 (defn- relative-at [input]
   (let [value (get-in input [:schedule :at])]

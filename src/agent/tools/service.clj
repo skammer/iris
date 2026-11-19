@@ -186,7 +186,7 @@
          shell-cfg (get cfg :shell)
          todo-cfg (get cfg :todo)
          mcp-cfg (get cfg :mcp)
-         telegram-cfg (get channel-adapters-cfg :telegram)
+         telegram-cfg (assoc (get channel-adapters-cfg :telegram) :store store)
          wasm-bundles-cfg (get cfg :wasm-bundles)
          policy-hook (create-tool-policy-hook cfg)
          registry (tools/create-registry

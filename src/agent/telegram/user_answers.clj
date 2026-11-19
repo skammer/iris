@@ -6,10 +6,11 @@
    [agent.persistence.sqlite.user-answer-waits :as waits]
    [agent.runtime.user-answer :as user-answer]
    [agent.telegram.api :as api]
+   [agent.telegram.topics :as topics]
    [clojure.string :as str]))
 
 (defn scope [config chat-id user-id]
-  (user-answer/telegram-scope (api/bot-id (:bot-token config)) chat-id user-id))
+  (user-answer/telegram-scope (api/bot-id (:bot-token config)) chat-id user-id (:thread-id api/*destination*)))
 
 (defn callback [data]
   (when-let [[_ id action] (re-matches #"uq:([0-9a-f-]{36}):(\d{1,2}|cancel)" (or data ""))]
@@ -44,7 +45,8 @@
 (defn respond! [system config opts chat-id user-id {:keys [show? cancel? wait-id] :as response} ack!]
   (let [store (:store system)
         scope (scope config chat-id user-id)
-        session-id (:session-id (sqlite/get-channel-session-mapping store :telegram chat-id))]
+        session-key (topics/conversation-key chat-id (:thread-id api/*destination*))
+        session-id (:session-id (sqlite/get-channel-session-mapping store :telegram session-key))]
     (cond
       show?
       (let [wait (waits/selected-wait store session-id scope)]

@@ -12,9 +12,12 @@
 (def tool-names #{:ask_user :telegram_ask})
 (def web-scope {:type "web"})
 
-(defn telegram-scope [bot-id chat-id user-id]
-  (when (and bot-id chat-id user-id)
-    {:type "telegram" :bot-id (str bot-id) :chat-id (str chat-id) :user-id (str user-id)}))
+(defn telegram-scope
+  ([bot-id chat-id user-id] (telegram-scope bot-id chat-id user-id nil))
+  ([bot-id chat-id user-id thread-id]
+   (when (and bot-id chat-id user-id)
+     (cond-> {:type "telegram" :bot-id (str bot-id) :chat-id (str chat-id) :user-id (str user-id)}
+       thread-id (assoc :thread-id thread-id)))))
 
 (defn public-state [wait]
   (select-keys wait [:id :session-id :request-id :step :tool-call-id :question :choices
@@ -91,7 +94,8 @@
      :messages [{:role "user" :content text}]
      :user-message-metadata {:user-answer-wait-id id :parent-request-id (:request-id wait)}
      :context (cond-> (assoc (select-keys scope [:workspace-root :working-dir]) :permissions permissions)
-                (= "telegram" (:type channel)) (assoc :telegram-chat-id (parse-long (:chat-id channel))))
+                (= "telegram" (:type channel)) (assoc :telegram-chat-id (parse-long (:chat-id channel)))
+                (:thread-id channel) (assoc :telegram-thread-id (:thread-id channel) :telegram-topic-scoped? true))
      :user-answer-channel channel
      :permission-profile profile
      :tool-bundle (some-> (:tool-bundle scope) keyword)

@@ -2,6 +2,7 @@
   "Telegram chat to Iris session mapping."
   (:require
    [agent.persistence.sqlite :as sqlite]
+   [agent.telegram.topics :as topics]
    [clojure.string :as str])
   (:import
    (java.time Instant LocalTime ZoneId)))
@@ -17,7 +18,8 @@
       (str (:id chat))))
 
 (defn- session-title [chat]
-  (str "Telegram: " (chat-title chat)))
+  (str "Telegram: " (chat-title chat)
+       (when-let [thread-id (:thread-id chat)] (str " · " (or (:topic-title chat) (str "Topic " thread-id))))))
 
 (defn- normalize-mode [mode]
   (let [mode* (cond
@@ -64,7 +66,7 @@
      (sqlite/ensure-channel-session!
       store
       {:source :telegram
-       :external-chat-id (:id chat)
+       :external-chat-id (topics/conversation-key chat)
        :title (session-title chat)
        :metadata metadata
        :now (str now)
@@ -76,7 +78,7 @@
   (sqlite/reset-channel-session!
    store
     {:source :telegram
-     :external-chat-id (:id chat)
+     :external-chat-id (topics/conversation-key chat)
      :title (session-title chat)
      :metadata {:chat chat
                 :session-reset-tracked? true}}))

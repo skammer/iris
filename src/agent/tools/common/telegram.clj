@@ -6,6 +6,7 @@
   (:require
    [agent.persistence.sqlite.telegram-reactions :as reactions]
    [agent.telegram.api :as telegram-api]
+   [agent.telegram.topics :as topics]
    [agent.tools.core :as tools]
    [clojure.java.io :as io]
    [clojure.string :as str]))
@@ -20,6 +21,9 @@
   (when (or (not (string? value)) (str/blank? value))
     (throw (tools/validation-error (str (name tool-name) " requires non-blank " (name field))
                                    {:tool-name tool-name :field field}))))
+
+(defn- destination [store context chat-id]
+  (telegram-api/destination store chat-id (:telegram-thread-id context)))
 
 (defn- reaction-message-id
   [tool-name {:keys [target message-id]} context]
@@ -56,14 +60,15 @@
             chat-id (require-chat-id! context tool-name)
             message-id (reaction-message-id tool-name input context)]
         (cond-> {:events (reactions/recent store (telegram-api/bot-id bot-token)
-                                          chat-id message-id limit)}
+                                          chat-id message-id limit (:telegram-thread-id context)
+                                          (:telegram-topic-scoped? context))}
           (:telegram-message-id context)
           (assoc :current-message-id (:telegram-message-id context))
           (:telegram-reply-message-id context)
           (assoc :replied-to-message-id (:telegram-reply-message-id context)))))}))
 
 (defn create-react-tool
-  [{:keys [bot-token]}]
+  [{:keys [bot-token store]}]
   (tools/create-tool
    {:description
     (tools/create-tool-description
@@ -82,7 +87,14 @@
             target-id (reaction-message-id tool-name
                                            (cond-> input
                                              (not (or target message-id)) (assoc :target "current"))
-                                           context)]
+                                           context)
+            topic (topics/thread-for store (telegram-api/bot-id bot-token) chat-id target-id)
+            expected (or (:telegram-thread-id context) 0)]
+        (when (or (and (:telegram-topic-scoped? context) (not= expected topic))
+                  (and (some? topic) (not= expected topic)))
+          (throw (tools/tool-error :telegram-message-outside-topic
+                                   "Telegram message is outside the current topic or its topic is unknown"
+                                   {:message-id target-id})))
         (when (some? emoji)
           (require-non-blank! tool-name :emoji emoji))
         (when-not (true? (telegram-api/set-message-reaction! bot-token chat-id target-id emoji))
@@ -125,7 +137,7 @@
       file)))
 
 (defn create-send-photo-tool
-  [{:keys [bot-token]}]
+  [{:keys [bot-token store]}]
   (tools/create-tool
    {:description
     (tools/create-tool-description
@@ -142,11 +154,12 @@
             photo (:photo input)
             caption (:caption input)]
         (require-non-blank! :telegram_send_photo :photo photo)
-        (telegram-api/send-photo! bot-token chat-id photo caption)
+        (binding [telegram-api/*destination* (destination store context chat-id)]
+          (telegram-api/send-photo! bot-token chat-id photo caption))
         {:sent true :chat-id chat-id :photo photo :caption caption}))}))
 
 (defn create-send-document-tool
-  [{:keys [bot-token document-roots max-document-bytes]
+  [{:keys [bot-token store document-roots max-document-bytes]
     :or {document-roots ["."]
          max-document-bytes (* 20 1024 1024)}}]
   (let [roots (mapv canonical-path document-roots)]
@@ -175,10 +188,12 @@
                                          {:path (.getCanonicalPath file)
                                           :size (.length file)
                                           :max-document-bytes max-document-bytes})))
-              (telegram-api/send-document-file! bot-token chat-id file caption)
+              (binding [telegram-api/*destination* (destination store context chat-id)]
+                (telegram-api/send-document-file! bot-token chat-id file caption))
               {:sent true :chat-id chat-id :document (.getCanonicalPath file) :caption caption :uploaded? true})
             (do
-              (telegram-api/send-document! bot-token chat-id document caption)
+              (binding [telegram-api/*destination* (destination store context chat-id)]
+                (telegram-api/send-document! bot-token chat-id document caption))
               {:sent true :chat-id chat-id :document document :caption caption}))))})))
 
 (defn- keyboard-rows [choices]
@@ -195,7 +210,7 @@
     (assoc :input_field_placeholder input-placeholder)))
 
 (defn create-ask-tool
-  [{:keys [bot-token reply-keyboards ask-timeout-seconds]}]
+  [{:keys [bot-token store reply-keyboards ask-timeout-seconds]}]
   (let [reply-keyboards (or reply-keyboards (atom {}))
         timeout-ms (* 1000 (long (or ask-timeout-seconds 3600)))]
   (tools/create-tool
@@ -218,24 +233,26 @@
           (require-chat-id! context :telegram_ask)
           (park! input context))
         (let [chat-id (require-chat-id! context :telegram_ask)
+            key (topics/conversation-key chat-id (:telegram-thread-id context))
             question (:question input)
             choices (mapv str (:choices input))
             ask-id (str (java.util.UUID/randomUUID))
-            previous (get @reply-keyboards chat-id)]
+            previous (get @reply-keyboards key)]
         (require-non-blank! :telegram_ask :question question)
         (doseq [choice choices]
           (require-non-blank! :telegram_ask :choices choice))
-        (swap! reply-keyboards assoc chat-id {:id ask-id})
+        (swap! reply-keyboards assoc key {:id ask-id})
         (some-> (:future previous) future-cancel)
-        (try
-          (telegram-api/send-message-with-reply-markup!
+        (binding [telegram-api/*destination* (destination store context chat-id)]
+          (try
+            (telegram-api/send-message-with-reply-markup!
            bot-token
            chat-id
            question
            (reply-keyboard (assoc input :choices choices)))
           (let [expiry (future
                          (Thread/sleep timeout-ms)
-                         (when (= ask-id (:id (get @reply-keyboards chat-id)))
+                         (when (= ask-id (:id (get @reply-keyboards key)))
                            (try
                              (telegram-api/send-message-with-reply-markup!
                               bot-token chat-id "Question expired."
@@ -243,21 +260,21 @@
                              (finally
                                (swap! reply-keyboards
                                       (fn [pending]
-                                        (if (= ask-id (:id (get pending chat-id)))
-                                          (dissoc pending chat-id)
+                                        (if (= ask-id (:id (get pending key)))
+                                          (dissoc pending key)
                                           pending)))))))]
             (swap! reply-keyboards
                    (fn [pending]
-                     (if (= ask-id (:id (get pending chat-id)))
-                       (assoc-in pending [chat-id :future] expiry)
+                     (if (= ask-id (:id (get pending key)))
+                       (assoc-in pending [key :future] expiry)
                        (do (future-cancel expiry) pending)))))
           (catch Exception e
             (swap! reply-keyboards
                    (fn [pending]
-                     (if (= ask-id (:id (get pending chat-id)))
-                       (dissoc pending chat-id)
+                     (if (= ask-id (:id (get pending key)))
+                       (dissoc pending key)
                        pending)))
-            (throw e)))
+            (throw e))))
         {:sent true
          :chat-id chat-id
          :awaiting-reply true
