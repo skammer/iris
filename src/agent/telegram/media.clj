@@ -147,11 +147,9 @@
       (str (.toAbsolutePath path)))))
 
 (defn- media-block!
-  [config opts message index descriptor]
+  [config opts message index descriptor limit]
   (let [token (:bot-token config)
-        limit (max-download-bytes config)
-        get-file (or (:get-file-fn opts) tg-api/get-file!)
-        download-file (or (:download-file-fn opts) tg-api/download-file!)]
+        get-file (or (:get-file-fn opts) tg-api/get-file!)]
     (ensure-download-size! limit descriptor)
     (let [file (get-file token (:file-id descriptor))
           file-path (:file_path file)]
@@ -161,7 +159,11 @@
         (throw (ex-info "Telegram getFile response missing file_path"
                         {:type :telegram-file-path-missing
                          :file-id (:file-id descriptor)})))
-      (let [bytes (download-file token file-path)
+      (let [bytes (if-let [download! (:download-file-fn opts)]
+                    (download! token file-path)
+                    (tg-api/download-file! token file-path limit))
+            size (alength ^bytes bytes)
+            _ (ensure-download-size! limit (assoc descriptor :file-size size))
             filename (infer-filename descriptor file-path)
             media-type (or (:media-type descriptor) "application/octet-stream")
             local-path (persist-media! (:media-dir opts) message index filename bytes)]
@@ -172,7 +174,8 @@
                                    local-path (assoc :local-path local-path))}
                   (:alt descriptor) (assoc :alt (:alt descriptor))
                   filename (assoc :filename filename))
-         :local-path local-path}))))
+         :local-path local-path
+         :size size}))))
 
 (defn- default-media-prompt [descriptors]
   (let [kinds (->> descriptors (map (comp name :kind)) distinct (str/join ", "))]
@@ -180,14 +183,20 @@
 
 (defn user-content!
   [config opts message]
-  (let [text (or (:text message)
-                 (:caption message)
-                 (rich/message->markdown message))
-        descriptors* (vec (keep identity (descriptors message)))
-        media-results (mapv (fn [index descriptor]
-                              (media-block! config opts message index descriptor))
-                            (range)
-                            descriptors*)
+  (let [messages (or (:album-messages opts) [message])
+        texts (keep #(or (:text %) (:caption %) (rich/message->markdown %)) messages)
+        text (when (seq texts) (str/join "\n\n" (distinct texts)))
+        attachments (for [entry messages [index descriptor] (map-indexed vector (descriptors entry))
+                          :when descriptor]
+                      [entry index descriptor])
+        descriptors* (mapv last attachments)
+        media-results (:results
+                       (reduce (fn [{:keys [remaining results]} [entry index descriptor]]
+                                 (let [result (media-block! config opts entry index descriptor remaining)]
+                                   {:remaining (- remaining (:size result))
+                                    :results (conj results result)}))
+                               {:remaining (max-download-bytes config) :results []}
+                               attachments))
         media-blocks (mapv :block media-results)
         local-paths (into [] (keep :local-path) media-results)
         prompt* (or (some-> text str/trim not-empty)

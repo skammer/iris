@@ -5,7 +5,7 @@
    [agent.system.events :as system-events]
    [agent.telegram :as telegram]
    [agent.telegram.api :as api]
-   [agent.telegram.test-support :refer [chat-stub temp-db-path update-for]]
+   [agent.telegram.test-support :refer [chat-stub eventually temp-db-path update-for]]
    [agent.tools.common.telegram :as telegram-tools]
    [agent.tools.core :as tools]
    [clojure.java.io :as io]
@@ -19,7 +19,6 @@
         opts {:send-message-fn (fn [& _])
               :send-chat-action-fn (fn [& _])
               :send-message-draft-fn (fn [& _])}
-        offset (atom nil)
         emoji {:type "emoji" :emoji "👍"}
         change {:chat {:id -100} :message_id 50 :date 101
                 :user {:id 7} :old_reaction [] :new_reaction [emoji]}
@@ -36,13 +35,18 @@
         read-tool (telegram-tools/create-list-reactions-tool store config)
         react-tool (telegram-tools/create-react-tool config)
         calls (atom [])
-        seen (atom nil)]
+        seen (atom nil)
+        updates (atom [individual counts removal blocked bot-change bot-change])
+        service (telegram/create-service
+                 (assoc-in system [:config :channel-adapters :telegram] (assoc config :enabled true))
+                 (assoc opts :get-updates-fn (fn [_] (first (swap-vals! updates (constantly []))))))]
     (try
       (with-redefs [chat/run! (fn [& _] (throw (AssertionError. "Reaction started a turn")))]
-        (doseq [update [individual counts removal blocked bot-change bot-change]]
-          (#'telegram/process-polled-update! system config opts offset update)))
-      (is (= 6 @offset))
-      (is (= "{\"update_id\":4}" (:raw_json (sqlite/get-channel-inbox-update store :telegram 4))))
+        (telegram/start! service)
+        (is (eventually #(= "processed" (:status (sqlite/get-channel-inbox-update store "telegram:123" 3)))))
+        (telegram/stop! service 1000))
+      (is (= 6 (:last-offset (telegram/health-check service))))
+      (is (= "{\"update_id\":4}" (:raw_json (sqlite/get-channel-inbox-update store "telegram:123" 4))))
       (is (empty? (sqlite/list-channel-session-mappings store :telegram)))
       (is (= :processed (telegram/process-update! system config opts removal)))
       (is (empty? (:events (tools/execute read-tool {} {:telegram-chat-id -200}))))
@@ -78,5 +82,6 @@
                             (tools/execute react-tool {:emoji "👍" :target "reply"}
                                            {:telegram-chat-id -100})))
       (finally
+        (telegram/stop! service 1000)
         (sqlite/close-store! store)
         (io/delete-file path true)))))

@@ -21,12 +21,13 @@
          target0 (:target notification)
          target (if (= :origin (some-> (:kind target0) keyword))
                   (when (and (:adapter origin) (:recipient origin))
-                    {:kind :channel :adapter (:adapter origin) :recipient (:recipient origin)})
+                    (assoc (select-keys origin [:adapter :recipient :thread-id]) :kind :channel))
                   target0)
          target* (when target
-                   {:kind :channel
+                   (cond-> {:kind :channel
                     :adapter (some-> (:adapter target) keyword)
-                    :recipient (:recipient target)})]
+                    :recipient (:recipient target)}
+                     (:thread-id target) (assoc :thread-id (:thread-id target))))]
      (when-not (contains? policies policy)
        (throw (ex-info "notification policy must be never, always, or agent"
                        {:type :validation-failed :field :notification.policy :value policy})))
@@ -75,6 +76,7 @@
                         (channels/send-channel-message!
                          adapter
                          (channels/create-send-message content (:recipient target)
+                                                       :thread-id (:thread-id target)
                                                        :metadata {:format :markdown :source :cron :run-id run-id
                                                                   :delivery-id run-id}))
                         nil

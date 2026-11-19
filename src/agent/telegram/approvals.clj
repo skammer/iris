@@ -2,6 +2,7 @@
   "Telegram inline-keyboard tool approvals."
   (:require
    [agent.telegram.api :as tg-api]
+   [agent.telegram.topics :as topics]
    [agent.runtime.approval-wait :as approval-wait]
    [agent.tools.approvals :as tool-approvals]
    [agent.tools.core :as tools]
@@ -219,7 +220,9 @@
         send! (or (:send-message-fn opts)
                   (fn [cid text] (tg-api/send-message! (:bot-token config) cid text)))
         actor* (actor callback-query)]
-    (approval-wait/assert-telegram-scope! (:store system) approval-id chat-id)
+    (approval-wait/assert-telegram-scope! (:store system) approval-id chat-id
+                                         (or (topics/thread-id (:message callback-query))
+                                             (:thread-id tg-api/*destination*)))
     (case action
       :deny
       (let [{:keys [already?]} (ensure-denied! (:store system) approval-id actor*)]

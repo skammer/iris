@@ -39,7 +39,8 @@
         _ (verify-contract! description expected-contract approval-id)
         scope* (cond-> (assoc (select-keys scope [:allowed-tools :allowed-actions :workspace-root :working-dir :delegated?
                                                  :tool-scopes :scopes :request-attempt-id :telegram-chat-id
-                                                 :telegram-message-id :telegram-reply-message-id :tool-bundle])
+                                                 :telegram-message-id :telegram-reply-message-id :telegram-thread-id
+                                                 :telegram-topic-scoped? :tool-bundle])
                               :permission-profile profile :user user
                               :permissions (set (or (:permissions scope) (profile-permissions system profile)))
                               :policy-revision (security/sha256-hex
@@ -77,11 +78,14 @@
           (select-keys [:session-id :request-id :step :tool-call-id :phase :output-ref
                         :error-type :claimed-at :settled-at])))
 
-(defn assert-telegram-scope! [store approval-id chat-id]
-  (when-let [wait (waits/get-wait store approval-id)]
-    (when-not (= (str chat-id) (some-> wait :scope :telegram-chat-id str))
-      (throw (tools/tool-error :approval-forbidden "Approval belongs to another channel scope"
-                               {:approval-id approval-id})))))
+(defn assert-telegram-scope!
+  ([store approval-id chat-id] (assert-telegram-scope! store approval-id chat-id nil))
+  ([store approval-id chat-id thread-id]
+   (when-let [{:keys [scope]} (waits/get-wait store approval-id)]
+     (when-not (and (= (str chat-id) (some-> scope :telegram-chat-id str))
+                    (= thread-id (:telegram-thread-id scope)))
+       (throw (tools/tool-error :approval-forbidden "Approval belongs to another channel scope"
+                                {:approval-id approval-id}))))))
 
 (defn- ensure-action! [description input restrictions]
   (when-let [allowed (get restrictions (:name description))]
@@ -115,7 +119,7 @@
       (ensure-action! description input restrictions))
     (approvals/parked-resumption-context
      (merge (select-keys scope [:workspace-root :working-dir :delegated? :tool-scopes :scopes :telegram-chat-id
-                                :telegram-message-id :telegram-reply-message-id
+                                :telegram-message-id :telegram-reply-message-id :telegram-thread-id :telegram-topic-scoped?
                                 :request-attempt-id :user :tool-bundle :mcp-contract])
             {:session-id session-id :request-id request-id :tool-step step :tool-call-id tool-call-id
              :approval-id approval-id :permissions permissions :yolo? false}))))

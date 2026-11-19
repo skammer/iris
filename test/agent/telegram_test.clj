@@ -4,8 +4,11 @@
    [agent.channels.core :as channels]
    [agent.chat :as chat]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.common :as db]
+   [agent.persistence.sqlite.telegram-inbox :as inbox]
    [agent.system.events :as system-events]
    [agent.telegram :as telegram]
+   [agent.telegram.transport :as transport]
    [clojure.java.io :as io]
    [clojure.string :as str]
    [clojure.test :refer [deftest is ]]))
@@ -94,38 +97,51 @@
         (sqlite/close-store! store)
         (io/delete-file path true)))))
 
-(deftest telegram-polling-waits-for-admission-and-skips-processed-update
+(deftest telegram-poller-checkpoints-while-another-chat-is-running
   (let [path (temp-db-path)
-        store (sqlite/create-store {:path path})
-        system {:store store :event-bus (system-events/create-event-bus) :event-sink identity}
-        config {:bot-token "735:fixture" :allowlist {:allow-all? true}}
-        opts {:async-chat? true :active-tasks (atom {})
-              :send-message-fn (fn [& _]) :send-message-draft-fn (fn [& _])
-              :send-chat-action-fn (fn [& _])}
-        entered (promise) calls (atom []) hold (promise)
-        offset (atom 10) update (update-for 10 100 7 "unprocessed")
-        process! #(#'telegram/process-polled-update! system config opts offset update)]
+        store (sqlite/create-store {:path path :evict-on-close? true})
+        system {:store store :event-bus (system-events/create-event-bus) :event-sink identity
+                :config {:channel-adapters {:telegram {:enabled true :bot-token "735:fixture"
+                                                       :allowlist {:allow-all? true}}}}}
+        enter (promise)
+        release (promise)
+        other-chat (promise)
+        polls (atom [])
+        calls (atom [])
+        service (telegram/create-service
+                 system
+                 {:send-message-fn (fn [& _])
+                  :send-message-draft-fn (fn [& _])
+                  :send-chat-action-fn (fn [& _])
+                  :get-updates-fn (fn [{:keys [offset]}]
+                                    (swap! polls conj offset)
+                                    (case offset
+                                      nil [(update-for 10 100 7 "first")]
+                                      11 [(update-for 10 100 7 "first")
+                                          (update-for 11 100 7 "next")
+                                          (update-for 12 200 7 "other")]
+                                      []))})]
     (try
-      (with-redefs [chat/run! (fn [_ _] (throw (ex-info "retry later" {:type :chat-draining})))]
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"retry later" (process!)))
-        (is (= 10 @offset))
-        (is (= "received" (:status (sqlite/get-channel-inbox-update store :telegram 10)))))
-      (with-redefs [chat/run! (fn [_ {:keys [request-id on-admitted!]}]
-                                (swap! calls conj request-id)
-                                (deliver entered true)
-                                @hold
-                                (on-admitted!)
-                                {:content "done"})]
-        (let [poll (future (process!))]
-          (is (true? (deref entered 3000 false)))
-          (is (= 10 @offset))
-          (deliver hold true)
-          (is (= 11 (deref poll 3000 nil)))
-          (is (= 11 (process!)))
-          (is (= ["telegram:735:10"] @calls))
-          (is (eventually #(empty? @(:active-tasks opts))))))
+      (with-redefs [chat/run! (chat-stub
+                               (fn [{:keys [request-id]} _]
+                                 (swap! calls conj request-id)
+                                 (case request-id
+                                   "telegram:735:10" (do (deliver enter true) @release)
+                                   "telegram:735:12" (deliver other-chat true)
+                                   nil)
+                                 {:content "done"}))]
+        (telegram/start! service)
+        (is (true? (deref enter 3000 false)))
+        (is (true? (deref other-chat 3000 false)))
+        (is (= [nil 11 13] (take 3 @polls)))
+        (is (= "received" (:status (sqlite/get-channel-inbox-update store "telegram:735" 10))))
+        (is (not-any? #{"telegram:735:11"} @calls))
+        (deliver release true)
+        (is (eventually #(= "processed" (:status (sqlite/get-channel-inbox-update store "telegram:735" 11)))))
+        (is (= {"telegram:735:10" 1 "telegram:735:11" 1 "telegram:735:12" 1} (frequencies @calls))))
       (finally
-        (deliver hold true)
+        (deliver release true)
+        (telegram/stop! service 1000)
         (sqlite/close-store! store)
         (io/delete-file path true)))))
 
@@ -364,24 +380,22 @@
 
 (deftest telegram-poll-respects-server-retry-after
   (let [error (ex-info "Flood control" {:status 429 :body {:parameters {:retry_after 15}}})]
-    (is (= 15000 (#'telegram/poll-retry-delay-ms 1000 error)))
-    (is (= 30000 (#'telegram/poll-retry-delay-ms 30000 error)))
-    (is (= 4000 (#'telegram/poll-retry-delay-ms 4000 (ex-info "Offline" {}))))))
+    (is (= 15000 (transport/retry-delay-ms 1000 error)))
+    (is (= 30000 (transport/retry-delay-ms 30000 error)))
+    (is (= 4000 (transport/retry-delay-ms 4000 (ex-info "Offline" {}))))))
 
-(deftest telegram-checkpoint-failure-keeps-successful-inbox-outcome
+(deftest telegram-checkpoint-and-inbox-share-one-transaction
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path :evict-on-close? true})
-        offset (atom 10)
-        calls (atom 0)
-        process! #(#'telegram/process-polled-update! {:store store} {} {} offset (update-for 10 100 7 "hello"))]
+        entry {:update_id 10 :partition "100" :update (update-for 10 100 7 "hello")}]
     (try
-      (with-redefs [telegram/process-update! (fn [& _] (swap! calls inc))]
-        (with-redefs [sqlite/save-channel-offset! (fn [& _] (throw (ex-info "checkpoint failed" {})))]
-          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"checkpoint failed" (process!))))
-        (is (= 10 @offset))
-        (is (= "processed" (:status (sqlite/get-channel-inbox-update store :telegram 10))))
-        (is (= 11 (process!)))
-        (is (= 1 @calls)))
+      (db/with-connection store
+        #(db/execute-ddl! % "CREATE TRIGGER checkpoint_failure BEFORE INSERT ON channel_offsets
+                             BEGIN SELECT raise(ABORT, 'checkpoint failed'); END"))
+      (is (thrown-with-msg? java.sql.SQLException #"checkpoint failed"
+                            (inbox/enqueue! store "telegram:99" [entry])))
+      (is (nil? (sqlite/get-channel-inbox-update store "telegram:99" 10)))
+      (is (nil? (sqlite/get-channel-offset store "telegram:99")))
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))
@@ -425,13 +439,13 @@
                                      (emit! :message-end {:content "ok" :final? true})
                                      {:content "ok"}))))]
         (telegram/start! service)
-        (Thread/sleep 2500)
+        (is (eventually #(= "processed" (:status (sqlite/get-channel-inbox-update store "telegram:default" 42)))))
         (telegram/stop! service 1000))
       (is (= [nil 42 43] (take 3 @polls)))
       (is (= 2 @attempts))
-      (is (= 43 (:next_offset (sqlite/get-channel-offset store :telegram))))
-      (is (= "failed" (:status (sqlite/get-channel-inbox-update store :telegram 41))))
-      (is (= "processed" (:status (sqlite/get-channel-inbox-update store :telegram 42))))
+      (is (= 43 (:next_offset (sqlite/get-channel-offset store "telegram:default"))))
+      (is (= "failed" (:status (sqlite/get-channel-inbox-update store "telegram:default" 41))))
+      (is (= "processed" (:status (sqlite/get-channel-inbox-update store "telegram:default" 42))))
       (finally
         (telegram/stop! service 1000)
         (sqlite/close-store! store)

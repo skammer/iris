@@ -71,7 +71,8 @@
    :current (provider-summary new-cfg)})
 
 (defn- running-adapter? [service]
-  (true? (get-in (channel-adapters/adapter-health-check service) [:running])))
+  (let [{:keys [started running]} (channel-adapters/adapter-health-check service)]
+    (or (true? started) (true? running))))
 
 (defn- telegram-config [system]
   (get-in system [:config :channel-adapters :telegram]))
@@ -150,24 +151,25 @@
         flags (background-running old)
         new (rebuild-hot-system old new-cfg)
         adapter-changed? (not (identical? (:telegram-service old) (:telegram-service new)))
-        adapter-running? (and adapter-changed? (some-> (:telegram-service old) running-adapter?))
+        refresh-adapter? (and adapter-changed? (or (:api-server old)
+                                                  (some-> (:telegram-service old) running-adapter?)))
         result (reload-result :soft (:config old) new-cfg :reloaded)]
     (resources/with-rollback
      (fn [own!]
        (own! old (fn [previous]
                    (reset! system-ref previous)
                    (logging/start! (get-in previous [:config :logging]))
-                   (when adapter-running?
+                   (when refresh-adapter?
                      (channel-adapters/start-adapter! (:telegram-service previous)))
                    (start-background! previous flags (fn [value _] value))))
        (when (mcp-manager-changed? old new)
          (tool-service/start-mcp! (own! (:tool-registry new) tool-service/close-mcp!)))
        (stop-background! old)
-       (when adapter-running?
+       (when refresh-adapter?
          (channel-adapters/stop-adapter! (:telegram-service old)))
        (logging/start! (:logging new-cfg))
        (reset! system-ref new)
-       (when adapter-running?
+       (when refresh-adapter?
          (let [started (channel-adapters/start-adapter!
                         (own! (:telegram-service new) channel-adapters/stop-adapter!))]
            (swap! system-ref assoc :telegram-service started)))
