@@ -68,18 +68,19 @@
   #{:chat-draining :chat-service-stopped :chat-overloaded :session-busy :request-in-progress})
 
 (defn- run-batch!
-  [store source updates process! report!]
+  [store source updates cancelled? process! report!]
   (let [error (try
                 (process! updates)
                 nil
                 (catch InterruptedException e (throw e))
                 (catch Exception e e))
         type (some-> error ex-data :type)]
-    (if (or (instance? java.sql.SQLException error) (retryable type))
-      (do (report! :retry-update 1000 error)
-          (Thread/sleep 1000))
-      (do (inbox/finish! store source updates (when error (or type :handler-error)))
-          (when error (report! :process-update nil error))))))
+    (when-not @cancelled?
+      (if (or (instance? java.sql.SQLException error) (retryable type))
+        (do (report! :retry-update 1000 error)
+            (Thread/sleep 1000))
+        (do (inbox/finish! store source updates (when error (or type :handler-error)))
+            (when error (report! :process-update nil error)))))))
 
 (defn- launch! [workers key f]
   (let [registered (promise)
@@ -112,7 +113,7 @@
             (vswap! remaining dec)
             (launch! workers (:partition_key head)
                      #(try
-                        (run-batch! store source updates (partial process! %) report!)
+                        (run-batch! store source updates % (partial process! %) report!)
                         (catch InterruptedException e (throw e))
                         (catch Exception e
                           (report! :finish-update 1000 e)

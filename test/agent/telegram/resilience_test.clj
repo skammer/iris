@@ -65,6 +65,41 @@
         (sqlite/close-store! store)
         (io/delete-file path true)))))
 
+(deftest forced-stop-does-not-settle-an-interrupted-handler
+  (let [path (temp-db-path)
+        store (sqlite/create-store {:path path :evict-on-close? true})
+        system (system-for store "960:fixture")
+        handlers (atom [])
+        entered (promise)
+        interrupted (promise)
+        opts (assoc no-send :get-updates-fn (constantly []))
+        first-service (telegram/create-service system opts)
+        next-service (telegram/create-service system opts)]
+    (try
+      (inbox/enqueue! store "telegram:960" [{:update_id 1 :partition "100"
+                                             :update (update-for 1 100 7 "recover")}])
+      (with-redefs [telegram/process-update! (fn [& _]
+                                               (deliver entered true)
+                                               (try
+                                                 (Thread/sleep 60000)
+                                                 (catch InterruptedException _
+                                                   (deliver interrupted true))))]
+        (telegram/start! first-service)
+        (is (true? (deref entered 3000 false)))
+        (let [done (get-in (deref @(:workers first-service)) ["100" :done])]
+          (telegram/stop! first-service 100)
+          (is (true? (deref interrupted 3000 false)))
+          (is (true? (deref done 3000 false)))))
+      (is (= "received" (:status (sqlite/get-channel-inbox-update store "telegram:960" 1))))
+      (with-redefs [telegram/process-update! (fn [_ _ _ update] (swap! handlers conj (:update_id update)))]
+        (telegram/start! next-service)
+        (is (eventually #(= "processed" (:status (sqlite/get-channel-inbox-update store "telegram:960" 1)))))
+        (is (= [1] @handlers)))
+      (finally
+        (doseq [service [first-service next-service]] (telegram/stop! service 1000))
+        (sqlite/close-store! store)
+        (io/delete-file path true)))))
+
 (deftest polling-health-reports-backoff-and-stale-cursor-is-cleared
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path :evict-on-close? true})
