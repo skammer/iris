@@ -220,11 +220,13 @@
                          (merge model-cfg (get-in model-cfg [:models model])))))
         context-window (or (:context-window capabilities) (:context-window descriptor))
         max-output-tokens (or (:max-output-tokens capabilities) (:max-output-tokens descriptor))
+        requested-output (or (:max-tokens model-cfg) (:max_tokens model-cfg)
+                             defaults/llm-max-tokens)
+        output-limit (min requested-output (or max-output-tokens requested-output))
         hard-limit (when (and (number? context-window) (pos? context-window)) context-window)
         requested-reserve (or (:reserve-output-tokens compaction-config) 1024)
         reserve (when hard-limit
-                  (min (or max-output-tokens Long/MAX_VALUE)
-                       (max 1 requested-reserve)
+                  (min (max 1 requested-reserve)
                        (max 1 (quot hard-limit 2))))
         config (cond-> compaction-config
                  (and hard-limit (nil? (:max-context-tokens compaction-config)))
@@ -244,9 +246,13 @@
                            :compaction-reason (when overflow-retry? :provider-overflow)
                            :summarizer-fn (partial summarize-context! provider-config model config session-id
                                                   record-invocation! (or step 0))))]
-        (cond-> packed
-          reserve (assoc :max-output-tokens reserve)
-          (and hard-limit (:over-budget? packed)) (assoc :reject-oversize? true))))))
+        (if hard-limit
+          ;; The packed total includes the reserve. Only the prompt consumes the model window here.
+          (let [remaining (- hard-limit (- (:tokens-after packed) reserve))]
+            (if (:over-budget? packed)
+              (assoc packed :reject-oversize? true)
+              (assoc packed :max-output-tokens (min output-limit remaining))))
+          packed)))))
 
 (defn- context-injectors [system session-id prompt recall workspace-root template]
   (let [iris-context (iris-context-messages system)
