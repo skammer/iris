@@ -1,6 +1,6 @@
 (ns agent.telegram.rich-streaming-test
   (:require
-   [agent.telegram.test-support :refer [chat-stub recording-opts rich-test-config temp-db-path update-for]]
+   [agent.telegram.test-support :refer [chat-stub eventually recording-opts rich-test-config temp-db-path update-for]]
    [agent.chat :as chat]
    [agent.persistence.sqlite :as sqlite]
    [agent.system.events :as system-events]
@@ -174,6 +174,8 @@
                                  (emit! :tool-execution-start
                                         {:tool-name "homeassistant"
                                          :tool-call-id "c1"})
+                                 (is (eventually #(some (fn [draft] (str/includes? (:markdown draft) "Calling 1 tool"))
+                                                        @(:rich-drafts recorders))))
                                  (emit! :tool-execution-end
                                         {:receipt {:tool-name "homeassistant"
                                                    :tool-call-id "c1"
@@ -298,6 +300,8 @@
                                  (Thread/sleep 1100)
                                  (emit! :message-update
                                         {:delta (subs report 3)})
+                                 (is (eventually #(some (fn [text] (str/includes? text "| Растение | Влажность |"))
+                                                        @rich-draft-attempts)))
                                  (emit! :message-end {:content report :final? true})
                                  {:content report}))]
         (is (= :processed
@@ -346,11 +350,11 @@
       (testing "thinking-only downgrade keeps a placeholder draft alive"
         (is (some #(= "" (:text %)) @(:drafts recorders))
             "empty draft text renders Telegram's native Thinking placeholder"))
-      (testing "final reply still lands via legacy"
-        (is (= [{:chat-id 100 :text "answer"}] @(:sent recorders)))
-        (is (= [{:chat-id 100
-                 :text "<blockquote expandable>thinking\n\nlong pondering continues</blockquote>"}]
-               @(:html-sent recorders))))
+      (testing "final reply still lands as Rich Markdown"
+        (is (empty? @(:sent recorders)))
+        (is (empty? @(:html-sent recorders)))
+        (is (str/includes? (:markdown (first @(:rich-sent recorders))) "long pondering continues"))
+        (is (str/includes? (:markdown (first @(:rich-sent recorders))) "answer")))
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))

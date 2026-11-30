@@ -27,7 +27,7 @@
     (when-not (str/blank? title)
       (truncate title max-title-chars))))
 
-(defn- fallback-title [user-request]
+(defn fallback-title [user-request]
   (if (re-find #"[А-Яа-яЁё]" (or user-request ""))
     "Выполнил вспомогательные действия"
     "Completed supporting work"))

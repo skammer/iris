@@ -31,6 +31,15 @@
   (or (second (re-find #"^(\d+):" (or token ""))) "default"))
 
 (def ^:dynamic *destination* nil)
+(def ^:dynamic *request-timeouts* nil)
+
+(def ^:private preview-methods
+  #{"sendChatAction" "sendMessageDraft" "sendRichMessageDraft" "editEphemeralMessage"})
+
+(defn- request-timeouts [method]
+  (or *request-timeouts*
+      (when (preview-methods method) {:socket-timeout 3000 :conn-timeout 2000})
+      {:socket-timeout 70000 :conn-timeout 10000}))
 
 (defn destination
   ([store chat-id thread-id] (destination store chat-id thread-id false))
@@ -86,13 +95,13 @@
      token route
      (checked-result (perform-http! method
                     #(http/post (api-url token method)
-                                {:body (json/generate-string payload)
-                                 :content-type :json
-                                 :accept :json
-                                 :as :text
-                                 :throw-exceptions false
-                                 :socket-timeout 70000
-                                 :conn-timeout 10000}))
+                                (merge {:body (json/generate-string payload)
+                                        :content-type :json
+                                        :accept :json
+                                        :as :text
+                                        :throw-exceptions false}
+                                       (when (topic-methods method) {:retry-handler (constantly false)})
+                                       (request-timeouts method))))
                      method))))
 
 (defn multipart-request!
@@ -108,6 +117,7 @@
                                  :accept :json
                                  :as :text
                                  :throw-exceptions false
+                                 :retry-handler (constantly false)
                                  :socket-timeout 70000
                                  :conn-timeout 10000}))
                      method))))
@@ -256,6 +266,25 @@
   [token chat-id text]
   (send-legacy-chunks! token chat-id text nil))
 
+(defn send-reply! [token chat-id {:keys [text thinking legacy-text legacy-thinking-html rich? reply-markup]}]
+  (let [plain (or legacy-text text)
+        legacy! (fn [] (into (if (seq legacy-thinking-html)
+                              [(request! token "sendMessage"
+                                         {:chat_id chat-id :text legacy-thinking-html :parse_mode "HTML"})]
+                              [])
+                            (when-not (str/blank? plain)
+                              (send-legacy-chunks! token chat-id plain reply-markup))))]
+    (if rich?
+      (deliver-rich-chunks!
+       (rich/final-chunks thinking text)
+       (fn [idx chunk]
+         (send-rich-chunk! token chat-id chunk (when (zero? idx) {:reply-markup reply-markup})))
+       (fn [_ idx remaining]
+         (if (zero? idx)
+           (legacy!)
+           (into [] (mapcat #(send-legacy-chunks! token chat-id % nil)) remaining))))
+      (legacy!))))
+
 (defn send-message-with-reply-markup!
   [token chat-id text reply-markup]
   (send-rich-or-legacy! token chat-id text {:reply-markup reply-markup}))
@@ -388,15 +417,21 @@
   ([token chat-id document caption]
    (request! token "sendDocument" (attachment-payload chat-id :document document caption))))
 
+(defn- send-document-part! [token chat-id part caption]
+  (let [caption-payload (when-not (str/blank? caption) (text-payload caption))
+        parts (cond-> [{:name "chat_id" :content (str chat-id)} part]
+                (:text caption-payload)
+                (conj {:name "caption" :content (:text caption-payload)})
+                (:parse_mode caption-payload)
+                (conj {:name "parse_mode" :content (:parse_mode caption-payload)}))]
+    (multipart-request! token "sendDocument" parts)))
+
 (defn send-document-file!
   ([token chat-id file] (send-document-file! token chat-id file nil))
   ([token chat-id file caption]
-   (let [caption-payload (when-not (str/blank? caption)
-                           (text-payload caption))
-         parts (cond-> [{:name "chat_id" :content (str chat-id)}
-                        {:name "document" :content (io/file file)}]
-                 (:text caption-payload)
-                 (conj {:name "caption" :content (:text caption-payload)})
-                 (:parse_mode caption-payload)
-                 (conj {:name "parse_mode" :content (:parse_mode caption-payload)}))]
-     (multipart-request! token "sendDocument" parts))))
+   (send-document-part! token chat-id {:name "document" :content (io/file file)} caption)))
+
+(defn send-document-bytes! [token chat-id bytes filename caption]
+  (send-document-part! token chat-id {:content bytes :name filename :part-name "document"
+                                      :mime-type "application/octet-stream"}
+                       caption))

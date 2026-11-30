@@ -1,6 +1,11 @@
 (ns agent.tools.common.telegram-test
   (:require
+   [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.common :as db]
+   [agent.persistence.sqlite.telegram-outbox :as outbox]
    [agent.telegram.api :as telegram-api]
+   [agent.telegram.test-support :refer [temp-db-path]]
+   [clojure.java.io :as io]
    [agent.tools.common.telegram :as t-tool]
    [agent.tools.core :as tools]
    [clojure.test :refer [deftest is]]))
@@ -16,50 +21,37 @@
                 (catch Exception e e))]
     (is (= :missing-context (:type (ex-data ex))))))
 
-(deftest send-photo-tool-calls-api
-  (let [calls (atom [])]
-    (with-redefs [telegram-api/request! (fn [token method body]
-                                          (swap! calls conj {:token token :method method :body body})
-                                          {:ok true})]
-      (let [tool (t-tool/create-send-photo-tool {:bot-token "t"})
-            result (tools/execute tool
-                                  {:photo "https://example.com/a.png" :caption "hi"}
-                                  {:telegram-chat-id 100})]
-        (is (= true (:sent result)))
-        (is (= 100 (:chat-id result)))
-        (is (= [{:token "t"
-                 :method "sendPhoto"
-                 :body {:chat_id 100
-                        :photo "https://example.com/a.png"
-                        :caption "hi"
-                        :parse_mode "MarkdownV2"}}]
-               @calls))))))
+(defn- with-store [f]
+  (let [path (temp-db-path)
+        store (sqlite/create-store {:path path :evict-on-close? true})]
+    (try
+      (f store)
+      (finally
+        (sqlite/close-store! store)
+        (io/delete-file path true)))))
 
-(deftest send-document-tool-calls-api
-  (let [calls (atom [])]
-    (with-redefs [telegram-api/request! (fn [_ method body]
-                                          (swap! calls conj {:method method :body body})
-                                          {:ok true})]
-      (let [tool (t-tool/create-send-document-tool {:bot-token "t"})]
-        (tools/execute tool
-                       {:document "https://example.com/a.pdf"}
-                       {:telegram-chat-id 200})
-        (is (= "sendDocument" (-> @calls first :method)))
-        (is (= 200 (-> @calls first :body :chat_id)))
-        (is (= "https://example.com/a.pdf" (-> @calls first :body :document)))
-        (is (not (contains? (-> @calls first :body) :caption)))))))
-
-(deftest send-document-tool-defaults-sample-document
-  (let [calls (atom [])]
-    (with-redefs [telegram-api/request! (fn [_ method body]
-                                          (swap! calls conj {:method method :body body})
-                                          {:ok true})]
-      (let [tool (t-tool/create-send-document-tool {:bot-token "t"})]
-        (tools/execute tool {} {:telegram-chat-id 200})
-        (is (= "sendDocument" (-> @calls first :method)))
-        (is (= 200 (-> @calls first :body :chat_id)))
-        (is (= "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf"
-               (-> @calls first :body :document)))))))
+(deftest photo-and-document-return-queued-and-store-payload
+  (with-store
+    (fn [store]
+      (let [config {:bot-token "t" :store store}
+            context {:telegram-chat-id 100 :telegram-thread-id 7}
+            photo (t-tool/create-send-photo-tool config)
+            document (t-tool/create-send-document-tool config)]
+        (doseq [[tool input expected]
+                [[photo {:photo "https://example.com/a.png" :caption "hi"}
+                  {:photo "https://example.com/a.png" :caption "hi" :forum? false}]
+                 [document {:document "https://example.com/a.pdf"}
+                  {:document "https://example.com/a.pdf" :caption nil :forum? false}]
+                 [document {}
+                  {:document "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf"
+                   :caption nil :forum? false}]]]
+          (let [result (tools/execute tool input context)
+                job (outbox/claim! store "default")]
+            (is (= :queued (:delivery-status result)))
+            (is (= (:delivery-id result) (:id job)))
+            (is (= 7 (:thread_id job)))
+            (is (= expected (db/parse-json-string (:payload_json job))))
+            (outbox/settle! store (:id job) :sent {})))))))
 
 (deftest ask-tool-sends-reply-keyboard
   (let [calls (atom [])
@@ -118,26 +110,35 @@
                (last @calls)))
         (is (nil? (get @reply-keyboards 200)))))))
 
-(deftest send-document-tool-uploads-local-file-inside-root
-  (let [tmp (java.nio.file.Files/createTempDirectory "iris-telegram-doc" (make-array java.nio.file.attribute.FileAttribute 0))
-        file (.resolve tmp "sample.txt")
-        calls (atom [])]
-    (spit (.toFile file) "hello")
-    (with-redefs [telegram-api/send-document-file! (fn [_ chat-id document caption]
-                                                 (swap! calls conj {:chat-id chat-id
-                                                                    :document document
-                                                                    :caption caption})
-                                                 {:ok true})]
-      (let [tool (t-tool/create-send-document-tool {:bot-token "t"
-                                                    :document-roots [(str tmp)]})
-            result (tools/execute tool
-                                  {:document (str file) :caption "local"}
-                                  {:telegram-chat-id 200})]
-        (is (= true (:uploaded? result)))
-        (is (= 200 (-> @calls first :chat-id)))
-        (is (= (.getCanonicalPath (.toFile file))
-               (.getCanonicalPath (-> @calls first :document))))
-        (is (= "local" (-> @calls first :caption)))))))
+(deftest send-document-snapshots-file-and-reuses-delivery-on-replay
+  (with-store
+    (fn [store]
+      (let [tmp (java.nio.file.Files/createTempDirectory "iris-telegram-doc" (make-array java.nio.file.attribute.FileAttribute 0))
+            file (.toFile (.resolve tmp "sample.txt"))
+            config {:bot-token "t" :store store :document-roots [(str tmp)]}
+            tool (t-tool/create-send-document-tool config)
+            status-tool (t-tool/create-delivery-status-tool config)
+            context {:telegram-chat-id 200 :telegram-thread-id 8
+                     :request-id "request" :tool-step 2 :tool-call-id "tool"}
+            input {:document (str file) :caption "local"}]
+        (try
+          (spit file "hello")
+          (let [{:keys [delivery-id] :as result} (tools/execute tool input context)
+                _ (io/delete-file file)
+                replay (tools/execute tool input context)
+                item (outbox/claim! store "default")]
+            (is (= result replay))
+            (is (= :queued (:delivery-status result)))
+            (is (= "hello" (String. ^bytes (:attachment item) "UTF-8")))
+            (is (= "sample.txt" (:filename (db/parse-json-string (:payload_json item)))))
+            (is (= :sending (:delivery-status (tools/execute status-tool {:delivery-id delivery-id} context))))
+            (is (thrown? clojure.lang.ExceptionInfo
+                         (tools/execute status-tool {:delivery-id delivery-id} (assoc context :telegram-thread-id 9))))
+            (outbox/settle! store delivery-id :sent {:message-ids [12]})
+            (is (nil? (outbox/claim! store "default"))))
+          (finally
+            (io/delete-file file true)
+            (io/delete-file (.toFile tmp) true)))))))
 
 (deftest send-photo-tool-validates-input
   (let [tool (t-tool/create-send-photo-tool {:bot-token "t"})

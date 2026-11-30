@@ -123,6 +123,13 @@ executes immediately. Conditional/manual decisions remain pending and appear
 in Web UI **Tools → Tool Approvals** and, for Telegram-originated work, as an
 inline approval card.
 
+Telegram file tools return a delivery ID and the current delivery state after
+committing the send to SQLite. The sender preserves order within each chat or
+topic and can send to other destinations while an upload is in flight.
+`telegram_delivery_status` looks up a delivery in the current topic. A timed-out
+or interrupted send is recorded as `unknown` when receipt by Telegram could not
+be confirmed. Queued sends survive a restart.
+
 Chat offers the Pi file tools that its permission profile allows. Use
 `read` with line offsets, `edit` with unique text replacements, and `write`
 for new files or full rewrites. Use `bash` for commands with an optional timeout
