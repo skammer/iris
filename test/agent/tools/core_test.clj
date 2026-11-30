@@ -2,7 +2,6 @@
   (:require
    [agent.tools.display :as display]
    [agent.tools.core :as tools]
-   [clojure.string :as str]
    [clojure.test :refer [deftest is]]))
 
 (defn- thrown-message
@@ -13,64 +12,9 @@
     (catch clojure.lang.ExceptionInfo e
       (.getMessage e))))
 
-(deftest display-telegram-summary-includes-args-and-code-output-test
-  (let [text (display/telegram-summary
-              {}
-              {:tool-name "web"
-               :status :ok
-               :input {:q "clojure"}
-               :result {:answer "done"}})]
-    (is (str/includes? text "🔧 web"))
-    (is (str/includes? text "status: ok"))
-    (is (str/includes? text "q: clojure"))
-    (is (not (str/includes? text "\"q\"")))
-    (is (not (str/includes? text "\"answer\"")))))
-
-(deftest display-telegram-summary-normalizes-keyword-tool-name-test
-  (let [text (display/telegram-summary
-              {}
-              {:tool-name :fs
-               :status :denied})]
-    (is (= "🔧 fs status: denied" text))))
-
 (deftest display-args-preview-is-human-readable-not-json-test
   (is (= "url: http://example.test method: GET"
          (display/args-preview {:url "http://example.test" :method "GET"} 200))))
-
-(deftest display-telegram-summary-escapes-html-test
-  (let [text (display/telegram-summary
-              {}
-              {:tool-name "web"
-               :input {:q "<tag>&x"}})]
-    (is (str/includes? text "&lt;tag&gt;&amp;x"))))
-
-(deftest display-telegram-rich-batch-summary-test
-  (let [text (display/telegram-rich-batch-summary
-              {}
-              [{:tool-name "homeassistant"
-                :tool-call-id "c1"
-                :status :ok
-                :input {:action "get_state"
-                        :entity_id "sensor.dratsena_soil_moisture"}}
-               {:tool-name "shell"
-                :tool-call-id "c2"
-                :status :error
-                :input {:argv ["echo" "<unsafe>"]}}])]
-    (is (str/starts-with? text "<details><summary>Called 2 tools</summary>"))
-    (is (str/includes? text "<blockquote>"))
-    (is (str/includes? text "<b>1. homeassistant</b> · ok"))
-    (is (str/includes? text "<pre>{"))
-    (is (str/includes? text "&lt;unsafe&gt;"))
-    (is (str/includes? text "<hr>"))
-    (is (str/ends-with? text "</details>"))))
-
-(deftest display-telegram-plain-batch-summary-test
-  (let [text (display/telegram-plain-batch-summary
-              {}
-              [{:tool-name :fs :status :ok :input {:path "."}}])]
-    (is (str/starts-with? text "Called 1 tool"))
-    (is (str/includes? text "🔧 fs status: ok path: ."))
-    (is (not (str/includes? text "<blockquote")))))
 
 (deftest registry-register-list-and-execute-test
   (let [events (atom [])

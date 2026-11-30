@@ -200,8 +200,8 @@
       (let [texts (mapv :text @sent)]
         (is (some #(= "cherry paragraph" %) texts)
             "streamed pre-tool-call text must be promoted to a real message")
-        (is (some #(= (str "Completed supporting work\n\n"
-                           "🔧 list_dir status: completed path: ./obsidian")
+        (is (some #(= (str "Supporting actions\n\n"
+                           "List directory · Done\nPath · ./obsidian")
                       %)
                   texts)
             "tool-call summary must be aggregated")

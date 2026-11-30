@@ -163,6 +163,23 @@
     (is (= ["sendMessage" "sendMessage" "sendMessage"] (mapv :method @calls)))
     (is (= 9000 (->> @calls (map #(count (get-in % [:body :text]))) (reduce +))))))
 
+(deftest telegram-tool-summary-falls-back-to-literal-text
+  (let [plain "Run command · Error\nCommand · echo '**tag** <x>'"
+        calls (atom [])]
+    (with-redefs [telegram-api/request!
+                  (fn [_ method payload]
+                    (swap! calls conj [method payload])
+                    (if (= "sendRichMessage" method)
+                      (throw (ex-info "rich rejected" {:type :telegram-api-error :status 400}))
+                      {:message_id 7}))]
+      (is (= [{:message_id 7}]
+             (telegram-api/send-reply! "token" 100 {:text "<details><summary>Tools</summary>Run command</details>"
+                                                    :rich? true :legacy-text plain :legacy-plain? true}))))
+    (let [[method fallback] (last @calls)]
+      (is (= "sendMessage" method))
+      (is (= plain (:text fallback)))
+      (is (nil? (:parse_mode fallback))))))
+
 (deftest telegram-photo-command-sends-photo
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path :evict-on-close? true})
