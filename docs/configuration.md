@@ -132,8 +132,8 @@ be confirmed. Queued sends survive a restart.
 
 Automatic Telegram session rotation is recorded as a system message in Web UI.
 The next Telegram session receives up to 12 recent text messages from the
-previous session in the same chat or topic, capped at 4,000 characters and
-subject to the model's context budget. It receives the previous session ID
+previous session in the same chat or topic, capped at 950 estimated tokens
+and subject to the model's context budget. It receives the previous session ID
 for targeted lookup with `message_search` and `message_get`. An explicit
 `/reset` starts a fresh session.
 

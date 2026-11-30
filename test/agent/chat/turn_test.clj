@@ -63,7 +63,7 @@
 (deftest telegram-turn-receives-recent-dialogue-and-can-retrieve-older-messages
   (let [path (harness/temp-db-path)
         requests (atom [])
-        provider (chat-test/->PlannerProvider (atom ["Continued." "Internal reply."]) requests)
+        provider (chat-test/->PlannerProvider (atom ["Continued." "Internal reply." "Retrieved if needed."]) requests)
         base (test-system path provider no-extractor)
         store (:store base)
         registry (-> (:tool-registry base)
@@ -77,6 +77,7 @@
       (let [previous (:session-id (telegram-sessions/ensure-session! store chat policy start))
             older (sqlite/append-message! store previous "user" "Use the cerulean shade.")
             _ (dotimes [n 12] (sqlite/append-message! store previous "user" (str "Earlier line " n)))
+            _ (sqlite/append-message! store previous "user" (apply str (repeat 4000 "ж")))
             _ (sqlite/append-message! store previous "user" "Make the button wider.")
             _ (sqlite/append-message! store previous "assistant" ""
                                       {:content-blocks [{:type :thinking :text "private reasoning marker"}
@@ -98,6 +99,8 @@
               context {:permissions #{:memory-read} :session-id session-id}]
           (is (every? offered ["message_search" "message_get"]))
           (is (str/includes? sent (str "session-id " previous)))
+          (is (str/includes? sent "[Earlier text omitted]"))
+          (is (str/includes? sent "жжж"))
           (is (str/includes? sent "Make the button wider."))
           (is (str/includes? sent "I widened the button."))
           (doseq [text ["private reasoning marker" "private arguments marker" "private tool result marker"
@@ -112,7 +115,13 @@
         (reset! requests [])
         (turn/run-turn! system (assoc opts :submission-scope :web))
         (is (not (str/includes? (str/join "\n" (map message-text (first-invoke-messages @requests)))
-                               "Make the button wider."))))
+                               "Make the button wider.")))
+        (reset! requests [])
+        (turn/run-turn! (assoc-in system [:config :chat :compaction :budgets :memory] 1)
+                        (assoc opts :submission-scope :telegram))
+        (let [sent (str/join "\n" (map message-text (first-invoke-messages @requests)))]
+          (is (str/includes? sent (str "session-id " previous)))
+          (is (not (str/includes? sent "Make the button wider.")))))
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))
