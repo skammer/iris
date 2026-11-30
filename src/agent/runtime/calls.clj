@@ -4,7 +4,7 @@
    [cheshire.core :as json]))
 
 (def fs-mutation-tools
-  #{:fs_write :fs_create :fs_replace :fs_delete :fs_mkdir :edit :write})
+  #{:edit :write})
 
 (defn tool-name-of
   "Tool name of a call/receipt map, as a keyword."

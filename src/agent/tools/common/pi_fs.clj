@@ -259,16 +259,29 @@
 (defn- normalize-eol [text]
   (str/replace text #"\r\n|\r" "\n"))
 
+(defn- line-starts [text]
+  (int-array (into [0] (keep-indexed (fn [i c] (when (= c \newline) (inc i)))) text)))
+
+(defn- line-number [^ints starts offset]
+  (let [idx (java.util.Arrays/binarySearch starts (int offset))]
+    (if (neg? idx) (- (inc idx)) (inc idx))))
+
 (defn- replacement-ranges [^String text edits]
-  (let [ranges (->> edits
+  (let [starts (line-starts text)
+        ranges (->> edits
                     (map-indexed
                      (fn [i {:keys [oldText newText]}]
                        (let [old (normalize-eol oldText)
                              start (.indexOf text old)]
                          (when (= -1 start)
-                           (throw (tools/tool-error :not-found "oldText not found" {:edit i})))
-                         (when (not= -1 (.indexOf text old (inc start)))
-                           (throw (tools/tool-error :ambiguous-replace "oldText is not unique" {:edit i})))
+                           (throw (tools/tool-error :not-found "oldText not found. Read the current file and copy the exact text." {:edit i})))
+                         (let [other (.indexOf text old (inc start))]
+                           (when (not= -1 other)
+                             (let [lines (mapv (partial line-number starts) [start other])]
+                               (throw (tools/tool-error :ambiguous-replace
+                                                        (str "oldText matches at lines " (str/join ", " lines)
+                                                             ". Include more surrounding text.")
+                                                        {:edit i :lines lines})))))
                          {:edit i :start start :end (+ start (count old)) :new (normalize-eol newText)
                           :old old})))
                     (sort-by :start)
@@ -279,32 +292,10 @@
                                  {:edits [(:edit left) (:edit right)]}))))
     ranges))
 
-(defn- line-starts [text]
-  (int-array (into [0] (keep-indexed (fn [i c] (when (= c \newline) (inc i)))) text)))
-
-(defn- line-number [^ints starts offset]
-  (let [idx (java.util.Arrays/binarySearch starts (int offset))]
-    (if (neg? idx) (- (inc idx)) (inc idx))))
-
 (defn- bounded-prefix [text limit]
   (let [bytes (as-bytes text)
         end (utf8-boundary bytes limit)]
     (String. bytes 0 end utf8)))
-
-(defn- edit-preview [text ranges]
-  (let [starts (line-starts text)
-        changes (mapv (fn [{:keys [start end]}]
-                        {:start (line-number starts start)
-                         :end (line-number starts (dec end))})
-                      ranges)
-        diff (str/join "\n"
-                       (map (fn [{:keys [old new]} {:keys [start end]}]
-                              (str "@@ lines " start "-" end " @@\n"
-                                   (str/join "\n" (map #(str "-" %) (str/split old #"\n" -1))) "\n"
-                                   (str/join "\n" (map #(str "+" %) (str/split new #"\n" -1)))))
-                            ranges changes))
-        preview (bounded-prefix diff 8192)]
-    {:affected-lines changes :diff preview :diff-truncated (not= diff preview)}))
 
 (defn- apply-edits [^String original ranges]
   (let [crlfs (int-array (map-indexed (fn [i match] (- match i))
@@ -338,6 +329,50 @@
           (append! (subs original cursor))
           (.toString buffer))))))
 
+(defn- line-slice [text]
+  (if (empty? text)
+    []
+    (cond-> (str/split text #"\n" -1)
+      (str/ends-with? text "\n") pop)))
+
+(defn- diff-side [prefix text lines]
+  (cond-> (mapv #(str prefix %) lines)
+    (and (seq lines) (not (str/ends-with? text "\n")))
+    (conj "\\ No newline at end of file")))
+
+(defn- edit-preview [path text ranges]
+  (let [starts (line-starts text)
+        changed (mapv (fn [{:keys [start end]}]
+                        {:start (line-number starts start) :end (line-number starts end)})
+                      ranges)
+        groups (reduce (fn [groups [range {:keys [start end]}]]
+                         (let [group (peek groups)]
+                           (if (and group (<= start (:end group)))
+                             (conj (pop groups) (-> group (assoc :end end) (update :ranges conj range)))
+                             (conj groups {:start start :end end :ranges [range]}))))
+                       [] (map vector ranges changed))
+        {:keys [hunks]}
+        (reduce (fn [{:keys [delta hunks]} {:keys [start end ranges]}]
+                  (let [left (aget starts (dec start))
+                        right (if (< end (alength starts)) (aget starts end) (count text))
+                        before (subs text left right)
+                        after (apply-edits before (mapv #(-> % (update :start - left) (update :end - left)) ranges))
+                        old-lines (line-slice before)
+                        new-lines (line-slice after)
+                        new-start (+ start delta (if (seq new-lines) 0 -1))
+                        hunk (into [(str "@@ -" start "," (count old-lines)
+                                         " +" new-start "," (count new-lines) " @@")]
+                                   (concat (diff-side "-" before old-lines)
+                                           (diff-side "+" after new-lines)))]
+                    {:delta (+ delta (- (count new-lines) (count old-lines)))
+                     :hunks (into hunks hunk)}))
+                {:delta 0 :hunks [(str "--- " path) (str "+++ " path)]}
+                groups)
+        diff (str (str/join "\n" hunks) "\n")
+        preview (bounded-prefix diff 8192)]
+    {:affected-lines changed :first-changed-line (:start (first changed))
+     :diff preview :diff-truncated (not= diff preview)}))
+
 (defn- write-result [path verb state revision]
   (let [{:keys [created atomic metadata]} state]
     {:path path :revision revision :created created :atomic atomic :metadata metadata
@@ -360,7 +395,7 @@
     (fn []
       (let [bytes (read-edit-bytes! info max-bytes)
             revision (sha256 bytes)
-            stale! #(throw (tools/tool-error :stale-revision "File revision changed"
+            stale! #(throw (tools/tool-error :stale-revision "File revision changed. Read it again before editing."
                                             {:path path :expected-revision (or expectedRevision revision)}))]
         (when (and expectedRevision (not= revision expectedRevision)) (stale!))
         (when-not (text-bytes? bytes true)
@@ -372,7 +407,7 @@
               ranges (replacement-ranges normalized edits)
               final-content (str (when bom? "\uFEFF") (apply-edits original ranges))
               updated (checked-write-bytes final-content path max-bytes)
-              preview (edit-preview normalized ranges)]
+              preview (edit-preview path normalized ranges)]
           (when (= raw final-content)
             (throw (tools/tool-error :unchanged-file "No changes to apply" {:path path})))
           (let [state (write-bytes! info updated false
@@ -607,6 +642,17 @@
 (def ^:private path-optional [:path {:optional true} :string])
 (def ^:private limit-optional [:limit {:optional true} positive-int])
 
+(defn- coerce-edit-input [input]
+  (if-not (map? input)
+    input
+    (update input :edits
+            (fn [edits]
+              (let [parsed (if (string? edits)
+                             (try (json/parse-string-strict edits true)
+                                  (catch Exception _ edits))
+                             edits)]
+                (if (map? parsed) [parsed] parsed))))))
+
 (defn- filesystem-tool [name description argv operation timeout-ms execute!]
   (let [read? (= :read operation)]
     (tools/create-tool
@@ -622,8 +668,8 @@
        :parallel-safe? read?
        :timeout-ms timeout-ms)
       :recovery-fn (when read? (constantly {:strategy :repeat-read :contract "workspace-read/v1"}))
+      :coerce-fn (when (= name :edit) coerce-edit-input)
       :execute-fn (fn [input context]
-                    (fs/ensure-permission! context (if read? :read :write))
                     (try
                       (execute! input context)
                       (catch NoSuchFileException e
@@ -637,7 +683,7 @@
                opts)
         roots (fs/configured-roots opts)
         info (fn [input context]
-               (fs/workspace-path! roots (get input :path ".") context true))]
+               (fs/workspace-path! roots (get input :path ".") context (:working-dir config)))]
     [(filesystem-tool :read "Read text by 1-based lines, or open an image. Continue at the returned offset."
                       [path-required [:offset {:optional true} positive-int] limit-optional
                        [:byteOffset {:optional true} [:int {:min 0}]]]

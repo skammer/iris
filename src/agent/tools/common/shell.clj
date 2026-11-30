@@ -200,23 +200,6 @@
         (legacy-policy-decision config policy-argv*)
         (rule-policy-decision config policy-argv*)))))
 
-(defn- validate-input [input]
-  (let [argv? (contains? input :argv)
-        command? (contains? input :command)
-        command (:command input)
-        _ (when (= argv? command?)
-            (throw (tools/validation-error
-                    "provide exactly one of argv or command"
-                    {:input input})))
-        _ (when (and command? (str/blank? command))
-            (throw (tools/validation-error "command must be non-blank" {:input input})))
-        argv (if argv? (:argv input) (command-argv command))]
-    (when-not (and (vector? argv) (seq argv) (every? string? argv))
-      (throw (tools/validation-error "argv must be a non-empty vector of strings" {:input input})))
-    (-> input
-        (dissoc :command)
-        (assoc :argv (vec argv)))))
-
 (defn- ensure-not-denied! [config argv]
   (let [{:keys [decision reason details rule]} (shell-policy-decision config argv)]
     (when (= :deny decision)
@@ -226,17 +209,17 @@
                                        :rule rule}
                                       details))))))
 
-(defn- preview-bytes [^ByteArrayOutputStream buffer tail? limit]
+(defn- preview-bytes [^ByteArrayOutputStream buffer limit]
   (let [bytes (.toByteArray buffer)
         count (alength bytes)
-        from (if tail? (max 0 (- count limit)) 0)]
+        from (max 0 (- count limit))]
     ;; A tail begins arbitrarily in the byte stream. Skip continuation bytes.
     (loop [start from]
       (if (and (pos? from) (< start count) (= 128 (bit-and 192 (aget bytes start))))
         (recur (inc start))
         (String. bytes start (- count start) StandardCharsets/UTF_8)))))
 
-(defn- capture-stream [stream file limit capture-limit tail?]
+(defn- capture-stream [stream file limit capture-limit]
   (let [progress (atom {:bytes 0 :captured-bytes 0 :complete? false})
         preview (ByteArrayOutputStream.)
         capture (future
@@ -251,9 +234,8 @@
                               (let [spool (if out (min n (max 0 (- capture-limit saved))) 0)]
                                 (when (pos? spool) (.write out buffer 0 spool))
                                 (locking preview
-                                  (let [keep (if tail? n (min n (max 0 (- limit (.size preview)))))]
-                                    (when (pos? keep) (.write preview buffer 0 keep)))
-                                  (when (and tail? (> (.size preview) (* 2 limit)))
+                                  (.write preview buffer 0 n)
+                                  (when (> (.size preview) (* 2 limit))
                                     (let [bytes (.toByteArray preview)]
                                       (.reset preview)
                                       (.write preview bytes (- (alength bytes) limit) limit)))
@@ -261,8 +243,8 @@
                                 (recur (+ seen n) (+ saved spool))))))))
                     (catch java.io.IOException _
                       @progress)))]
-    {:capture capture :progress progress :file file
-     :snapshot #(locking preview (assoc @progress :text (preview-bytes preview tail? limit)))}))
+    {:capture capture
+     :snapshot #(locking preview (assoc @progress :text (preview-bytes preview limit)))}))
 
 (defn- remember-descendants! [^Process process tracked]
   (try
@@ -279,13 +261,13 @@
     (when (.isAlive child) (.destroyForcibly child)))
   (when (.isAlive process) (.destroyForcibly process)))
 
-(defn- await-process! [^Process process streams context timeout-ms tracked]
+(defn- await-process! [^Process process capture context timeout-ms tracked]
   (let [deadline (+ (System/nanoTime) (* 1000000 timeout-ms))]
     (loop []
       (remember-descendants! process tracked)
       (cond
         (cancel/cancelled? context) :chat-cancelled
-        (and (not (.isAlive process)) (every? #(realized? (:capture %)) streams)) nil
+        (and (not (.isAlive process)) (realized? capture)) nil
         (>= (System/nanoTime) deadline) :timeout
         :else (do
                 (if (.isAlive process)
@@ -296,127 +278,93 @@
 (defn- temp-capture-file []
   (.toFile (Files/createTempFile "iris-shell-" ".log" (make-array FileAttribute 0))))
 
-(defn- save-capture! [save! streams preview-truncated?]
-  (when (and save!
-             (or preview-truncated?
-                 (some (fn [{:keys [progress limit]}]
-                         (let [{:keys [bytes complete?]} @progress]
-                           (or (> bytes limit) (not complete?))))
-                       streams)))
-    (try
-      {:output-ref
-       (save! (fn [writer]
-                {:capture
-                 (mapv (fn [{:keys [file label progress]}]
-                         (let [{:keys [bytes captured-bytes complete?] :as captured} @progress]
-                           (when label (.write ^java.io.Writer writer (str label ":\n")))
-                           (with-open [reader (io/reader file :encoding "UTF-8")]
-                             (io/copy reader writer))
-                           (when (or (not complete?) (< captured-bytes bytes))
-                             (.write ^java.io.Writer writer
-                                     (str "\n[Capture incomplete. Saved " captured-bytes " of " bytes " observed bytes.]")))
-                           (when label (.write ^java.io.Writer writer "\n"))
-                           (assoc captured :stream (or label "combined"))))
-                       streams)}))}
-      (catch Exception e {:capture-storage-error (or (:type (ex-data e)) :artifact-write-failed)}))))
+(defn- save-capture! [save! ^File file capture preview-truncated?]
+  (let [{:keys [bytes captured-bytes complete?]} capture]
+    (when (and save! (or preview-truncated? (not complete?)))
+      (try
+        {:output-ref
+         (save! (fn [writer]
+                  (with-open [reader (io/reader file :encoding "UTF-8")]
+                    (io/copy reader writer))
+                  (when (or (not complete?) (< captured-bytes bytes))
+                    (.write ^java.io.Writer writer
+                            (str "\n[Capture incomplete. Saved " captured-bytes " of " bytes " observed bytes.]")))
+                  {:capture [(assoc (dissoc capture :text) :stream "combined")]}))}
+        (catch Exception e
+          {:capture-storage-error (or (:type (ex-data e)) :artifact-write-failed)})))))
 
 (defn- tail-lines [text]
   (->> (str/split-lines text) (take-last 2000) (str/join "\n")))
 
-(defn- capture-file! [saved-files]
-  (let [file (temp-capture-file)]
-    (vswap! saved-files conj file)
-    file))
-
-(defn- run-process! [config roots input context bash?]
+(defn- run-process! [config roots {:keys [command timeout]} context]
   (let [workspace (some->> (:workspace-root context) (resolve-working-dir! roots))
         base (or workspace (:working-dir config))
-        requested (or (:working-dir input) (:working-dir context) base)
+        requested (or (:working-dir context) base)
         directory (if (and (not= requested base) (not (.isAbsolute (io/file requested))))
                     (io/file base requested)
                     requested)
         working-dir (resolve-working-dir! (if workspace [workspace] roots) directory)
-        timeout-ms (min (long (or (:timeout-ms input) (:timeout-ms config)))
-                        (long (:max-timeout-ms config)))
-        argv (:argv input)
+        timeout-ms (min (if timeout (max 1 (long (* timeout 1000))) (:timeout-ms config))
+                        (:max-timeout-ms config))
+        argv (command-argv command)
         _ (ensure-not-denied! config argv)
         _ (cancel/throw-if-cancelled! context)
         save! (:save-tool-output! context)
-        preview-limit (max 1 (min (long (:max-output-bytes config)) (if bash? 51200 Long/MAX_VALUE)))
+        preview-limit (max 1 (min (long (:max-output-bytes config)) 51200))
         capture-limit (long (or (:max-capture-bytes config) (* 16 1024 1024)))
-        saved-files (volatile! [])]
+        file (when save! (temp-capture-file))]
     (try
-      (let [stdout-file (when save! (capture-file! saved-files))
-            stderr-file (when (and save! (not bash?)) (capture-file! saved-files))
-            ^ProcessBuilder builder (if (or (:delegated? context) (and bash? workspace))
+      (let [^ProcessBuilder builder (if (or (:delegated? context) workspace)
                                       (workspace-process/process-builder! workspace working-dir argv)
                                       (doto (ProcessBuilder. argv)
                                         (.directory (io/file working-dir))))
-            process (.start (.redirectErrorStream builder bash?))
+            process (.start (.redirectErrorStream builder true))
             tracked (volatile! {})]
         (try
           (.close (.getOutputStream process))
-          (let [stdout (assoc (capture-stream (.getInputStream process) stdout-file preview-limit capture-limit bash?)
-                              :label (when-not bash? "stdout") :limit preview-limit)
-                stderr (when-not bash?
-                         (assoc (capture-stream (.getErrorStream process) stderr-file preview-limit capture-limit false)
-                                :label "stderr" :limit preview-limit))
-                streams (cond-> [stdout] stderr (conj stderr))
+          (let [{:keys [capture snapshot]} (capture-stream (.getInputStream process) file preview-limit capture-limit)
                 stopped (try
-                          (await-process! process streams context timeout-ms tracked)
-                          (catch InterruptedException _ :chat-cancelled))]
-            (when stopped
-              (kill-owned! process tracked)
-              (doseq [{:keys [capture]} streams]
-                (when (= ::pending (deref capture 200 ::pending))
-                  (future-cancel capture))))
-            (let [out ((:snapshot stdout))
-                  err (when stderr ((:snapshot stderr)))
-                  preview (if bash? (tail-lines (:text out)) (:text out))
-                  stdout-truncated? (or (> (:bytes out) preview-limit)
-                                        (< (count preview) (count (str/replace (:text out) #"\r?\n$" ""))))
-                  {:keys [output-ref capture-storage-error]} (save-capture! save! streams stdout-truncated?)
-                  exit (when-not (.isAlive process) (.exitValue process))
-                  message (case stopped
-                            :timeout (str "Command timed out after " timeout-ms " ms")
-                            :chat-cancelled "Command cancelled"
-                            (when (and exit (not (zero? exit)))
-                              (str "Command exited with code " exit)))
-                  result (cond-> {:argv argv :working-dir working-dir :exit exit
-                                  :stdout preview :stderr (or (:text err) "")
-                                  :stdout-bytes (:bytes out) :stderr-bytes (or (:bytes err) 0)
-                                  :capture-complete? (and (:complete? out) (or (nil? err) (:complete? err))
-                                                          (or (not stdout-truncated?) (and output-ref (= (:bytes out) (:captured-bytes out))))
-                                                          (or (nil? err) (<= (:bytes err) preview-limit)
-                                                              (and output-ref (= (:bytes err) (:captured-bytes err)))))
-                                  :stdout-truncated? stdout-truncated?
-                                  :stderr-truncated? (> (or (:bytes err) 0) preview-limit)}
-                           output-ref (assoc :output-ref output-ref)
-                           capture-storage-error (assoc :capture-storage-error capture-storage-error)
-                           stopped (assoc :error-type stopped :reason message)
-                           bash? (assoc :result-text
-                                        (str preview
-                                             (when stdout-truncated? "\n[Showing the end of command output.]")
-                                             (when capture-storage-error
-                                               (str "\n[Full output storage failed (" (name capture-storage-error) ").]"))
-                                             (when message (str "\n" message)))))]
-              (if (and stopped (not bash?))
-                (throw (tools/tool-error stopped message {:argv argv :timeout-ms timeout-ms :result result}))
-                result)))
+                          (await-process! process capture context timeout-ms tracked)
+                          (catch InterruptedException _ :chat-cancelled))
+                _ (when stopped
+                    (kill-owned! process tracked)
+                    (when (= ::pending (deref capture 200 ::pending))
+                      (future-cancel capture)))
+                out (snapshot)
+                preview (tail-lines (:text out))
+                truncated? (or (> (:bytes out) preview-limit)
+                               (< (count preview) (count (str/replace (:text out) #"\r?\n$" ""))))
+                {:keys [output-ref capture-storage-error]} (save-capture! save! file out truncated?)
+                exit (when-not (.isAlive process) (.exitValue process))
+                message (case stopped
+                          :timeout (str "Command timed out after " timeout-ms " ms")
+                          :chat-cancelled "Command cancelled"
+                          (when (and exit (not (zero? exit)))
+                            (str "Command exited with code " exit)))]
+            (cond-> {:argv argv :working-dir working-dir :exit exit
+                     :stdout preview :stderr "" :stdout-bytes (:bytes out) :stderr-bytes 0
+                     :stdout-truncated? truncated? :stderr-truncated? false
+                     :capture-complete? (and (:complete? out)
+                                             (or (not truncated?) (and output-ref (= (:bytes out) (:captured-bytes out)))))
+                     :result-text (str preview
+                                       (when truncated? "\n[Showing the end of command output.]")
+                                       (when capture-storage-error
+                                         (str "\n[Full output storage failed (" (name capture-storage-error) ").]"))
+                                       (when message (str "\n" message)))}
+              output-ref (assoc :output-ref output-ref)
+              capture-storage-error (assoc :capture-storage-error capture-storage-error)
+              stopped (assoc :error-type stopped :reason message)))
           (finally (kill-owned! process tracked))))
       (finally
-        (doseq [^File file @saved-files]
-          (Files/deleteIfExists (.toPath file)))))))
+        (when file (Files/deleteIfExists (.toPath file)))))))
 
-(defn- create-process-tool
-  [opts bash?]
-  (let [legacy-opts? (legacy-policy-config? opts)
-        config (merge {:roots ["."]
+(defn create-bash-tool [opts]
+  (let [config (merge {:roots ["."]
                        :working-dir "."
                        :timeout-ms 30000
                        :max-timeout-ms 30000
                        :max-output-bytes 65536}
-                      (if legacy-opts?
+                      (if (legacy-policy-config? opts)
                         {:deny-by-default? true
                          :allowed-commands ["printf" "pwd" "ls" "echo" "cat" "rg" "git" "df"]
                          :blocked-commands []}
@@ -427,55 +375,28 @@
     (tools/create-tool
      {:description
       (tools/create-tool-description
-       (if bash? :bash :shell)
-       (if bash?
-         "Execute a bash command in the session workspace. Returns the end of combined stdout and stderr, with a recovery reference for longer output. Timeout is in seconds."
-         "Run a local process. Pass exactly one top-level field: argv for an executable plus literal arguments, or command for shell syntax such as pipes, redirects, variables, and &&. Never wrap input inside an arguments field.")
+       :bash
+       "Execute a bash command in the session workspace. Returns the end of combined stdout and stderr, with a recovery reference for longer output. Timeout is in seconds."
        :category :system
        :timeout-ms (:timeout-ms config)
        :required-permissions #{:shell-exec}
-       :input-schema (if bash?
-                       [:map {:closed true} [:command :string]
-                        [:timeout {:optional true} number?]]
-                       [:map {:closed true}
-                      [:argv {:optional true
-                              :description "Exact executable and arguments, e.g. [\"rg\" \"TODO\" \"src\"]. No shell parsing."}
-                       [:vector {:min 1} :string]]
-                      [:command {:optional true
-                                 :description "Shell command string for pipes, redirects, variables, globs, or &&; executed with /bin/bash -lc."}
-                       :string]
-                      [:working-dir {:optional true} :string]
-                      [:timeout-ms {:optional true} [:int {:min 1}]]])
+       :input-schema [:map {:closed true} [:command :string]
+                      [:timeout {:optional true} number?]]
        :operation :act
        :approval-sensitive? true
-       :sensitive (fn [input]
-                    (= :ask (:decision (shell-policy-decision config (if bash? (command-argv (:command input)) (:argv input))))))
+       :sensitive (fn [{:keys [command]}]
+                    (= :ask (:decision (shell-policy-decision config (command-argv command)))))
        :source :builtin)
-      :validate-fn (if bash?
-                     (fn [{:keys [command timeout] :as input}]
-                       (when (str/blank? command)
-                         (throw (tools/validation-error "command must be non-blank" {})))
-                       (when (and timeout (not (and (pos? timeout) (Double/isFinite (double timeout)))))
-                         (throw (tools/validation-error "timeout must be finite and positive" {})))
-                       input)
-                     validate-input)
-      :health-fn (fn []
-                   {:healthy true
-                    :details {:roots roots
-                              :working-dir (canonical-path (:working-dir config))
-                              :default-decision (:default-decision config)
-                              :rules (:rules config)
-                              :max-timeout-ms (:max-timeout-ms config)}})
-      :execute-fn (fn [{:keys [command timeout] :as input} context]
-                    (run-process! config roots
-                                  (if bash?
-                                    (cond-> {:argv (command-argv command)}
-                                      timeout (assoc :timeout-ms (max 1 (long (* timeout 1000)))))
-                                    input)
-                                  context bash?))})))
-
-(defn create-shell-tool [opts]
-  (create-process-tool opts false))
-
-(defn create-bash-tool [opts]
-  (create-process-tool opts true))
+      :validate-fn (fn [{:keys [command timeout] :as input}]
+                     (when (str/blank? command)
+                       (throw (tools/validation-error "command must be non-blank" {})))
+                     (when (and timeout (not (and (pos? timeout) (Double/isFinite (double timeout)))))
+                       (throw (tools/validation-error "timeout must be finite and positive" {})))
+                     input)
+      :health-fn (fn [] {:healthy true
+                         :details {:roots roots
+                                   :working-dir (canonical-path (:working-dir config))
+                                   :default-decision (:default-decision config)
+                                   :rules (:rules config)
+                                   :max-timeout-ms (:max-timeout-ms config)}})
+      :execute-fn (partial run-process! config roots)})))

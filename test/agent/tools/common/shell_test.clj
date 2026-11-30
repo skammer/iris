@@ -16,12 +16,12 @@
 
 (deftest shell-tool-executes-command-test
   (let [root (temp-dir)
-        tool (shell-tool/create-shell-tool {:roots [(.getAbsolutePath root)]
+        tool (shell-tool/create-bash-tool {:roots [(.getAbsolutePath root)]
                                             :working-dir (.getAbsolutePath root)
                                             :timeout-ms 5000})
         registry (-> (tools/create-registry)
                      (tools/register-tool tool))
-        result (tools/execute-tool registry :shell {:argv ["printf" "hello"]}
+        result (tools/execute-tool registry :bash {:command "printf hello"}
                                    {:permissions #{:shell-exec}})]
     (is (= 0 (:exit result)))
     (is (= "hello" (:stdout result)))
@@ -29,13 +29,13 @@
 
 (deftest shell-tool-command-supports-shell-syntax-test
   (let [root (temp-dir)
-        tool (shell-tool/create-shell-tool {:roots [(.getAbsolutePath root)]
+        tool (shell-tool/create-bash-tool {:roots [(.getAbsolutePath root)]
                                             :working-dir (.getAbsolutePath root)
                                             :timeout-ms 5000})
         registry (-> (tools/create-registry {:approval-check (constantly {:allow true})})
                      (tools/register-tool tool))
         result (tools/execute-tool registry
-                                   :shell
+                                   :bash
                                    {:command "printf hello | tr a-z A-Z"}
                                    {:permissions #{:shell-exec}})]
     (is (= ["/bin/bash" "-lc" "printf hello | tr a-z A-Z"] (:argv result)))
@@ -43,23 +43,23 @@
     (is (= "HELLO" (:stdout result)))
     (.delete root)))
 
-(deftest shell-tool-requires-exactly-one-input-form-test
+(deftest bash-tool-requires-command-and-rejects-argv-test
   (let [root (temp-dir)
-        tool (shell-tool/create-shell-tool {:roots [(.getAbsolutePath root)]
+        tool (shell-tool/create-bash-tool {:roots [(.getAbsolutePath root)]
                                             :working-dir (.getAbsolutePath root)})
         registry (-> (tools/create-registry)
                      (tools/register-tool tool))]
     (doseq [input [{}
-                   {:argv ["pwd"] :command "pwd"}
+                   {:argv ["pwd"]}
                    {:command "  "}]]
       (is (thrown? clojure.lang.ExceptionInfo
-                   (tools/execute-tool registry :shell input
+                   (tools/execute-tool registry :bash input
                                        {:permissions #{:shell-exec}}))))
     (.delete root)))
 
 (deftest shell-tool-blocks-non-allowlisted-command-test
   (let [root (temp-dir)
-        tool (shell-tool/create-shell-tool {:roots [(.getAbsolutePath root)]
+        tool (shell-tool/create-bash-tool {:roots [(.getAbsolutePath root)]
                                             :working-dir (.getAbsolutePath root)
                                             :timeout-ms 5000
                                             :allowed-commands ["printf"]})
@@ -67,13 +67,13 @@
                      (tools/register-tool tool))]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo
                           #"allowlist"
-                          (tools/execute-tool registry :shell {:argv ["uname" "-a"]}
+                          (tools/execute-tool registry :bash {:command "uname -a"}
                                               {:permissions #{:shell-exec}})))
     (.delete root)))
 
 (deftest shell-tool-blocks-blocklisted-command-test
   (let [root (temp-dir)
-        tool (shell-tool/create-shell-tool {:roots [(.getAbsolutePath root)]
+        tool (shell-tool/create-bash-tool {:roots [(.getAbsolutePath root)]
                                             :working-dir (.getAbsolutePath root)
                                             :timeout-ms 5000
                                             :allowed-commands ["printf"]
@@ -82,45 +82,45 @@
                      (tools/register-tool tool))]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo
                           #"blocklist"
-                          (tools/execute-tool registry :shell {:argv ["printf" "hello"]}
+                          (tools/execute-tool registry :bash {:command "printf hello"}
                                               {:permissions #{:shell-exec}})))
     (.delete root)))
 
 (deftest shell-tool-asks-for-unknown-rule-test
   (let [root (temp-dir)
-        tool (shell-tool/create-shell-tool {:roots [(.getAbsolutePath root)]
+        tool (shell-tool/create-bash-tool {:roots [(.getAbsolutePath root)]
                                             :working-dir (.getAbsolutePath root)
                                             :timeout-ms 5000})
         registry (-> (tools/create-registry)
                      (tools/register-tool tool))]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo
                           #"approval policy"
-                          (tools/execute-tool registry :shell {:argv ["whoami"]}
+                          (tools/execute-tool registry :bash {:command "whoami"}
                                               {:permissions #{:shell-exec}})))
     (.delete root)))
 
 (deftest shell-tool-denies-destructive-rule-before-approval-test
   (let [root (temp-dir)
-        tool (shell-tool/create-shell-tool {:roots [(.getAbsolutePath root)]
+        tool (shell-tool/create-bash-tool {:roots [(.getAbsolutePath root)]
                                             :working-dir (.getAbsolutePath root)
                                             :timeout-ms 5000})
         registry (-> (tools/create-registry)
                      (tools/register-tool tool))]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo
                           #"authoritative shell safety rule"
-                          (tools/execute-tool registry :shell {:argv ["rm" "-rf" "/tmp/iris-shell-deny-test"]}
+                          (tools/execute-tool registry :bash {:command "rm -rf /tmp/iris-shell-deny-test"}
                                               {:permissions #{:shell-exec}})))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo
                           #"authoritative shell safety rule"
-                          (tools/execute-tool registry :shell {:argv ["/bin/rm" "-rf" "/tmp/iris-shell-deny-test"]}
+                          (tools/execute-tool registry :bash {:command "/bin/rm -rf /tmp/iris-shell-deny-test"}
                                               {:permissions #{:shell-exec}})))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo
                           #"authoritative shell safety rule"
-                          (tools/execute-tool registry :shell {:argv ["sh" "-c" "rm -rf /tmp/iris-shell-deny-test"]}
+                          (tools/execute-tool registry :bash {:command "sh -c \"rm -rf /tmp/iris-shell-deny-test\""}
                                               {:permissions #{:shell-exec}})))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo
                           #"authoritative shell safety rule"
-                          (tools/execute-tool registry :shell
+                          (tools/execute-tool registry :bash
                                               {:command "printf ok; rm -rf /tmp/iris-shell-deny-test"}
                                               {:permissions #{:shell-exec}
                                                :yolo? true})))
@@ -128,7 +128,7 @@
 
 (deftest shell-tool-default-script-build-commands-require-approval-test
   (let [root (temp-dir)
-        tool (shell-tool/create-shell-tool {:roots [(.getAbsolutePath root)]
+        tool (shell-tool/create-bash-tool {:roots [(.getAbsolutePath root)]
                                             :working-dir (.getAbsolutePath root)
                                             :timeout-ms 5000})
         registry (-> (tools/create-registry)
@@ -139,27 +139,27 @@
                   ["cargo" "clippy"]]]
       (is (thrown-with-msg? clojure.lang.ExceptionInfo
                             #"approval policy"
-                            (tools/execute-tool registry :shell {:argv argv}
+                            (tools/execute-tool registry :bash {:command (str/join " " argv)}
                                                 {:permissions #{:shell-exec}}))))
     (.delete root)))
 
 (deftest shell-tool-yolo-does-not-bypass-deny-rule-test
   (let [root (temp-dir)
-        tool (shell-tool/create-shell-tool {:roots [(.getAbsolutePath root)]
+        tool (shell-tool/create-bash-tool {:roots [(.getAbsolutePath root)]
                                             :working-dir (.getAbsolutePath root)
                                             :timeout-ms 5000})
         registry (-> (tools/create-registry)
                      (tools/register-tool tool))]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo
                           #"authoritative shell safety rule"
-                          (tools/execute-tool registry :shell {:argv ["dd" "if=/dev/zero" "of=/tmp/iris-shell-deny-test"]}
+                          (tools/execute-tool registry :bash {:command "dd if=/dev/zero of=/tmp/iris-shell-deny-test"}
                                               {:permissions #{:shell-exec}
                                                :yolo? true})))
     (.delete root)))
 
 (deftest shell-tool-later-rule-overrides-broad-rule-test
   (let [root (temp-dir)
-        tool (shell-tool/create-shell-tool {:roots [(.getAbsolutePath root)]
+        tool (shell-tool/create-bash-tool {:roots [(.getAbsolutePath root)]
                                             :working-dir (.getAbsolutePath root)
                                             :timeout-ms 5000
                                             :default-decision :ask
@@ -167,7 +167,7 @@
                                                     {:argv ["printf" "ok"] :decision :allow}]})
         registry (-> (tools/create-registry)
                      (tools/register-tool tool))
-        result (tools/execute-tool registry :shell {:argv ["printf" "ok"]}
+        result (tools/execute-tool registry :bash {:command "printf ok"}
                                    {:permissions #{:shell-exec}})]
     (is (= 0 (:exit result)))
     (is (= "ok" (:stdout result)))
@@ -175,12 +175,12 @@
 
 (deftest shell-tool-normalizes-command-string-test
   (let [root (temp-dir)
-        tool (shell-tool/create-shell-tool {:roots [(.getAbsolutePath root)]
+        tool (shell-tool/create-bash-tool {:roots [(.getAbsolutePath root)]
                                             :working-dir (.getAbsolutePath root)
                                             :timeout-ms 5000})
         registry (-> (tools/create-registry {:approval-check (fn [_] nil)})
                      (tools/register-tool tool))]
-    (let [result (tools/execute-tool registry :shell {:command "printf hello"}
+    (let [result (tools/execute-tool registry :bash {:command "printf hello"}
                                      {:permissions #{:shell-exec}})]
       (is (= ["/bin/bash" "-lc" "printf hello"] (:argv result)))
       (is (= 0 (:exit result)))

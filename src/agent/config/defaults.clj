@@ -174,7 +174,7 @@
                          :agent [:http-request :memory-read :memory-write :todo-read :todo-write :magi-evaluate :homeassistant :wasm-execute :cron-read :cron-manage]
                          :chat [:filesystem-read :http-request :memory-read :memory-write :system-reload :todo-read :todo-write :shell-exec :magi-evaluate :homeassistant :wasm-execute :cron-read :cron-manage]}
            :profiles {:cron-observe {:permissions [:filesystem-read :http-request :memory-read :homeassistant]
-                                     :allowed-tools [:fs_read :fs_list :fs_search :http :memory_recall
+                                     :allowed-tools [:read :ls :grep :find :http :memory_recall
                                                      :vault_search :message_search :message_get :homeassistant]
                                      :allowed-actions {:http [:get :head]
                                                        :homeassistant [:get_state :get_states :list_states :search_states :list_services]}}
@@ -186,7 +186,7 @@
                                                     :memory_propose_delete :memory_propose_merge
                                                     :skill_propose_update :skills_list :skills_read]}
                       :cron-automation {:permissions [:filesystem-read :filesystem-write :http-request :shell-exec]
-                                        :allowed-tools [:fs_read :fs_list :fs_search :fs_write :http :shell]}}
+                                        :allowed-tools [:read :ls :grep :find :write :edit :http :bash]}}
            :policy {:allowlist []
                     :blocklist []
                     :tool-scopes {}}
@@ -195,7 +195,6 @@
                 :roots ["."]
                 :max-read-bytes 1048576
                 :max-write-bytes 1048576
-                :max-search-files 5000
                 :max-search-file-bytes 1048576
                 :max-search-results 200
                 :max-search-line-chars 500

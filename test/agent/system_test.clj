@@ -64,14 +64,13 @@
         tool-names (set (map :name tools))
         adapters (channel-adapters/list-adapters (:channel-adapter-registry system))
         system-health (system-health/health-check system)]
-	    (is (every? tool-names [:fs_read :fs_write :fs_create :fs_replace :fs_list :fs_search
-	                            :fs_delete :fs_mkdir :http :web_search :web_extract
+	    (is (every? tool-names [:read :write :edit :ls :grep :find :http :web_search :web_extract
 	                            :memory_recall
 	                            :vault_search
 	                            :scratchpad_read :scratchpad_search
 	                            :scratchpad_replace
 	                            :memory_extract_session
-	                            :message_search :message_get :skills_list :skills_read :shell
+	                            :message_search :message_get :skills_list :skills_read :bash
 	                            :system_handoff :system_reload
 	                            :todo_write :todo_get :todo_list :todo_search]))
     (is (= ["Telegram"] (mapv :display-name adapters)))
@@ -305,7 +304,7 @@
         yolo-blocked-registry (tool-service/create-tool-registry
                                {:cfg (-> (:tools config/default-config)
                                          (assoc :yolo? true)
-                                         (assoc-in [:policy :blocklist] [:shell]))
+                                         (assoc-in [:policy :blocklist] [:bash]))
                                 :event-sink #(swap! events conj %)
                                 :store store})]
     (try
@@ -313,23 +312,23 @@
                             #"startup policy"
                             (tool-service/execute-tool {:tool-registry blocked-registry
                                                   :config {:tools (:tools config/default-config)}}
-                                                 :fs_list
+                                                 :ls
                                                  {:path "."}
                                                  {:permissions #{:filesystem-read}})))
       (is (= "hi"
              (:stdout (tool-service/execute-tool {:tool-registry yolo-registry
                                             :config {:tools (assoc (:tools config/default-config) :yolo? true)}}
-                                           :shell
-                                           {:argv ["printf" "hi"]}
+                                           :bash
+                                           {:command "printf hi"}
                                            {:permissions #{:shell-exec}}))))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo
                             #"startup policy"
                             (tool-service/execute-tool {:tool-registry yolo-blocked-registry
                                                   :config {:tools (-> (:tools config/default-config)
                                                                      (assoc :yolo? true)
-                                                                     (assoc-in [:policy :blocklist] [:shell]))}}
-                                                 :shell
-                                                 {:argv ["printf" "hi"]}
+                                                                     (assoc-in [:policy :blocklist] [:bash]))}}
+                                                 :bash
+                                                 {:command "printf hi"}
                                                  {:permissions #{:shell-exec}})))
       (finally
         (sqlite/close-store! store)
@@ -363,15 +362,14 @@
       (is (= "before"
              (:content (tool-service/execute-tool {:tool-registry registry
                                                    :config {:tools (:tools config/default-config)}}
-                                                  :fs_read
+                                                  :read
                                                   {:path (.getAbsolutePath vault-note)}
                                                   {:permissions #{:filesystem-read}}))))
-      (is (:replaced (tool-service/execute-tool {:tool-registry registry
+      (is (:edited (tool-service/execute-tool {:tool-registry registry
                                                  :config {:tools (assoc (:tools config/default-config) :yolo? true)}}
-                                                :fs_replace
+                                                :edit
                                                 {:path (.getAbsolutePath vault-note)
-                                                 :old-string "before"
-                                                 :new-string "after"}
+                                                 :edits [{:oldText "before" :newText "after"}]}
                                                 {:permissions #{:filesystem-write}})))
       (is (= "after" (slurp vault-note)))
       (finally
@@ -398,19 +396,18 @@
                             #"Tool scope missing"
                             (tool-service/execute-tool {:tool-registry scoped-registry
                                                   :config {:tools scoped-tools}}
-                                                 :fs_list
+                                                 :ls
                                                  {:path "."}
                                                  {:permissions #{:filesystem-read}})))
       (is (vector?
            (:entries (tool-service/execute-tool {:tool-registry scoped-registry
                                            :config {:tools scoped-tools}}
-                                          :fs_list
+                                          :ls
                                           {:path "."}
                                           {:permissions #{:filesystem-read}
                                            :tool-scopes [:workspace]}))))
-      (doseq [[tool-name input] [[:fs_write {:path target :content "blocked"}]
-                                 [:fs_create {:path target :content "blocked"}]
-                                 [:fs_replace {:path target :old-string "old" :new-string "new"}]]]
+      (doseq [[tool-name input] [[:write {:path target :content "blocked"}]
+                                 [:edit {:path target :edits [{:oldText "old" :newText "new"}]}]]]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo
                               #"approved request"
                               (tool-service/execute-tool {:tool-registry write-registry
@@ -420,7 +417,7 @@
                                                    {:permissions #{:filesystem-write}}))))
       (is (:written (tool-service/execute-tool {:tool-registry write-registry
                                           :config {:tools (assoc (:tools config/default-config) :yolo? true)}}
-                                         :fs_write
+                                         :write
                                          {:path target
                                           :content "allowed"}
                                          {:permissions #{:filesystem-write}})))

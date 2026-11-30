@@ -55,7 +55,7 @@ Each fragment should own a coherent area and include only overrides:
                  :working-dir "/home/me"}
          :profiles {:cron-observe
                     {:permissions [:filesystem-read :http-request]
-                     :allowed-tools [:fs_read :fs_list :fs_search :http]
+                     :allowed-tools [:read :grep :find :ls :http]
                      :allowed-actions {:http [:get :head]}}}}}
 ```
 
@@ -108,7 +108,7 @@ preserved, and capabilities are checked separately for each fallback candidate.
 
 These are different identifiers:
 
-- tool name: callable operation, e.g. `cronjob`, `shell`, `fs_read`;
+- tool name: callable operation, e.g. `cronjob`, `bash`, `read`;
 - permission: capability granted to an entrypoint, e.g. `cron-read`,
   `cron-manage`, `shell-exec`;
 - tool profile: allowlist used by a bounded runtime such as cron,
@@ -123,19 +123,18 @@ executes immediately. Conditional/manual decisions remain pending and appear
 in Web UI **Tools → Tool Approvals** and, for Telegram-originated work, as an
 inline approval card.
 
-Shell input has two forms:
+Chat offers the Pi file tools that its permission profile allows. Use
+`read` with line offsets, `edit` with unique text replacements, and `write`
+for new files or full rewrites. Use `bash` for commands with an optional timeout
+in seconds. `:tools :shell` configures the command policy and working directory.
 
 ```json
-{"argv":["rg","TODO","src"],"purpose":"Find unfinished work"}
+{"command":"git status --short","timeout":10,"purpose":"Inspect workspace changes"}
 ```
 
-```json
-{"command":"find . -name '*.md' | head","purpose":"Find Markdown files"}
-```
-
-Use exactly one top-level form. `argv` performs no shell parsing; `command`
-runs with `/bin/bash -lc` and is appropriate for pipes, redirects, variables,
-globs, and `&&`. Never wrap input in `arguments` or JSON-encode it yourself.
+The old `fs_*` and `shell` names were removed. Update API calls and custom
+cron allowlists to use the new names. Cron jobs that use command arguments
+should submit the command as a Bash string.
 
 ### Workspace tool bundles
 
@@ -261,7 +260,7 @@ Global cron defaults select scheduler behavior and the default model/profile:
 
 A job prompt is always required. Mention `/skill-name` directly in the prompt;
 skills add instructions but not permissions. Describe scripts in the prompt and
-grant a profile containing `shell`. Every run gets a fresh persisted session.
+grant a profile containing `bash`. Every run gets a fresh persisted session.
 Telegram notification targets are fixed in the job snapshot; `cron_notify`
 cannot redirect them.
 

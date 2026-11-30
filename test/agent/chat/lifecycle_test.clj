@@ -63,7 +63,7 @@
 
 (deftest chat-loop-uses-configured-max-steps-test
   (let [path (temp-db-path)
-        responses (atom [(tool-call-response :fs_list {:path "."})
+        responses (atom [(tool-call-response :read {:path "deps.edn"})
                          "listed"])
         requests (atom [])
         provider (->PlannerProvider responses requests)
@@ -205,7 +205,7 @@
   (let [path (temp-db-path)
         release-tool (promise)
         tool-started (promise)
-        responses (atom [(tool-call-response :fs_list {:path "."})
+        responses (atom [(tool-call-response :read {:path "deps.edn"})
                          "first done"
                          "second done"])
         requests (atom [])
@@ -225,9 +225,9 @@
                                                             :result (get-in directive [:payload :result])}
                                                  :tool-call {:directive :tool-call
                                                              :status :ok
-                                                             :tool-name :fs_list
+                                                             :tool-name :read
                                                              :tool-call-id "call_fs"
-                                                             :input {:path "."}
+                                                             :input {:path "deps.edn"}
                                                              :result "listed"}))
                                              (:directives step))))]
         (let [first-f (future

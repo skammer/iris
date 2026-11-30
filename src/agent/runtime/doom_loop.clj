@@ -3,7 +3,6 @@
   (:require
    [agent.mcp.result :as mcp-result]
    [agent.security :as security]
-   [agent.tools.bundles :as bundles]
    [agent.tools.core :as tools]
    [agent.tools.outcome :as outcome]
    [clojure.string :as str]))
@@ -66,8 +65,7 @@
 (defn fingerprint
   [{:keys [tool-name input mcp?]}]
   (let [name (normalize-tool-name tool-name)]
-    (security/sha256-hex (pr-str [(if mcp? name (bundles/canonical-name name))
-                                 (canonical-input input mcp?)]))))
+    (security/sha256-hex (pr-str [name (canonical-input input mcp?)]))))
 
 (defn tool-calls
   [step mcp-tool-names]
@@ -163,9 +161,9 @@
       "http" (if (and (map? result) (contains? result :status))
                (select-keys result [:status :body])
                result)
-      ("shell" "bash") (if (and (map? result) (contains? result :exit))
-                         (select-keys result [:exit :stdout :stderr :stdout-truncated? :stderr-truncated?])
-                         result)
+      "bash" (if (and (map? result) (contains? result :exit))
+               (select-keys result [:exit :stdout :stderr :stdout-truncated? :stderr-truncated?])
+               result)
       result)))
 
 (defn observe-results

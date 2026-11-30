@@ -203,7 +203,7 @@
                     (when (seq media-blocks) (default-media-prompt descriptors*)))
         prompt (cond-> prompt*
                  (seq local-paths)
-                 (str "\n\nLocal copies of attached files (use file/shell operations, not fs_read):\n"
+                 (str "\n\nLocal copies of attached files:\n"
                       (str/join "\n" (map #(str "- " %) local-paths))))]
     (if (seq media-blocks)
       (cond-> []

@@ -56,8 +56,8 @@
     (let [command (split-shell-pattern text)]
       {:content ""
        :tool-calls [(tool-call "call_predictable_shell"
-                               "shell"
-                               {:argv ["sh" "-lc" command]})]})
+                               "bash"
+                               {:command command})]})
 
     (str/starts-with? text "delay: ")
     (let [seconds (Double/parseDouble (str/trim (subs text (count "delay: "))))]
@@ -76,8 +76,8 @@
     (= text "multi-tool")
      {:content ""
       :tool-calls [(tool-call "call_predictable_fs"
-                             "fs_list"
-                             {:path "."})
+                             "read"
+                             {:path "deps.edn"})
                   (tool-call "call_predictable_http"
                              "http"
                              {:url "http://127.0.0.1/"})]}

@@ -5,7 +5,6 @@
    [agent.magi.core :as magi]
    [agent.magi.file-review :as file-review]
    [agent.mcp.core :as mcp]
-   [agent.tools.common.fs :as fs-tool]
    [agent.tools.common.pi-fs :as pi-fs]
    [agent.tools.core :as tools]
    [cheshire.core :as json]
@@ -109,8 +108,8 @@
                          :recent-messages [{:role "user"
                                             :content "check my public ip"}]}
         result (magi/decide svc {:question "Allow?"
-                                 :context {:tool-name "shell"
-                                           :input {:argv ["curl" "-s" "https://httpbin.org/ip"]}
+                                 :context {:tool-name "bash"
+                                           :input {:command "curl -s https://httpbin.org/ip"}
                                            :request-context request-context}})]
     (is (= :yes (:decision result)))
     (is (= request-context
@@ -129,16 +128,16 @@
                                           :requested-by "session-1"
                                           :requested-permissions #{:shell-exec}
                                           :reason "confirm ip"}
-                                         {:name :shell
+                                         {:name :bash
                                           :category :system
                                           :operation :execute
-                                          :routing-categories [:shell]}
-                                         {:argv ["curl" "-s" "https://httpbin.org/ip"]}
+                                          :routing-categories [:bash]}
+                                         {:command "curl -s https://httpbin.org/ip"}
                                          {:user "session-1"
                                           :request-id "request-1"
                                           :magi-context request-context})]
     (is (= request-context (get-in question [:context :request-context])))
-    (is (= {:argv ["curl" "-s" "https://httpbin.org/ip"]}
+    (is (= {:command "curl -s https://httpbin.org/ip"}
            (get-in question [:context :input])))))
 
 (deftest malformed-agent-output-becomes-error-test
@@ -270,10 +269,10 @@
         _ (spit file "unchanged")
         registry (reduce tools/register-tool
                          (tools/create-registry {:approval-check (fn [_] {:allow true})})
-                         (fs-tool/create-fs-tools {:roots [(.getAbsolutePath root)]}))
+                         (pi-fs/create-pi-tools {:roots [(.getAbsolutePath root)]}))
         provider (scripted-provider
                   [{:tool-calls [{:id "write-1"
-                                  :function {:name "fs_write"
+                                  :function {:name "write"
                                              :arguments (json/generate-string
                                                          {:path (.getAbsolutePath file)
                                                           :content "changed"})}}]}

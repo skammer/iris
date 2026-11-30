@@ -212,7 +212,7 @@
 
 (deftest run-turn-tool-call-turn-persists-protocol-and-notifies-callback-test
   (let [path (harness/temp-db-path)
-        responses (atom [(tool-call-response "call_fs_1" :fs_list {:path "."})
+        responses (atom [(tool-call-response "call_fs_1" :read {:path "deps.edn"})
                          "listed"])
         requests (atom [])
         provider (chat-test/->PlannerProvider responses requests)
@@ -231,19 +231,19 @@
         (is (= "listed" (:content result)))
         (is (= :completed (:stop-reason result)))
         (is (= ["user" "assistant" "tool" "assistant"] (mapv :role messages)))
-        (is (= "fs_list" (:name (first (:tool-calls assistant-tool-call)))))
+        (is (= "read" (:name (first (:tool-calls assistant-tool-call)))))
         (is (= "call_fs_1" (:id (first (:tool-calls assistant-tool-call)))))
         (is (= "call_fs_1" (:tool-call-id tool-msg)))
         (is (= "listed" (:content (last messages))))
-        (is (= ["fs_list"]
+        (is (= ["read"]
                (mapv #(some-> (get-in % [:receipt :tool-name]) name) @tool-calls)))
-        (is (= "fs_list" (get-in tool-end [:payload :receipt :tool-name]))))
+        (is (= "read" (get-in tool-end [:payload :receipt :tool-name]))))
       (finally
         (io/delete-file path true)))))
 
 (deftest run-turn-approval-required-creates-pending-request-with-default-ttl-test
   (let [path (harness/temp-db-path)
-        responses (atom [(tool-call-response :shell {:argv ["whoami"]})])
+        responses (atom [(tool-call-response :bash {:command "whoami"})])
         requests (atom [])
         provider (chat-test/->PlannerProvider responses requests)
         system (test-system path provider
@@ -264,16 +264,16 @@
         (is (re-find #"approval_id=" (:content result)))
         (is (seq (:approvals result)))
         (is (= 1 (count approvals)))
-        (is (= "shell" (:tool-name approval)))
+        (is (= "bash" (:tool-name approval)))
         (is (= (:id session) (:requested-by approval)))
-        (is (= "Agent requested shell" (:reason approval)))
+        (is (= "Agent requested bash" (:reason approval)))
         (is (= {:phase :waiting :session-id (:id session) :request-id (:request-id result) :step 0}
                (select-keys (approval-wait/public-state (:store system) (:id approval))
                             [:phase :session-id :request-id :step])))
         ;; default TTL is [:tools :approvals :ttl-seconds] = 900
         (is (<= 895 ttl-seconds 960))
         (is (str/starts-with? (:content (last messages))
-                              "Tool approval required: shell approval_id="))
+                              "Tool approval required: bash approval_id="))
         (is (= "assistant" (:role (last messages)))))
       (finally
         (io/delete-file path true)))))
@@ -615,7 +615,7 @@
 
 (deftest run-turn-max-steps-opt-overrides-config-test
   (let [path (harness/temp-db-path)
-        responses (atom [(tool-call-response :fs_list {:path "."})
+        responses (atom [(tool-call-response :read {:path "deps.edn"})
                          "should not be reached"])
         requests (atom [])
         provider (chat-test/->PlannerProvider responses requests)
@@ -674,7 +674,7 @@
   (let [path (harness/temp-db-path)
         requests (atom [])
         provider (chat-test/->PlannerProvider
-                  (atom [(tool-call-response "tool_search" {:query "fs_list" :limit 1}) "Done."])
+                  (atom [(tool-call-response "tool_search" {:query "ls" :limit 1}) "Done."])
                   requests)
         system (test-system path provider no-extractor)
         session (sessions/create-session! system "Discovery")]
@@ -685,8 +685,8 @@
             planners (map :request (invoke-requests @requests))]
         (is (= "Done." (:content result)))
         (is (contains? (offered-tool-names (first planners)) "tool_search"))
-        (is (not (contains? (offered-tool-names (first planners)) "fs_list")))
-        (is (contains? (offered-tool-names (second planners)) "fs_list")))
+        (is (not (contains? (offered-tool-names (first planners)) "ls")))
+        (is (contains? (offered-tool-names (second planners)) "ls")))
       (finally
         (sqlite/close-store! (:store system))
         (io/delete-file path true)))))

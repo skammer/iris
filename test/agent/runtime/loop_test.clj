@@ -24,7 +24,7 @@
                   :usage {:tokens 1}}})
 
 (defn- tool-step
-  ([] (tool-step "call_1" :fs_list {:path "."}))
+  ([] (tool-step "call_1" :ls {:path "."}))
   ([call-id tool-name input]
   {:schema-version kernel-schema/current-step-schema-version
    :state {}
@@ -168,9 +168,9 @@
 
 (deftest doom-loop-guard-blocks-third-identical-tool-call-test
   (let [execute-count (atom 0)
-        steps (atom [(tool-step "call_1" :fs_list {:path "."})
-                     (tool-step "call_2" :fs_list {:path "."})
-                     (tool-step "call_3" :fs_list {:path "."})])
+        steps (atom [(tool-step "call_1" :ls {:path "."})
+                     (tool-step "call_2" :ls {:path "."})
+                     (tool-step "call_3" :ls {:path "."})])
         {:keys [result events]}
         (run-loop {:max-steps 4
                    :planner-fn (fn [_ _]
@@ -188,9 +188,9 @@
 
 (deftest doom-loop-guard-allows-different-input-or-tool-test
   (let [execute-count (atom 0)
-        steps (atom [(tool-step "call_1" :fs_list {:path "."})
-                     (tool-step "call_2" :fs_list {:path "."})
-                     (tool-step "call_3" :shell {:argv ["pwd"]})
+        steps (atom [(tool-step "call_1" :ls {:path "."})
+                     (tool-step "call_2" :ls {:path "."})
+                     (tool-step "call_3" :bash {:command "pwd"})
                      (complete-step "done")])
         {:keys [result]}
         (run-loop {:max-steps 4
@@ -212,7 +212,7 @@
                                :entity_id (str "sensor.plant_" idx)})
                             (range 8))
         sensor-step #(tool-batch-step (str "ha_" %) :homeassistant sensor-inputs)
-        shell-step #(tool-step (str "shell_" %) :shell {:command "read-yesterday"})
+        shell-step #(tool-step (str "shell_" %) :bash {:command "read-yesterday"})
         steps (atom [(sensor-step 1) (shell-step 1)
                      (sensor-step 2) (shell-step 2)
                      (sensor-step 3) (shell-step 3)])
@@ -235,9 +235,9 @@
 
 (deftest doom-loop-guard-disabled-bypasses-repeat-check-test
   (let [execute-count (atom 0)
-        steps (atom [(tool-step "call_1" :fs_list {:path "."})
-                     (tool-step "call_2" :fs_list {:path "."})
-                     (tool-step "call_3" :fs_list {:path "."})
+        steps (atom [(tool-step "call_1" :ls {:path "."})
+                     (tool-step "call_2" :ls {:path "."})
+                     (tool-step "call_3" :ls {:path "."})
                      (complete-step "done")])
         {:keys [result]}
         (run-loop {:max-steps 4
@@ -257,7 +257,7 @@
   (let [step {:schema-version kernel-schema/current-step-schema-version
               :state {}
               :directives [{:type :tool-call
-                            :payload {:tool-name :shell
+                            :payload {:tool-name :bash
                                       :input {:value 1}
                                       :context {:provider-tool-call-id "call_a"}}}
                            {:type :tool-call
@@ -268,7 +268,7 @@
               :llm-response {:content ""
                              :tool-calls [{:id "call_a"
                                            :type "function"
-                                           :function {:name "shell"
+                                           :function {:name "bash"
                                                       :arguments (json/generate-string {:value 1})}}
                                           {:id "call_b"
                                            :type "function"
@@ -279,7 +279,7 @@
                    :execute-step-fn (fn [_]
                                       {:receipts [{:directive :tool-call
                                                    :status :approval-required
-                                                   :tool-name :shell
+                                                   :tool-name :bash
                                                    :tool-call-id "call_a"
                                                    :input {:value 1}}
                                                   {:directive :tool-call
@@ -294,7 +294,7 @@
                                     :input {:value 2}
                                     :reason "write reason"}
                                    {:id "approval-a"
-                                    :tool-name :shell
+                                    :tool-name :bash
                                     :tool-call-id "call_a"
                                     :input {:value 1}
                                     :reason "shell reason"}])})
@@ -486,7 +486,7 @@
 (deftest max-token-with-tool-calls-executes-instead-of-dead-ending-test
   ;; finish_reason="length" with a valid tool_calls array must NOT discard the
   ;; turn: the model emitted a real call before hitting the output cap.
-  (let [steps (atom [(-> (tool-step "call_1" :fs_list {:path "."})
+  (let [steps (atom [(-> (tool-step "call_1" :ls {:path "."})
                          (assoc-in [:llm-response :stop-reason] "length"))
                      (complete-step "done")])
         {:keys [result events]}
@@ -584,7 +584,7 @@
                    (assoc-in (tool-step "broken" :return_result {})
                              [:llm-response :tool-calls 0 :function :arguments] "{")
                    (let [submission (tool-step "result" :return_result {:md "premature"})
-                         work (tool-step "work" :fs_list {:path "."})]
+                         work (tool-step "work" :ls {:path "."})]
                      (-> submission
                          (update :directives into (:directives work))
                          (update-in [:llm-response :tool-calls] into (get-in work [:llm-response :tool-calls]))))
@@ -637,7 +637,7 @@
         (run-loop {:max-steps 6
                    :planner-fn (fn [_ _]
                                  (tool-step (str "call_" @calls) :shell
-                                            {:argv ["false"] :purpose (str "attempt " @calls)}))
+                                            {:command "false" :purpose (str "attempt " @calls)}))
                    :execute-step-fn (fn [step]
                                       (swap! calls inc)
                                       (execute-step step))})]
@@ -657,6 +657,8 @@
         registry (tools/register-tool (tools/create-registry) remote)
         ops (reify
               kernel-ops/KernelOps
+              (execute-agent-tool! [_ _ tool-name input context]
+                (tools/execute-tool registry tool-name input context))
               (emit-kernel-event! [_ _])
               kernel-ops/KernelToolBatchOps
               (execute-agent-tool-batch! [_ _ calls context opts]
@@ -692,11 +694,11 @@
 
 (deftest doom-loop-allows-read-write-verification-test
   (let [files (atom [])
-        steps (atom [(tool-step "read1" :fs_list {:path "."})
-                     (tool-step "write1" :fs_create {:path "a" :content "a"})
-                     (tool-step "read2" :fs_list {:path "."})
-                     (tool-step "write2" :fs_create {:path "b" :content "b"})
-                     (tool-step "read3" :fs_list {:path "."})
+        steps (atom [(tool-step "read1" :ls {:path "."})
+                     (tool-step "write1" :write {:path "a" :content "a"})
+                     (tool-step "read2" :ls {:path "."})
+                     (tool-step "write2" :write {:path "b" :content "b"})
+                     (tool-step "read3" :ls {:path "."})
                      (complete-step "verified")])
         {:keys [result]}
         (run-loop {:max-steps 7
@@ -704,9 +706,9 @@
                    :execute-step-fn
                    (fn [step]
                      (let [{:keys [tool-name input]} (get-in step [:directives 0 :payload])]
-                       (when (= :fs_create tool-name) (swap! files conj (:path input)))
+                       (when (= :write tool-name) (swap! files conj (:path input)))
                        (cond-> (execute-step step)
-                         (= :fs_list tool-name) (assoc-in [:receipts 0 :result] @files))))})]
+                         (= :ls tool-name) (assoc-in [:receipts 0 :result] @files))))})]
     (is (= :completed (:stop-reason result)))
     (is (= "verified" (:content result)))))
 
@@ -728,7 +730,7 @@
   (let [calls (atom 0)
         {:keys [result]}
         (run-loop {:max-steps 6
-                   :planner-fn (fn [_ _] (tool-step (str "call_" @calls) :fs_list {:path "."}))
+                   :planner-fn (fn [_ _] (tool-step (str "call_" @calls) :ls {:path "."}))
                    :execute-step-fn (fn [step]
                                       (let [n (swap! calls inc)]
                                         (-> (execute-step step)

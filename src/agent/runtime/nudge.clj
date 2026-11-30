@@ -77,10 +77,9 @@
   (when (string? path)
     (some-> (java.io.File. path) .getParent)))
 
-(defn- fs-mutation? [directive]
+(defn- edit-directive? [directive]
   (and (tool-call-directive? directive)
-       (contains? calls/fs-mutation-tools
-                  (keyword (get-in directive [:payload :tool-name])))))
+       (= :edit (keyword (get-in directive [:payload :tool-name])))))
 
 (defn- fs-prereq-ok? [state path]
   (let [path* (str path)
@@ -138,8 +137,8 @@
       {:reason :bare-text
        :fingerprint {:chars (count (or (:content llm-response) ""))}}
 
-      (some #(and (fs-mutation? %) (not (fs-prereq-ok? state (get-in % [:payload :input :path])))) directives)
-      (let [blocked (some #(when (and (fs-mutation? %)
+      (some #(and (edit-directive? %) (not (fs-prereq-ok? state (get-in % [:payload :input :path])))) directives)
+      (let [blocked (some #(when (and (edit-directive? %)
                                       (not (fs-prereq-ok? state (get-in % [:payload :input :path]))))
                              %)
                           directives)]
@@ -258,7 +257,7 @@
                    :input (get-in tool-directive [:payload :input])})
         error-fp (some error-fingerprint
                        (filter #(contains? #{:error :denied :blocked} (keyword (:status %))) receipts))
-        fs-successes (filter #(and (contains? #{:fs_read :fs_list} (keyword (:tool-name %)))
+        fs-successes (filter #(and (contains? #{:read :ls} (keyword (:tool-name %)))
                                    (contains? #{:ok :completed} (keyword (:status %))))
                              receipts)]
     (cond-> state
@@ -270,8 +269,8 @@
                     (let [tool-name (keyword (:tool-name receipt))
                           path (str (get-in receipt [:input :path]))]
                       (case tool-name
-                        :fs_read (update acc :fs-read-paths conj path)
-                        :fs_list (update acc :fs-listed-paths conj path)
+                        :read (update acc :fs-read-paths conj path)
+                        :ls (update acc :fs-listed-paths conj path)
                         acc)))
                   s
                   fs-successes)))))

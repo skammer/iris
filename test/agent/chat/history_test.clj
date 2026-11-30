@@ -62,8 +62,8 @@
       (sqlite/append-message! (:store system) (:id session) "assistant" ""
                               {:tool-calls [{:id "call_missing"
                                              :type "function"
-                                             :function {:name "fs_list"
-                                                        :arguments "{\"path\":\".\"}"}}]})
+                                             :function {:name "read"
+                                                        :arguments "{\"path\":\"deps.edn\"}"}}]})
       (is (= "recovered"
              (:content (chat/run! system {:session-id (:id session)
                                           :messages [{:role "user" :content "continue"}]}))))
@@ -104,7 +104,7 @@
 
 (deftest chat-loop-persists-tool-turns-to-messages-table-test
   (let [path (temp-db-path)
-        responses (atom [(tool-call-response "call_fs_1" :fs_list {:path "."})
+        responses (atom [(tool-call-response "call_fs_1" :read {:path "deps.edn"})
                          "listed"])
         requests (atom [])
         provider (->PlannerProvider responses requests)
@@ -118,7 +118,7 @@
             assistant-tool-call (some #(when (seq (:tool-calls %)) %) messages)
             tool-msg (some #(when (= "tool" (:role %)) %) messages)]
         (is (= ["user" "assistant" "tool" "assistant"] roles))
-        (is (= "fs_list" (:name (first (:tool-calls assistant-tool-call)))))
+        (is (= "read" (:name (first (:tool-calls assistant-tool-call)))))
         (is (= "call_fs_1" (get-in (first (:tool-calls assistant-tool-call)) [:id])))
         (is (= "call_fs_1" (:tool-call-id tool-msg)))
         (is (= "listed" (:content (last messages)))))
@@ -137,8 +137,8 @@
       (sqlite/append-message! (:store system) (:id session) "assistant" ""
                               {:tool-calls [{:id "call_fs_9"
                                              :type "function"
-                                             :function {:name "fs_list"
-                                                        :arguments "{\"path\":\".\"}"}}]})
+                                             :function {:name "read"
+                                                        :arguments "{\"path\":\"deps.edn\"}"}}]})
       (sqlite/append-message! (:store system) (:id session) "tool"
                               "{\"status\":\"ok\"}"
                               {:tool-call-id "call_fs_9"})
@@ -173,8 +173,8 @@
       (sqlite/append-message! (:store system) (:id session) "assistant" ""
                               {:tool-calls [{:id "call_big"
                                              :type "function"
-                                             :function {:name "fs_list"
-                                                        :arguments "{\"path\":\".\"}"}}]})
+                                             :function {:name "read"
+                                                        :arguments "{\"path\":\"deps.edn\"}"}}]})
       (sqlite/append-message! (:store system) (:id session) "tool" large-content
                               {:tool-call-id "call_big"})
       (chat/run! system {:session-id (:id session)

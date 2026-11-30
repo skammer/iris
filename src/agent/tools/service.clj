@@ -14,7 +14,7 @@
    [agent.tools.bundles :as bundles]
    [agent.tools.common.cron :as cron-tool]
    [agent.tools.common.discovery :as discovery]
-   [agent.tools.common.fs :as fs-tool]
+   [agent.tools.common.fs :as fs]
    [agent.tools.common.homeassistant :as homeassistant-tool]
    [agent.tools.common.http :as http-tool]
    [agent.tools.common.magi :as magi-tool]
@@ -38,8 +38,7 @@
     :else tool))
 
 (def ^:private tool-family-aliases
-  {:fs #{:fs_read :fs_write :fs_create :fs_replace :fs_list :fs_delete :fs_mkdir
-         :read :edit :write :grep :find :ls}
+  {:fs (conj bundles/read-only-tools :edit :write)
    :memory #{:memory_recall :vault_search :memory_find_similar
              :scratchpad_read :scratchpad_search :scratchpad_replace
              :memory_propose_create :memory_propose_update
@@ -57,21 +56,29 @@
 (defn- tool-name-set [tools]
   (set (mapcat expand-tool-name tools)))
 
+;; Keep old policy restrictions effective after removing the old tool names.
+(def ^:private retired-policy-names
+  {:fs_read :read, :fs_list :ls, :fs_search :grep, :fs_write :write
+   :fs_create :write, :fs_replace :edit, :shell :bash})
+
+(defn- policy-name [tool-name]
+  (get retired-policy-names tool-name tool-name))
+
 (defn create-tool-policy-hook
   [cfg]
   (let [policy (:policy cfg)
         allowlist (tool-name-set (:allowlist policy))
-        blocklist (into #{} (map bundles/canonical-name) (tool-name-set (:blocklist policy)))
+        blocklist (into #{} (map policy-name) (tool-name-set (:blocklist policy)))
         tool-scopes (reduce-kv
                      (fn [result tool scopes]
                        (reduce (fn [result tool-name]
-                                 (update result (bundles/canonical-name tool-name)
+                                 (update result (policy-name tool-name)
                                          (fnil conj #{}) (set (map keyword scopes))))
                                result (expand-tool-name tool)))
                      {} (:tool-scopes policy))]
     (fn [{:keys [tool context]}]
       (let [tool-name (:name tool)
-            canonical-name (bundles/canonical-name tool-name)
+            canonical-name (policy-name tool-name)
             context-scopes (set (map keyword (or (:tool-scopes context) (:scopes context) [])))
             scope-sets (get tool-scopes canonical-name)]
         (cond
@@ -184,6 +191,11 @@
          homeassistant-cfg (get cfg :homeassistant)
          wasm-cfg (get cfg :wasm)
          shell-cfg (get cfg :shell)
+         shell-working-dir (:working-dir shell-cfg)
+         working-dir (first (fs/configured-roots {:roots [(or (when-not (= "." shell-working-dir)
+                                                                shell-working-dir)
+                                                              (first (:roots fs-cfg))
+                                                              ".")]}))
          todo-cfg (get cfg :todo)
          mcp-cfg (get cfg :mcp)
          telegram-cfg (assoc (get channel-adapters-cfg :telegram) :store store)
@@ -239,10 +251,10 @@
 
        (not= false (:enabled fs-cfg))
        (as-> registry*
-             (let [fs-cfg* (fs-cfg-with-vault-roots fs-cfg memory-service)]
-               (reduce tools/register-tool registry*
-                       (into (fs-tool/create-fs-tools fs-cfg*)
-                             (pi-fs-tool/create-pi-tools fs-cfg*)))))
+             (reduce tools/register-tool registry*
+                     (pi-fs-tool/create-pi-tools
+                      (assoc (fs-cfg-with-vault-roots fs-cfg memory-service)
+                             :working-dir working-dir))))
 
        (true? (:enabled homeassistant-cfg))
        (tools/register-tool (homeassistant-tool/create-homeassistant-tool homeassistant-cfg))
@@ -288,8 +300,7 @@
            (tools/register-tool (cron-tool/create-cron-notify-tool cron-service)))
 
        (not= false (:enabled shell-cfg))
-       (-> (tools/register-tool (shell-tool/create-shell-tool shell-cfg))
-           (tools/register-tool (shell-tool/create-bash-tool shell-cfg)))
+       (tools/register-tool (shell-tool/create-bash-tool (assoc shell-cfg :working-dir working-dir)))
 
        (telegram-tool/enabled? telegram-cfg)
        (-> (tools/register-tool (telegram-tool/create-send-photo-tool telegram-cfg))

@@ -234,7 +234,7 @@
             saved-file (io/file data-dir "telegram-media" "100" "1-01-big.jpg")]
         (is (= {:type :text
                 :text (str "what is this?\n\n"
-                           "Local copies of attached files (use file/shell operations, not fs_read):\n"
+                           "Local copies of attached files:\n"
                            "- " (.getAbsolutePath saved-file))}
                (first content)))
         (is (= [{:type :image

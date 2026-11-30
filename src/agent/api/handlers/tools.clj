@@ -1,6 +1,5 @@
 (ns agent.api.handlers.tools
   (:require
-   [agent.api.errors :as errors]
    [agent.api.helpers :as h]
    [agent.api.responses :as responses]
    [agent.api.serializers :as ser]
@@ -9,28 +8,7 @@
    [agent.tools.approvals :as tool-approvals]
    [agent.tools.core :as tools]
    [agent.tools.service :as tool-service]
-   [clojure.set :as set]
-   [clojure.string :as str]))
-
-(defn split-command-plain [command]
-  (let [trimmed (str/trim (or command ""))]
-    (when (str/blank? trimmed)
-      (throw (errors/api-error 400 "bad_request" "command must be a non-blank string")))
-    (vec (remove str/blank? (str/split trimmed #"\s+")))))
-
-(defn tool-input-from-map [tool-name body]
-  (case tool-name
-    (:fs_read :fs_list :fs_delete :fs_mkdir) {:path (:path body)}
-    (:fs_write :fs_create) (cond-> {:path (:path body)}
-                             (contains? body :content) (assoc :content (:content body)))
-    :fs_replace (cond-> {:path (:path body)
-                         :old-string (:old_string body)
-                         :new-string (:new_string body)}
-                  (contains? body :replace_all) (assoc :replace-all? true))
-    :shell (cond-> {:argv (or (:argv body)
-                              (split-command-plain (:command body)))}
-             (not (str/blank? (:working_dir body))) (assoc :working-dir (:working_dir body)))
-    (throw (errors/api-error 400 "bad_request" "Unsupported tool"))))
+   [clojure.set :as set]))
 
 (defn configured-tool-permissions [system profile]
   (tool-service/tool-permissions system profile))

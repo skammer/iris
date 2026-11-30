@@ -10,7 +10,7 @@
       (sqlite/create-session! review-store (str "Daily-research-very-long-ephemeral-session-title-" n) {:kind :cron}))
     (sqlite/append-message! review-store sid "user" "Проверь интерфейс на маленьком экране. Что изменилось?")
     (sqlite/append-message! review-store sid "assistant" "Проверяю историю и инструменты."
-      {:tool-calls [{:id "call-review-1234567890" :type "function" :function {:name "shell" :arguments "{\"command\":\"git status --short\"}"}}]})
+      {:tool-calls [{:id "call-review-1234567890" :type "function" :function {:name "bash" :arguments "{\"command\":\"git status --short\"}"}}]})
     (sqlite/append-message! review-store sid "tool" "Working tree clean.\nElapsed: 12 ms." {:tool-call-id "call-review-1234567890"})
     (sqlite/append-message! review-store sid "assistant" "## Результат\n\nКомпактная типографика, читаемые tool calls и длинные имена сессий. **Clojure + Datastar**, тёплая тёмная палитра.\n\n```clojure\n(map inc [1 2 3])\n```\n\n| Проверка | Статус |\n|---|---|\n| Desktop | OK |\n| Mobile | Проверяем |\n\n- Ширина колонки\n- Перенос текста\n- Скорость обновлений")))
 (def review-repl (nrepl/start-server :bind "127.0.0.1" :port (Integer/parseInt (or (System/getenv "IRIS_UI_NREPL_PORT") "17332"))))

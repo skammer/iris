@@ -95,7 +95,7 @@
                                       :tool-call-id "current"
                                       :content (big "c" 1200)}]}
                           {:role "assistant"
-                           :content [{:type :tool-call :id "previous" :name "shell" :arguments {}}]}
+                           :content [{:type :tool-call :id "previous" :name "bash" :arguments {}}]}
                           {:role "tool"
                            :content [{:type :tool-result
                                       :tool-call-id "previous"
@@ -119,7 +119,7 @@
                                       :tool-call-id "current"
                                       :content (big "c" 2400)}]}
                           {:role "assistant"
-                           :content [{:type :tool-call :id "previous" :name "shell" :arguments {}}]}
+                           :content [{:type :tool-call :id "previous" :name "bash" :arguments {}}]}
                           {:role "tool"
                            :content [{:type :tool-result
                                       :tool-call-id "previous"

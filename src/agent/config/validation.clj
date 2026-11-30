@@ -205,7 +205,6 @@
                    [:tools :result-storage :max-session-bytes]
                    [:tools :result-storage :max-total-bytes]
                    [:tools :result-storage :orphan-retention-days]
-                   [:tools :fs :max-search-files]
                    [:tools :fs :max-search-file-bytes]
                    [:tools :fs :max-search-results]
                    [:tools :fs :max-search-line-chars]

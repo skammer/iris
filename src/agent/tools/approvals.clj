@@ -13,24 +13,24 @@
 (defn approval-required?
   [tool-name _input]
   (case tool-name
-    (:shell :bash) true
+    :bash true
     :homeassistant (= :call_service (some-> (:action _input) keyword))
     :cronjob (not (contains? #{:list :get :history :preview}
                              (some-> (:action _input) keyword)))
-    (:fs_write :fs_create :fs_replace :fs_delete :fs_mkdir :edit :write) true
+    (:edit :write) true
     false))
 
 (defn granted-permissions
   [tool-name _input]
   (case tool-name
-    (:shell :bash) #{:shell-exec}
+    :bash #{:shell-exec}
     :homeassistant #{:homeassistant}
     :cronjob (if (contains? #{:list :get :history :preview}
                             (some-> (:action _input) keyword))
                #{:cron-read}
                #{:cron-read :cron-manage})
-    (:fs_write :fs_create :fs_replace :fs_delete :fs_mkdir :edit :write) #{:filesystem-write}
-    (:fs_read :fs_list :fs_search :read :grep :find :ls) #{:filesystem-read}
+    (:edit :write) #{:filesystem-write}
+    (:read :grep :find :ls) #{:filesystem-read}
     #{}))
 
 (defn input-hash [input]
