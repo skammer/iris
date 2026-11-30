@@ -37,8 +37,7 @@ Read `~/.config/iris/docs/configuration.md` first. In a source checkout, use
 - `:tools :permissions` entrypoint grants and `:tools :profiles` cron restrictions are unrelated maps.
 - `cron-observe` and `cron-automation` are built in; do not duplicate them in user config unless intentionally overriding fields.
 - Skills add instructions, not tools or permissions.
-- Use `shell.argv` for literal process arguments and `shell.command` for shell
-  syntax. Never nest either inside `arguments`.
+- Pass a command string directly in `bash.command`. The optional `timeout` is in seconds.
 - Keep root config and fragments minimal; built-in defaults already exist.
 - EDN comments are fine, but `iris config set` does not preserve them.
 - Never print tokens, API keys, secret headers, or full secret files.

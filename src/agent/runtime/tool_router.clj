@@ -27,9 +27,6 @@
 
 (def ^:private discovery-companions (into #{:respond :return_result :tool_result_read :tool_search} interactive-tools))
 
-(def ^:private default-core-tools
-  (into (set/union bundles/coding-tools bundles/read-only-tools) (keys bundles/legacy-aliases)))
-
 (defn- tool-name [tool]
   (keyword (:name tool)))
 
@@ -97,7 +94,7 @@
                             all-categories))
         enabled-tools (into discovery-companions
                             (map keyword)
-                            (concat (get profile :core-tools default-core-tools) active-tools))
+                            (concat (get profile :core-tools bundles/coding-tools) active-tools))
         selected (cond
                    discovery?
                    (filterv #(contains? enabled-tools (tool-name %)) tools*)

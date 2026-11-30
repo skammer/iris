@@ -175,7 +175,7 @@
                           port
                           #(assoc-in % [:tools :permissions :api] []))]
     (try
-      (let [denied (http-post (str base-url "/v1/tools/fs_list/execute")
+      (let [denied (http-post (str base-url "/v1/tools/ls/execute")
                               {:input {:path "."}
                                :permissions ["filesystem-read"]})]
         (is (= 403 (:status denied))))
@@ -194,7 +194,7 @@
                                (assoc-in [:tools :permissions :api] [:filesystem-read :filesystem-write])
                                (assoc-in [:tools :policy :blocklist] [])))]
     (try
-      (let [write-denied (http-post (str base-url "/v1/tools/fs_write/execute")
+      (let [write-denied (http-post (str base-url "/v1/tools/write/execute")
                                     {:input {:path "target/api-tool-policy-test.txt"
                                              :content "blocked"}})
             write-denied-body (json/parse-string (:body write-denied) true)]
@@ -215,18 +215,18 @@
                                 (assoc-in [:tools :permissions :api] [])
                                 (assoc-in [:tools :policy :blocklist] [])))]
     (try
-      (let [fake-approval-read (http-post (str base-url "/v1/tools/fs_list/execute")
+      (let [fake-approval-read (http-post (str base-url "/v1/tools/ls/execute")
                                           {:input {:path "."}
                                            :approval_id "missing-approval"})
             shell-approval-create (http-post (str base-url "/v1/tool-approvals")
-                                             {:tool "shell"
-                                              :input {:argv ["printf" "approved-api"]}
+                                             {:tool "bash"
+                                              :input {:command "printf approved-api"}
                                               :requested_by "api"})
             shell-approval-id (get-in (json/parse-string (:body shell-approval-create) true) [:data :id])
             _shell-approval-approve (http-post (str base-url "/v1/tool-approvals/" shell-approval-id "/approve")
                                                {:actor "tester"})
-            shell-approved-exec (http-post (str base-url "/v1/tools/shell/execute")
-                                           {:input {:argv ["printf" "approved-api"]}
+            shell-approved-exec (http-post (str base-url "/v1/tools/bash/execute")
+                                           {:input {:command "printf approved-api"}
                                             :approval_id shell-approval-id})
             shell-approved-body (json/parse-string (:body shell-approved-exec) true)]
         (is (= 404 (:status fake-approval-read)))

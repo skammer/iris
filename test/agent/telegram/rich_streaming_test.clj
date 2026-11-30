@@ -181,15 +181,15 @@
                                                    :input {:action "get_state"
                                                            :entity_id "sensor.one"}}})
                                  (emit! :tool-execution-start
-                                        {:tool-name "shell"
+                                        {:tool-name "bash"
                                          :tool-call-id "c2"})
                                  (Thread/sleep 1100)
                                  (emit! :tool-execution-end
-                                        {:receipt {:tool-name "shell"
+                                        {:receipt {:tool-name "bash"
                                                    :tool-call-id "c2"
                                                    :status :error
                                                    :reason "HTTP 404"
-                                                   :input {:argv ["echo" "ok"]}}})
+                                                   :input {:command "echo ok"}}})
                                  (emit! :message-update {:delta "done"})
                                  (emit! :message-end {:content "done" :final? true})
                                  {:content "done"}))]
@@ -199,7 +199,7 @@
       (is (some #(= "<tg-thinking>Calling 1 tool... homeassistant</tg-thinking>"
                     (:markdown %))
                 @(:rich-drafts recorders)))
-      (is (some #(= "<tg-thinking>Calling 2 tools... shell</tg-thinking>"
+      (is (some #(= "<tg-thinking>Calling 2 tools... bash</tg-thinking>"
                     (:markdown %))
                 @(:rich-drafts recorders)))
       (is (= 2 (count @(:rich-sent recorders))))
@@ -208,7 +208,7 @@
                               "<details><summary>Искал информацию по Ясной Поляне</summary>"))
         (is (str/includes? summary "<blockquote>"))
         (is (str/includes? summary "<b>1. homeassistant</b> · ok"))
-        (is (str/includes? summary "<b>2. shell</b> · error"))
+        (is (str/includes? summary "<b>2. bash</b> · error"))
         (is (str/includes? summary "HTTP 404"))
         (is (= 2 (count (re-seq #"<pre>" summary)))))
       (is (= "done" (:markdown (last @(:rich-sent recorders))))
@@ -233,13 +233,13 @@
                                  (emit! :message-update {:delta "before tool"})
                                  (Thread/sleep 1100)
                                  (emit! :tool-execution-start
-                                        {:tool-name "shell" :tool-call-id "c1"})
+                                        {:tool-name "bash" :tool-call-id "c1"})
                                  (Thread/sleep 1100)
                                  (emit! :tool-execution-end
-                                        {:receipt {:tool-name "shell"
+                                        {:receipt {:tool-name "bash"
                                                    :tool-call-id "c1"
                                                    :status :ok
-                                                   :input {:argv ["true"]}}})
+                                                   :input {:command "true"}}})
                                  (emit! :message-end
                                         {:role "assistant"
                                          :tool-turn? true
@@ -252,7 +252,7 @@
                                          (update-for 1 100 7 "hi")))))
       (let [drafts @(:rich-drafts recorders)]
         (is (some #(= "before tool" (:markdown %)) drafts))
-        (is (some #(str/includes? (:markdown %) "Calling 1 tool... shell") drafts))
+        (is (some #(str/includes? (:markdown %) "Calling 1 tool... bash") drafts))
         (is (= 1 (count (set (map :draft-id drafts))))
             "one draft id lets tool status replace the persisted assistant preview"))
       (is (= 1 (count (filter #(= "before tool" (:markdown %))

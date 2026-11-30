@@ -34,7 +34,7 @@ Workflow:
    one migration/task count as one observation.
    Reject candidates that copy personal names, health details, secrets, private
    hosts/remotes, or machine-specific paths. Use configuration inputs instead.
-   Do not encode permission bypasses such as writing through `shell` because a
+   Do not encode permission bypasses such as writing through `bash` because a
    safer tool lacks access.
    - No literal home/absolute paths or remote URLs anywhere, including evidence.
    - No personal names or health data anywhere, including evidence.

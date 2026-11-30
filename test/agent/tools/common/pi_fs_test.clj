@@ -17,7 +17,7 @@
         config {:roots [(.getCanonicalPath root)]}
         registry (reduce tools/register-tool
                          (tools/create-registry {:approval-check (constantly {:allow true})})
-                         (concat (pi-fs/create-pi-tools config) (fs/create-fs-tools config)))
+                         (pi-fs/create-pi-tools config))
         run (fn
               ([name input]
                (tools/execute-tool registry name input
@@ -44,7 +44,6 @@
 (deftest bundle-names-and-workspace-effects
   (is (= #{:read :bash :edit :write} (bundles/tool-names :coding)))
   (is (= #{:read :grep :find :ls} (bundles/tool-names "read-only")))
-  (is (= :edit (bundles/canonical-name :fs_replace)))
   (run-fixture
    (fn [root run]
      (let [file (file! root "assigned/local.txt" "local")
@@ -56,7 +55,7 @@
        (is (= :path-not-allowed (error-type #(run :read {:path "../other/sibling.txt"} context))))
        (is (= :path-not-allowed (error-type #(run :read {:path (.getCanonicalPath outside)} context))))
        (is (= :tool-blocked (error-type #(run :write {:path "local.txt" :content "denied"} context))))
-       (is (= :tool-blocked (error-type #(run :fs_read {:path "local.txt"} context))))
+       (is (= :tool-not-found (error-type #(run :fs_read {:path "local.txt"} context))))
        (is (= :path-not-allowed
               (error-type #(run :read {:path "sibling.txt"} (assoc context :working-dir "../other")))))
        (let [link (io/file (.getParentFile file) "outside-link")]

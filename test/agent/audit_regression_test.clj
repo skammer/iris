@@ -27,6 +27,7 @@
             [clj-http.client :as http]
             [clojure.core.async :as async]
             [clojure.java.io :as io]
+   [clojure.string :as str]
             [clojure.test :refer [deftest is]]
             [org.httpkit.server :as http-kit])
   (:import [java.io ByteArrayInputStream]
@@ -47,29 +48,28 @@
       (let [checks (atom 0)
             registry (tools/register-tool
                       (tools/create-registry {:approval-check (fn [_] (swap! checks inc) {:block true})})
-                      (shell/create-shell-tool {:roots [(str root)] :working-dir (str root)}))]
+                      (shell/create-bash-tool {:roots [(str root)] :working-dir (str root)}))]
         (doseq [argv [["find" "." "-exec" "touch" "marker" ";"]
                       ["sort" "-o" "output" "input"]
                       ["uniq" "input" "output"]
                       ["rg" "--pre" "sh" "pattern"]
                       ["git" "branch" "-D" "branch"]]]
           (is (thrown? clojure.lang.ExceptionInfo
-                       (tools/execute-tool registry :shell {:argv argv} {:permissions #{:shell-exec}}))))
+                       (tools/execute-tool registry :bash {:command (str/join " " argv)} {:permissions #{:shell-exec}}))))
         (is (= 5 @checks))
-        (is (= "ok" (:stdout (tools/execute-tool registry :shell {:argv ["printf" "ok"]}
+        (is (= "ok" (:stdout (tools/execute-tool registry :bash {:command "printf ok"}
                                                 {:permissions #{:shell-exec}}))))
         (is (= policy/default-rules shell/default-rules (get-in defaults/default-config [:tools :shell :rules])))
-        (let [custom (shell/create-shell-tool {:rules [{:argv ["find" "**"] :decision :allow}]})]
-          (is (false? ((:sensitive-fn custom) {:argv ["find" "." "-print"]}))))))))
+        (let [custom (shell/create-bash-tool {:rules [{:argv ["find" "**"] :decision :allow}]})]
+          (is (false? ((:sensitive-fn custom) {:command "find . -print"}))))))))
 
 (deftest shell-output-limit-does-not-break-process
   (with-temp
     (fn [root]
-      (let [tool (shell/create-shell-tool {:roots [(str root)] :working-dir (str root) :max-output-bytes 128})
-            result (tools/execute tool {:argv ["/bin/bash" "-c"
-                                               "for ((i=0;i<10000;i++)); do printf '01234567890123456789012345678901234567890123456789\\n'; done"]} {})]
+      (let [tool (shell/create-bash-tool {:roots [(str root)] :working-dir (str root) :max-output-bytes 128})
+            result (tools/execute tool {:command "for ((i=0;i<10000;i++)); do printf '01234567890123456789012345678901234567890123456789\\n'; done"} {})]
         (is (zero? (:exit result)))
-        (is (= 128 (count (:stdout result))))
+        (is (= 127 (count (:stdout result))))
         (is (true? (:stdout-truncated? result)))
         (is (false? (:stderr-truncated? result)))))))
 

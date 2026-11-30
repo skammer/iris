@@ -5,16 +5,16 @@
 (defn returned-error [tool-name result]
   (when (map? result)
     (let [{:keys [exit status isError error-type reason error]} result
-          shell? (contains? #{:shell :bash} (keyword tool-name))]
+          bash? (= :bash (keyword tool-name))]
       (cond
         (mcp-result/wrapped? result)
         (when (true? isError)
           {:error-type :mcp-tool-error :reason "Remote tool reported an error"})
 
-        (and shell? error-type)
+        (and bash? error-type)
         {:error-type error-type :reason (or reason "Command interrupted")}
 
-        (and shell? (number? exit) (not (zero? exit)))
+        (and bash? (number? exit) (not (zero? exit)))
         {:error-type :process-exit :reason (str "Command exited with code " exit)}
 
         (and (= :subagent (keyword tool-name)) error-type)

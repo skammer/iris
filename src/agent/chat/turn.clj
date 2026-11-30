@@ -441,9 +441,12 @@
                      (filter #(if allowed
                                 (contains? allowed (:name %))
                                 (and (not= :cron_notify (:name %))
-                                     (not (or (contains? bundles/coding-tools (:name %))
-                                              (contains? bundles/read-only-tools (:name %)))))))
-                     (filter #(or (and (not discovery?) (not= :mcp (:source %)))
+                                     (or discovery?
+                                         (not (contains? bundles/exploration-tools (:name %)))))))
+                     (filter #(or (and (not discovery?)
+                                        (= :builtin (:source %))
+                                        (not (contains? bundles/coding-tools (:name %)))
+                                        (not (contains? bundles/exploration-tools (:name %))))
                                   (and (set/subset? (set (:required-permissions %)) permissions)
                                        (or (not tool-bundle)
                                            (not= :mcp (:source %))

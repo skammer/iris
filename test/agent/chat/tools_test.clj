@@ -1,6 +1,6 @@
 (ns agent.chat.tools-test
   (:require
-   [agent.chat.test-support :refer [->PlannerProvider custom-registry custom-tool temp-db-path test-system tool-call-response]]
+   [agent.chat.test-support :refer [->PlannerProvider custom-registry custom-tool temp-db-path temp-dir test-system tool-call-response]]
    [agent.chat :as chat]
    [agent.persistence.sqlite :as sqlite]
    [agent.sessions.service :as sessions]
@@ -11,7 +11,7 @@
 
 (deftest chat-loop-executes-safe-tool-via-native-tool-call-test
   (let [path (temp-db-path)
-        responses (atom [(tool-call-response :fs_list {:path "."})
+        responses (atom [(tool-call-response :read {:path "deps.edn"})
                          "listed"])
         requests (atom [])
         provider (->PlannerProvider responses requests)
@@ -24,12 +24,53 @@
             first-request (:request (first @requests))
             native-tool-names (set (map #(get-in % [:function :name]) (:tools first-request)))]
         (is (= "listed" (:content result)))
-        (is (contains? native-tool-names "fs_list"))
+        (is (contains? native-tool-names "read"))
+        (is (every? (complement native-tool-names) ["write" "edit" "ls" "grep" "find" "fs_read" "shell"]))
         (is (some #{"tool-execution-end"} (map :event-type events)))
         (is (some (fn [{:keys [request]}]
                     (some #(= "tool" (:role %)) (:messages request)))
                   (rest @requests))))
       (finally
+        (io/delete-file path true)))))
+
+(deftest chat-runs-pi-file-workflow-in-one-directory
+  (let [path (temp-db-path)
+        root (temp-dir)
+        root-path (.getCanonicalPath root)
+        file (io/file root "message.txt")
+        requests (atom [])
+        provider (->PlannerProvider
+                  (atom [(tool-call-response :write {:path "message.txt" :content "before\n"})
+                         (tool-call-response :read {:path "message.txt" :offset 1 :limit 1})
+                         (tool-call-response :edit {:path "message.txt"
+                                                    :edits "{\"oldText\":\"before\",\"newText\":\"after\"}"})
+                         (tool-call-response :bash {:command "cat message.txt"})
+                         "Verified."])
+                  requests)
+        system (test-system path provider
+                            #(-> %
+                                 (assoc-in [:tools :fs :roots] [root-path])
+                                 (assoc-in [:tools :shell :roots] [root-path])
+                                 (assoc-in [:tools :yolo?] true)
+                                 (update-in [:tools :permissions :chat] conj :filesystem-write)))
+        session (sessions/create-session! system "Pi file workflow")]
+    (try
+      (let [result (chat/run! system {:session-id (:id session)
+                                      :messages [{:role "user" :content "Edit and verify the file."}]})
+            receipts (into [] (comp (mapcat :receipts) (filter :tool-name)) (:trace result))
+            offered (set (map #(get-in % [:function :name]) (get-in (first @requests) [:request :tools])))]
+        (is (every? offered ["read" "write" "edit" "bash"]))
+        (is (= [:write :read :edit :bash] (mapv (comp keyword :tool-name) receipts)))
+        (is (every? #(= :ok (keyword (:status %))) receipts))
+        (is (= "before" (get-in receipts [1 :result :content])))
+        (is (= 1 (get-in receipts [2 :result :first-changed-line])))
+        (is (= "after" (get-in receipts [3 :result :stdout])))
+        (is (= "after\n" (slurp file)))
+        (is (empty? (sqlite/list-tool-approvals (:store system) {:limit 10}))))
+      (finally
+        (sqlite/close-store! (:store system))
+        (io/delete-file file true)
+        (io/delete-file root true)
         (io/delete-file path true)))))
 
 (deftest chat-default-profile-leaves-bare-final-unchanged-test
@@ -83,8 +124,8 @@
   (let [path (temp-db-path)
         responses (atom [{:tool-calls [{:id "call_fs"
                                         :type "function"
-                                        :function {:name "fs_list"
-                                                   :arguments (json/generate-string {:path "."})}}
+                                        :function {:name "read"
+                                                   :arguments (json/generate-string {:path "deps.edn"})}}
                                        {:id "call_respond"
                                         :type "function"
                                         :function {:name "respond"
@@ -110,7 +151,7 @@
                                       :messages [{:role "user" :content "list files"}]
                                       :on-tool-call #(swap! tool-events conj %)})]
         (is (= "listed" (:content result)))
-        (is (= ["fs_list"] (mapv #(some-> (get-in % [:receipt :tool-name]) name) @tool-events))))
+        (is (= ["read"] (mapv #(some-> (get-in % [:receipt :tool-name]) name) @tool-events))))
       (finally
         (io/delete-file path true)))))
 
@@ -118,8 +159,8 @@
   (let [path (temp-db-path)
         responses (atom [{:tool-calls [{:id "call_fs_1"
                                         :type "function"
-                                        :function {:name "fs_list"
-                                                   :arguments "{\"path\":\".\"}"}}]}
+                                        :function {:name "read"
+                                                   :arguments "{\"path\":\"deps.edn\"}"}}]}
                          "listed"])
         requests (atom [])
         provider (->PlannerProvider responses requests)
@@ -225,13 +266,13 @@
 
 (deftest chat-loop-denies-blocked-tool-and-continues-test
   (let [path (temp-db-path)
-        responses (atom [(tool-call-response :fs_list {:path "."})
+        responses (atom [(tool-call-response :read {:path "deps.edn"})
                          "cannot use fs"])
         requests (atom [])
         provider (->PlannerProvider responses requests)
         system (test-system path
                             provider
-                            #(assoc-in % [:tools :policy :blocklist] [:fs_list]))
+                            #(assoc-in % [:tools :policy :blocklist] [:read]))
         session (sessions/create-session! system "blocked-tool")]
     (try
       (let [result (chat/run! system {:session-id (:id session)
@@ -250,7 +291,7 @@
 
 (deftest chat-loop-creates-approval-for-sensitive-tool-test
   (let [path (temp-db-path)
-        responses (atom [(tool-call-response :shell {:argv ["whoami"]})])
+        responses (atom [(tool-call-response :bash {:command "whoami"})])
         requests (atom [])
         provider (->PlannerProvider responses requests)
         system (test-system path
@@ -276,8 +317,8 @@
             event-receipt (first (get-in approval-event [:payload :receipts]))]
         (is (re-find #"approval_id=" (:content result)))
         (is (= 1 (count approvals)))
-        (is (= "shell" (:tool-name (first approvals))))
-        (is (= "Agent requested shell" approval-reason))
+        (is (= "bash" (:tool-name (first approvals))))
+        (is (= "Agent requested bash" approval-reason))
         (is (= approval-reason (:reason tool-payload)))
         (is (= approval-reason (:reason event-approval)))
         (is (= approval-reason (:reason event-receipt))))

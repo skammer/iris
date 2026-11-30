@@ -65,7 +65,7 @@
                           :approval-ttl-seconds 900})
         :after-execute after-execute})
       (tools/register-tool
-       (shell/create-shell-tool {:default-decision :ask
+       (shell/create-bash-tool {:default-decision :ask
                                  :rules []})))))
 
 (defn- approval-sensitive-tool [tool-name result]
@@ -96,7 +96,7 @@
       (is (= "ok"
              (:stdout (tools/execute-tool reg
                                           :shell
-                                          {:argv ["printf" "ok"]
+                                          {:command "printf ok"
                                            :purpose "confirm shell output"}
                                           {:permissions #{:shell-exec}
                                            :user "tester"}))))
@@ -147,7 +147,7 @@
       (let [error (try
                     (tools/execute-tool reg
                                         :shell
-                                        {:argv ["printf" "ok"]}
+                                        {:command "printf ok"}
 	                                        {:permissions #{:shell-exec}
 	                                         :user "tester"})
 	                    nil
@@ -170,7 +170,7 @@
       (let [error (try
                     (tools/execute-tool reg
                                         :shell
-                                        {:argv ["printf" "ok"]}
+                                        {:command "printf ok"}
                                         {:permissions #{:shell-exec}
                                          :user "tester"})
                     nil
@@ -189,8 +189,8 @@
     (try
       (let [approval (approvals/create-request!
                       store
-                      {:tool-name :shell
-                       :input {:argv ["printf" "ok"]}
+                      {:tool-name :bash
+                       :input {:command "printf ok"}
                        :requested-by "tester"
                        :reason "test"
                        :expires-at (approvals/expires-at 900)})
@@ -200,7 +200,7 @@
                      store
                      (:id approval)
                      :shell
-                     {:argv ["printf" "ok"]}
+                     {:command "printf ok"}
                      {:user "tester"})
                     nil
                     (catch clojure.lang.ExceptionInfo e e))]
@@ -241,8 +241,8 @@
     (try
       (let [approval (approvals/create-request!
                       store
-                      {:tool-name :shell
-                       :input {:argv ["printf" "ok"]}
+                      {:tool-name :bash
+                       :input {:command "printf ok"}
                        :requested-by "tester"
                        :reason "expired"
                        :expires-at "2000-01-01T00:00:00Z"})

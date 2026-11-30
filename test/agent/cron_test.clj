@@ -35,7 +35,7 @@
         config {:llm llm-cfg
                 :cron {:timezone "UTC" :provider nil :model nil :tool-profile :cron-observe}
                 :tools {:profiles {:cron-observe {:permissions [:filesystem-read]
-                                                  :allowed-tools [:fs_read]}}}}
+                                                  :allowed-tools [:read]}}}}
         system-ref (atom nil)
         service (cron-service/create-service system-ref store (:cron config))
         system {:config config
@@ -343,7 +343,7 @@
                                         :models {"deepseek-v4-flash" {}}}}}
         system {:config {:llm llm-cfg
                          :tools {:profiles {:cron-observe {:permissions [:filesystem-read]
-                                                          :allowed-tools [:fs_read]}}}}
+                                                          :allowed-tools [:read]}}}}
                 :llm-registry (llm-registry/create-registry llm-cfg)
                 :tool-registry (tools/create-registry)}
         service (cron-service/create-service

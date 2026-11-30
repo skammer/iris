@@ -14,19 +14,19 @@
 
 (deftest telegram-approval-card-puts-details-in-expandable-quote
   (let [approval {:id "app-1"
-                  :tool-name "shell"
-                  :reason "Agent requested shell"
-                  :input {:argv ["tavily.sh" "weather <x>"]}}
+                  :tool-name "bash"
+                  :reason "Agent requested bash"
+                  :input {:command "tavily.sh 'weather <x>'"}}
         html (telegram-approvals/card-html approval)]
     (is (str/includes? html "Tool approval required"))
-    (is (str/includes? html "Reason: Agent requested shell"))
+    (is (str/includes? html "Reason: Agent requested bash"))
     (is (str/includes? html "<blockquote expandable>details"))
     (is (str/includes? html "approval_id: app-1"))
     (is (str/includes? html "&lt;x&gt;"))))
 
 (deftest telegram-rich-approval-card-uses-native-buttons
   (let [approval {:id "app-1"
-                  :tool-name "shell"
+                  :tool-name "bash"
                   :input {}}
         pending (telegram-approvals/rich-card-html approval)
         completed (telegram-approvals/rich-card-html approval :completed)]
@@ -42,8 +42,8 @@
         edits (atom [])
         approval (tool-approvals/create-request!
                   store
-                  {:tool-name :shell
-                   :input {:argv ["pwd"]}
+                  {:tool-name :bash
+                   :input {:command "pwd"}
                    :requested-by "telegram-session"})
         callback (assoc-in
                   (callback-update-for 1 100 7 55
@@ -89,8 +89,8 @@
         continuation-session-id (atom nil)
         approval (tool-approvals/create-request!
                   store
-                  {:tool-name :shell
-                   :input {:argv ["printf" "ok"]}
+                  {:tool-name :bash
+                   :input {:command "printf ok"}
                    :requested-by "telegram-session"
                    :reason "test"})
         system {:store store
@@ -124,7 +124,7 @@
       (is (= "approved" (:status (tool-approvals/get-request store (:id approval)))))
       (is (= [{:callback-id "callback-1" :body {:text "Running."}}] @answers))
       (is (= [{:chat-id 100 :message-id 55 :reply-markup nil}] @edits))
-      (is (= [{:chat-id 100 :text "shell status: ok"}
+      (is (= [{:chat-id 100 :text "bash status: ok"}
               {:chat-id 100 :text "agent continued"}]
              @sent))
       (is (str/includes? (:content (last @continuation-messages)) "stdout:\nok"))
@@ -151,14 +151,14 @@
         edits (atom [])
         first-approval (tool-approvals/create-request!
                         store
-                        {:tool-name :shell
-                         :input {:argv ["printf" "ok"]}
+                        {:tool-name :bash
+                         :input {:command "printf ok"}
                          :requested-by "telegram-session"
                          :reason "first"})
         nested-approval (tool-approvals/create-request!
                          store
-                         {:tool-name :shell
-                          :input {:argv ["pwd"]}
+                         {:tool-name :bash
+                          :input {:command "pwd"}
                           :requested-by "telegram-session"
                           :reason "nested"})
         system {:store store
@@ -185,7 +185,7 @@
     (try
       (with-redefs [chat/run! (chat-stub
                                (fn [{:keys [session-id]} emit!]
-                                 (let [content (str "Tool approval required: shell approval_id="
+                                 (let [content (str "Tool approval required: bash approval_id="
                                                     (:id nested-approval))]
                                    (emit! :tool-execution-update {:kind :approval-required
                                                                   :approvals [nested-approval]})
@@ -199,7 +199,7 @@
         (is (= :processed
                (telegram/process-update! system config opts
                                          (callback-update-for 1 100 7 55 (str "ta:run:" (:id first-approval)))))))
-      (is (= [{:chat-id 100 :text "shell status: ok"}] @sent))
+      (is (= [{:chat-id 100 :text "bash status: ok"}] @sent))
       (is (= 1 (count @html-sent)))
       (is (str/includes? (:text (first @html-sent)) "Tool approval required"))
       (is (str/includes? (:text (first @html-sent)) (:id nested-approval)))
@@ -220,8 +220,8 @@
         edits (atom [])
         approval (tool-approvals/create-request!
                   store
-                  {:tool-name :shell
-                   :input {:argv ["printf" "ok"]}
+                  {:tool-name :bash
+                   :input {:command "printf ok"}
                    :requested-by "telegram-session"
                    :reason "test"})
         system {:store store

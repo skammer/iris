@@ -105,23 +105,23 @@
             health-body (json/parse-string (:body health) true)
             tools (http-get (str base-url "/v1/tools"))
             tools-body (json/parse-string (:body tools) true)
-            tool-exec (http-post (str base-url "/v1/tools/fs_list/execute")
+            tool-exec (http-post (str base-url "/v1/tools/ls/execute")
                                  {:input {:path "."}
                                   :permissions ["filesystem-read"]})
             tool-exec-body (json/parse-string (:body tool-exec) true)
-            shell-exec-blocked (http-post (str base-url "/v1/tools/shell/execute")
-                                          {:input {:argv ["printf" "hello"]}})
+            shell-exec-blocked (http-post (str base-url "/v1/tools/bash/execute")
+                                          {:input {:command "printf hello"}})
             shell-approval-create (http-post (str base-url "/v1/tool-approvals")
-                                             {:tool "shell"
-                                              :input {:argv ["printf" "hello"]}
+                                             {:tool "bash"
+                                              :input {:command "printf hello"}
                                               :reason "test shell"})
             shell-approval-create-body (json/parse-string (:body shell-approval-create) true)
             approval-id (get-in shell-approval-create-body [:data :id])
             shell-approval-approve (http-post (str base-url "/v1/tool-approvals/" approval-id "/approve")
                                               {:actor "tester"
                                                :reason "ok"})
-            shell-approved-exec (http-post (str base-url "/v1/tools/shell/execute")
-                                           {:input {:argv ["printf" "hello"]}
+            shell-approved-exec (http-post (str base-url "/v1/tools/bash/execute")
+                                           {:input {:command "printf hello"}
                                             :approval_id approval-id})
             shell-approved-exec-body (json/parse-string (:body shell-approved-exec) true)
             skills (http-get (str base-url "/v1/skills"))
@@ -193,7 +193,7 @@
         (is (integer? (get-in health-body [:sse :metrics :opened])))
         (is (= 200 (:status tools)))
         (is (every? (set (map :name (:data tools-body)))
-                    ["fs_read" "http" "shell" "memory_recall" "cronjob" "system_reload"]))
+                    ["read" "http" "bash" "memory_recall" "cronjob" "system_reload"]))
         (is (= "builtin" (get-in tools-body [:data 0 :source])))
         (is (= 200 (:status tool-exec)))
         (is (vector? (get-in tool-exec-body [:data :entries])))

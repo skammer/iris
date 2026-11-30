@@ -10,11 +10,8 @@ Use when the user asks to inspect, edit, create, audit, or explain Iris memory v
 ## Workflow
 
 1. Search first: `memory_recall` or `vault_search`.
-2. Read exact files before edits: `fs_read`.
-3. Edit vault files with normal file tools:
-   - prefer `fs_replace` for existing notes
-   - use `fs_create` for new notes
-   - use `fs_write` only for deliberate whole-file rewrites
+2. Read the relevant lines with `read` before editing.
+3. Use `edit` for targeted replacements and `write` for new notes or deliberate full rewrites.
 4. Reindex/audit after edits.
 5. Report changed paths and audit result.
 

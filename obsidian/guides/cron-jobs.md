@@ -114,7 +114,7 @@ iris cron create \
   --tool-profile cron-automation \
   --notify always \
   --target telegram:123456789 \
-  --prompt "Запусти через shell /opt/iris/jobs/check-backup.sh. Сообщи exit code и кратко перескажи stdout/stderr."
+  --prompt "Запусти через bash /opt/iris/jobs/check-backup.sh. Сообщи exit code и кратко перескажи stdout/stderr."
 ```
 
 The last example is agent-directed, not a raw scheduler exec. The agent decides
@@ -214,7 +214,7 @@ Default tool profiles:
 
 - `cron-observe`: filesystem reads, HTTP `GET/HEAD`, memory reads, and read-only
   Home Assistant actions.
-- `cron-automation`: filesystem writes, HTTP, and shell in addition to reads.
+- `cron-automation`: filesystem writes, HTTP, and Bash in addition to reads.
 
 Choose the smallest profile that can complete the prompt. A profile controls
 what the model can see and request; global roots, blocklists, command policy,
@@ -385,7 +385,7 @@ See [[configuration-observability]].
 3. Open **Transcript** for agent/tool behavior and **Logs** for the request ID.
 4. Confirm the job timezone and previewed UTC instants.
 5. Confirm the selected profile exposes the skill's required tools/actions.
-6. For shell or writes, check whether approval policy blocked the call.
+6. For Bash or writes, check whether approval policy blocked the call.
 7. For Telegram, distinguish `suppressed`, `failed`, and `succeeded` delivery.
 
 Architecture and invariants: [[architecture/cron-jobs|Cron jobs architecture]].
