@@ -312,7 +312,8 @@
              (assoc telegram-cfg :reply-keyboards telegram-reply-keyboards))))
 
        (and store (telegram-tool/enabled? telegram-cfg))
-       (tools/register-tool (telegram-tool/create-list-reactions-tool store telegram-cfg))
+       (-> (tools/register-tool (telegram-tool/create-list-reactions-tool store telegram-cfg))
+           (tools/register-tool (telegram-tool/create-delivery-status-tool telegram-cfg)))
 
        system-control
        (-> (tools/register-tool (handoff-tool system-control))

@@ -1,0 +1,105 @@
+(ns agent.telegram.outbound
+  "Durable Telegram sends with ordering per chat and topic."
+  (:require [agent.persistence.sqlite.common :as db]
+            [agent.persistence.sqlite.telegram-outbox :as outbox]
+            [agent.security :as security]
+            [agent.telegram.api :as api])
+  (:import (java.util.concurrent ConcurrentHashMap)))
+
+(def ^:private bot-locks (ConcurrentHashMap.))
+(def ^:private workers-per-bot 4)
+
+(defn delivery-id [context]
+  (if (every? some? ((juxt :request-id :tool-step :tool-call-id) context))
+    (security/sha256-hex (pr-str ((juxt :request-id :tool-step :tool-call-id) context)))
+    (db/uuid-str)))
+
+(defn enqueue! [store token {:keys [chat-id thread-id] :as route} id kind payload attachment]
+  (outbox/enqueue! store {:id id :bot-id (api/bot-id token) :chat-id chat-id
+                          :thread-id thread-id :kind kind
+                          :payload (assoc payload :forum? (:forum? route))
+                          :attachment attachment}))
+
+(defn- send-summary! [token chat-id {:keys [rich plain]}]
+  (binding [api/*request-timeouts* {:socket-timeout 3000 :conn-timeout 2000}]
+    (api/send-reply! token chat-id {:text (or rich plain) :rich? (some? rich) :legacy-text plain})))
+
+(defn- send! [store token {:keys [chat_id thread_id kind payload_json attachment]}]
+  (let [chat-id (Long/parseLong chat_id)
+        payload (db/parse-json-string payload_json)]
+    (binding [api/*destination* (api/destination store chat-id (when (pos? thread_id) thread_id) (:forum? payload))]
+      (case kind
+        "reply" (api/send-reply! token chat-id payload)
+        "summary" (send-summary! token chat-id payload)
+        "photo" (api/send-photo! token chat-id (:photo payload) (:caption payload))
+        "document" (if attachment
+                     (api/send-document-bytes! token chat-id attachment (:filename payload) (:caption payload))
+                     (api/send-document! token chat-id (:document payload) (:caption payload)))))))
+
+(defn- delivery-outcome [store token job]
+  (try
+    (let [sent (send! store token job)]
+      {:state :sent :message-ids (into [] (keep :message_id) (if (map? sent) [sent] sent))})
+    (catch Exception error
+      (let [{:keys [type status]} (ex-data error)]
+        {:state (if (and (= :telegram-api-error type) (integer? status) (<= 400 status 499))
+                  :failed
+                  :unknown)
+         :error-type (or type :telegram-delivery-error)}))))
+
+(defn- report! [event-sink event-type entity-id payload]
+  (when event-sink
+    (try
+      (event-sink {:event-type event-type :entity-type :telegram_delivery
+                   :entity-id entity-id :payload payload})
+      (catch InterruptedException error (throw error))
+      (catch Exception _ nil))))
+
+(defn- settle! [store db-lock lifecycle id {:keys [state] :as outcome}]
+  (loop []
+    (let [settled? (try
+                     (locking db-lock (outbox/settle! store id state outcome))
+                     true
+                     (catch java.sql.SQLException _ false))]
+      (if (or settled? (= :stopped @lifecycle))
+        settled?
+        (do (Thread/sleep 1000) (recur))))))
+
+(defn- work! [store token bot-id db-lock lifecycle event-sink]
+  (loop []
+    (when (not= :stopped @lifecycle)
+      (let [continue? (try
+                        (if-let [{:keys [id] :as job} (locking db-lock
+                                                        (when (not= :stopped @lifecycle)
+                                                          (outbox/claim! store bot-id)))]
+                          (let [outcome (delivery-outcome store token job)]
+                            (when (settle! store db-lock lifecycle id outcome)
+                              (report! event-sink :telegram.delivery.settled id outcome))
+                            true)
+                          (when (= :running @lifecycle)
+                            (Thread/sleep 200)
+                            true))
+                        (catch InterruptedException error (throw error))
+                        (catch Exception _
+                          (report! event-sink :telegram.delivery.worker-failed bot-id {:error-type :outbox-worker-failed})
+                          (Thread/sleep 1000)
+                          true))]
+        (when continue? (recur))))))
+
+(defn start! [store token event-sink]
+  (let [lifecycle (atom :running)
+        bot-id (api/bot-id token)
+        ;; Share one SQLite connection slot across the delivery workers.
+        db-lock (Object.)
+        lock (.computeIfAbsent bot-locks bot-id (reify java.util.function.Function
+                                                (apply [_ _] (Object.))))
+        worker (future
+                 (locking lock
+                   (when (not= :stopped @lifecycle)
+                     (outbox/mark-interrupted-unknown! store bot-id)
+                     (let [workers (mapv (fn [_] (future (work! store token bot-id db-lock lifecycle event-sink)))
+                                         (range workers-per-bot))]
+                       (doseq [worker workers] @worker)))))]
+    {:worker worker
+     :drain! #(compare-and-set! lifecycle :running :draining)
+     :stop! #(reset! lifecycle :stopped)}))

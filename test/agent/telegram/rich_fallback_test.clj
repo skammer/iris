@@ -8,7 +8,7 @@
    [clojure.java.io :as io]
    [clojure.test :refer [deftest is testing]]))
 
-(deftest telegram-rich-draft-failure-downgrades-turn-to-legacy
+(deftest telegram-rich-draft-failure-downgrades-only-previews
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path :evict-on-close? true})
         events (atom [])
@@ -34,7 +34,7 @@
         (is (= :processed
                (telegram/process-update! system (rich-test-config) opts
                                          (update-for 1 100 7 "hi")))))
-      (testing "one rich attempt, then sticky legacy downgrade"
+      (testing "one rich draft attempt, then legacy previews"
         (is (= 1 @rich-draft-calls))
         (is (pos? (count @(:drafts recorders))))
         (is (empty? @(:rich-drafts recorders))))
@@ -42,9 +42,9 @@
         (let [failure (first (filter #(= :telegram.operation.failed (:event-type %)) @events))]
           (is (= :rich-draft-update (get-in failure [:payload :operation])))
           (is (= :rich-down (get-in failure [:payload :type])))))
-      (testing "final goes through legacy after downgrade"
-        (is (= [{:chat-id 100 :text "abc"}] @(:sent recorders)))
-        (is (empty? @(:rich-sent recorders))))
+      (testing "the final answer still uses Rich Markdown"
+        (is (empty? @(:sent recorders)))
+        (is (= [{:chat-id 100 :markdown "abc"}] @(:rich-sent recorders))))
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))

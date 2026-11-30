@@ -15,11 +15,13 @@
    [agent.persistence.sqlite.telegram-inbox :as inbox]
    [agent.persistence.sqlite.user-answer-waits :as answer-waits]
    [agent.runtime.user-answer :as user-answer]
+   [agent.security :as security]
    [agent.telegram.api :as tg-api]
    [agent.telegram.approvals :as tg-approvals]
    [agent.telegram.commands :as tg-commands]
    [agent.telegram.maintenance :as tg-maintenance]
    [agent.telegram.media :as tg-media]
+   [agent.telegram.outbound :as tg-outbound]
    [agent.telegram.reactions :as tg-reactions]
    [agent.telegram.rich :as tg-rich]
    [agent.telegram.sessions :as tg-sessions]
@@ -356,6 +358,22 @@
            first)
       (chat-history/latest-user-prompt messages)))
 
+(defn- queued-turn-options [system config chat request-id]
+  (let [store (:store system)
+        token (:bot-token config)
+        route (tg-api/destination store (:id chat) (:thread-id chat) (:is_forum chat))
+        segments (atom 0)
+        summaries (atom 0)
+        queue! (fn [kind key payload]
+                 (let [id (security/sha256-hex
+                           (pr-str [(tg-api/bot-id token) (topics/conversation-key chat)
+                                    request-id kind key]))]
+                   (tg-outbound/enqueue! store token route id kind payload nil)))]
+    {:enqueue-reply-fn (fn [terminal? payload]
+                         (queue! :reply (if terminal? :terminal (swap! segments inc)) payload))
+     :enqueue-summary-fn (fn [payload]
+                           (queue! :summary (swap! summaries inc) payload))}))
+
 (defn- run-turn!
   "Shared chat-turn runner: typing indicator, draft streaming controls,
    tool-call summaries, approval cards, and final reply delivery."
@@ -368,6 +386,7 @@
         active-tasks (:active-tasks opts)
         opts (assoc opts
                     :request-id request-id
+                    :preview-wire-lock (Object.)
                     :stopped? stopped?
                     :message-context (if (:handoff? opts)
                                        (:message-context opts)
@@ -375,10 +394,15 @@
                     :telegram-handoff-route (tg-user-answers/handoff-route config chat (:user-answer-channel opts))
                     :clear-reply-keyboard? true
                     :reply-keyboard-active? reply-keyboard-active?)
-        send! (if (tg-rich/enabled? config)
-                (rich-send-fn system config opts)
-                (or (:send-message-fn opts)
-                    (fn [cid text] (tg-api/send-message! token cid text))))
+        opts (if (:durable-delivery? opts)
+               (merge opts (queued-turn-options system config chat request-id))
+               opts)
+        send! (if-let [queue! (:enqueue-reply-fn opts)]
+                (fn [_ text] (queue! true {:text text :rich? (tg-rich/enabled? config)}))
+                (if (tg-rich/enabled? config)
+                  (rich-send-fn system config opts)
+                  (or (:send-message-fn opts)
+                      (fn [cid text] (tg-api/send-message! token cid text)))))
         stop-typing! (atom nil)
         stream-controls (tg-streaming/build-controls safe-telegram! system config opts chat chat-id)
         active {:request-id request-id :chat-id chat-id :session-id session-id :stopped? stopped?
@@ -698,7 +722,7 @@
       (tg-api/send-chat-action! (:bot-token config) recipient "typing"))))
 
 (defn create-service
-  ([system] (create-service system {}))
+  ([system] (create-service system {:durable-delivery? true}))
   ([system opts]
    (map->TelegramService
     {:system system
@@ -840,6 +864,8 @@
                 (reset! running? true)
                 (reset! dispatcher {:gate gate
                                     :worker (future (tg-transport/dispatch! transport))
+                                    :outbound (when (:durable-delivery? opts)
+                                                (tg-outbound/start! store (:bot-token config) (:event-sink system)))
                                     :maintenance (future (maintenance! store system gate))
                                     :menu-sync (when menu-request!
                                                  (future
@@ -880,7 +906,7 @@
    (when service
      (locking service
        (when @(:running? service)
-         (let [{:keys [gate worker maintenance menu-sync]} @(:dispatcher service)
+         (let [{:keys [gate worker maintenance menu-sync outbound]} @(:dispatcher service)
                deadline (+ (System/nanoTime) (* 1000000 (long timeout-ms)))]
            (reset! (:running? service) false)
            (reset! gate false)
@@ -891,10 +917,15 @@
              (future-cancel maintenance)
              (when menu-sync (future-cancel menu-sync))
              (drain-active-tasks! service deadline)
+             (when outbound
+               ((:drain! outbound))
+               (await-worker (:worker outbound) deadline)
+               ((:stop! outbound)))
              (cancel-all-pending-reply-keyboards! (current-system (:system service)))
              (notify-lifecycle! (:system service) (:config service) (:opts service)
                                 :agent-stop-notification agent-stopped-content)
              (finally
+               (when-let [stop! (:stop! outbound)] (stop!))
                (when-let [release! @(:lease service)] (release!))
                (reset! (:lease service) nil)
                (reset! (:future service) nil)
@@ -912,17 +943,21 @@
         started (boolean (some-> service :running? deref))
         polling (worker-running? (some-> service :future deref))
         dispatching (worker-running? (some-> service :dispatcher deref :worker))
+        outbound-required? (get-in service [:opts :durable-delivery?])
+        outbound-running? (worker-running? (some-> service :dispatcher deref :outbound :worker))
         stalled? (boolean (and (= :polling state) poll-started-at
                                (.isBefore ^Instant poll-started-at (.minusSeconds (Instant/now) 95))))]
     (merge (into {} (map (fn [[k v]] [k (if (instance? Instant v) (str v) v)]))
                  (dissoc status :cursor-at))
            {:state (if (and started (not polling)) :worker-exited state)
             :healthy (or (not enabled)
-                         (boolean (and polling dispatching last-success-at (not stalled?)
+                         (boolean (and polling dispatching (or (not outbound-required?) outbound-running?)
+                                       last-success-at (not stalled?)
                                        (nil? last-error) (nil? dispatcher-error))))
             :enabled enabled
             :started started
             :running polling
             :dispatcher-running dispatching
+            :outbound-running outbound-running?
             :stalled stalled?
             :last-offset (some-> service :last-offset deref)})))

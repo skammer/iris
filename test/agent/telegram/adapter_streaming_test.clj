@@ -1,6 +1,6 @@
 (ns agent.telegram.adapter-streaming-test
   (:require
-   [agent.telegram.test-support :refer [chat-stub temp-db-path update-for]]
+   [agent.telegram.test-support :refer [chat-stub eventually temp-db-path update-for]]
    [agent.chat :as chat]
    [agent.persistence.sqlite :as sqlite]
    [agent.system.events :as system-events]
@@ -103,6 +103,7 @@
       (with-redefs [chat/run! (chat-stub
                                (fn [_ emit!]
                                  (emit! :message-update {:delta "hello"})
+                                 (is (eventually #(some (fn [e] (= :telegram.operation.failed (:event-type e))) @events)))
                                  (emit! :message-end {:content "hello" :final? true})
                                  {:content "hello"}))]
         (is (= :processed

@@ -4,8 +4,10 @@
    Telegram adapter when invoking chat/run!). Bot token is closed over
    at registration time."
   (:require
+   [agent.persistence.sqlite.telegram-outbox :as outbox]
    [agent.persistence.sqlite.telegram-reactions :as reactions]
    [agent.telegram.api :as telegram-api]
+   [agent.telegram.outbound :as outbound]
    [agent.telegram.topics :as topics]
    [agent.tools.core :as tools]
    [clojure.java.io :as io]
@@ -142,7 +144,7 @@
    {:description
     (tools/create-tool-description
      :telegram_send_photo
-     "Send a photo to the current Telegram chat. Use when the user asked for an image, when an image is the most direct answer, or when an image was generated/fetched and should be delivered to the user."
+     "Queue a photo for the current Telegram chat. Returns the delivery ID and state. Queued means accepted for delivery. The bot will send it in the background."
      :category :messaging
      :input-schema [:map {:closed true}
                     [:photo :string]
@@ -151,12 +153,22 @@
     :execute-fn
     (fn [input context]
       (let [chat-id (require-chat-id! context :telegram_send_photo)
-            photo (:photo input)
-            caption (:caption input)]
+            photo (:photo input)]
         (require-non-blank! :telegram_send_photo :photo photo)
-        (binding [telegram-api/*destination* (destination store context chat-id)]
-          (telegram-api/send-photo! bot-token chat-id photo caption))
-        {:sent true :chat-id chat-id :photo photo :caption caption}))}))
+        (outbound/enqueue! store bot-token (destination store context chat-id)
+                           (outbound/delivery-id context) :photo (select-keys input [:photo :caption]) nil)))}))
+
+(defn- snapshot-document! [file max-document-bytes]
+  (let [limit (min max-document-bytes (dec Integer/MAX_VALUE))
+        too-large #(tools/tool-error :file-too-large "Document exceeds max-document-bytes"
+                                     {:path (.getCanonicalPath file) :max-document-bytes limit})]
+    (when (> (.length file) limit)
+      (throw (too-large)))
+    (with-open [in (io/input-stream file)]
+      (let [bytes (.readNBytes in (inc (int limit)))]
+        (when (> (alength bytes) limit)
+          (throw (too-large)))
+        bytes))))
 
 (defn create-send-document-tool
   [{:keys [bot-token store document-roots max-document-bytes]
@@ -167,7 +179,7 @@
      {:description
       (tools/create-tool-description
        :telegram_send_document
-       "Send a document/file to the current Telegram chat. Accepts public URL, Telegram file_id, or local path under allowed document roots. If the user asks for any/example document and gives no source, omit document to send a small sample PDF."
+       "Queue a document for the current Telegram chat. Accepts a public URL, Telegram file_id or local path under allowed roots. Omit document for a sample PDF. Returns a delivery ID and state. Queued means accepted for background delivery."
        :category :messaging
        :input-schema [:map {:closed true}
                       [:document {:optional true} [:maybe :string]]
@@ -176,25 +188,30 @@
       :execute-fn
       (fn [input context]
         (let [chat-id (require-chat-id! context :telegram_send_document)
+              id (outbound/delivery-id context)
               document (if (str/blank? (or (:document input) ""))
                          sample-document-url
                          (:document input))
-              caption (:caption input)]
-          (if-let [file (local-file roots document)]
-            (do
-              (when (> (.length file) max-document-bytes)
-                (throw (tools/tool-error :file-too-large
-                                         "Document exceeds max-document-bytes"
-                                         {:path (.getCanonicalPath file)
-                                          :size (.length file)
-                                          :max-document-bytes max-document-bytes})))
-              (binding [telegram-api/*destination* (destination store context chat-id)]
-                (telegram-api/send-document-file! bot-token chat-id file caption))
-              {:sent true :chat-id chat-id :document (.getCanonicalPath file) :caption caption :uploaded? true})
-            (do
-              (binding [telegram-api/*destination* (destination store context chat-id)]
-                (telegram-api/send-document! bot-token chat-id document caption))
-              {:sent true :chat-id chat-id :document document :caption caption}))))})))
+              route (destination store context chat-id)]
+          (or (outbox/status store (telegram-api/bot-id bot-token) chat-id (:thread-id route) id)
+              (let [file (local-file roots document)
+                    payload (cond-> {:document document :caption (:caption input)}
+                              file (assoc :filename (.getName file)))
+                    bytes (when file (snapshot-document! file max-document-bytes))]
+                (outbound/enqueue! store bot-token route id :document payload bytes)))))})))
+
+(defn create-delivery-status-tool [{:keys [store bot-token]}]
+  (tools/create-tool
+   {:description (tools/create-tool-description
+                  :telegram_delivery_status
+                  "Check the recorded state of a delivery ID from this Telegram chat and topic. An unknown result means Telegram may have received the message. Avoid resending it automatically."
+                  :category :messaging :operation :read
+                  :input-schema [:map {:closed true} [:delivery-id [:string {:min 1 :max 128}]]])
+    :execute-fn (fn [{:keys [delivery-id]} context]
+                  (let [chat-id (require-chat-id! context :telegram_delivery_status)]
+                    (or (outbox/status store (telegram-api/bot-id bot-token) chat-id
+                                       (:telegram-thread-id context) delivery-id)
+                        (throw (tools/tool-error :not-found "No delivery with this ID in the current topic" {})))))}))
 
 (defn- keyboard-rows [choices]
   (mapv (fn [row]
