@@ -3,6 +3,7 @@
   (:require
    [agent.persistence.sqlite :as sqlite]
    [agent.persistence.sqlite.sessions.messages :as messages]
+   [agent.runtime.tokens :as tokens]
    [agent.telegram.topics :as topics]
    [clojure.string :as str])
   (:import
@@ -10,7 +11,7 @@
 
 (def ^:private reset-modes #{:none :idle :daily :both})
 (def ^:private continuity-message-limit 12)
-(def ^:private continuity-text-limit 4000)
+(def ^:private continuity-token-limit 950)
 
 (defn- chat-title [chat]
   (or (:title chat)
@@ -87,13 +88,16 @@
     (let [transcript (->> (messages/recent-dialogue store previous-id continuity-message-limit)
                           (keep dialogue-line)
                           (str/join "\n\n"))
-          start (max 0 (- (count transcript) continuity-text-limit))]
+          trimmed? (> (tokens/estimate transcript) continuity-token-limit)
+          recent-text (if trimmed?
+                        (-> transcript str/reverse (tokens/fit-text continuity-token-limit) str/reverse)
+                        transcript)]
       {:reference (str "The previous Telegram session in this chat or topic has session-id " previous-id
                        ". Use message_search and message_get with that session-id for details when needed.")
        :excerpt (when-not (str/blank? transcript)
                   (str "Earlier Telegram conversation for reference:\n"
-                       (when (pos? start) "[Earlier text omitted]\n")
-                       (subs transcript start)))})))
+                       (when trimmed? "[Earlier text omitted]\n")
+                       recent-text))})))
 
 (defn ensure-session!
   ([store chat]
