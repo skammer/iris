@@ -12,6 +12,11 @@
 (defn scope [config chat-id user-id]
   (user-answer/telegram-scope (api/bot-id (:bot-token config)) chat-id user-id (:thread-id api/*destination*)))
 
+(defn handoff-route [config chat scope]
+  {:bot-id (api/bot-id (:bot-token config))
+   :chat (select-keys chat [:id :type :is_forum :thread-id])
+   :user-id (:user-id scope)})
+
 (defn callback [data]
   (when-let [[_ id action] (re-matches #"uq:([0-9a-f-]{36}):(\d{1,2}|cancel)" (or data ""))]
     (if (= "cancel" action) {:wait-id id :cancel? true} {:wait-id id :choice (parse-long action)})))
@@ -60,7 +65,15 @@
 
       :else
       (let [options (user-answer/answer-options system session-id scope wait-id response)
-            request (chat/submit-turn! system (update options :context merge (:message-context opts)))]
+            route (handoff-route config
+                                 {:id chat-id
+                                  :thread-id (:thread-id api/*destination*)
+                                  :is_forum (:forum? api/*destination*)}
+                                 scope)
+            request (chat/submit-turn! system
+                                       (-> options
+                                           (update :context merge (:message-context opts))
+                                           (assoc :telegram-handoff-route route)))]
         (ack! "Answer received.")
         (let [{:keys [result error]} @request]
           (when error (throw error))

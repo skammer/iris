@@ -19,11 +19,12 @@
 
 (defn- row->handoff
   [{:keys [id session_id message permission_profile status message_id attempts
-           last_error created_at started_at finished_at updated_at]}]
+           last_error created_at started_at finished_at updated_at telegram_route_json]}]
   {:id id
    :session-id session_id
    :message message
    :permission-profile (keyword permission_profile)
+   :telegram-route (common/parse-json-string telegram_route_json)
    :status (keyword status)
    :message-id message_id
    :attempts (long attempts)
@@ -67,12 +68,13 @@
               row->handoff))))
 
 (defn schedule!
-  [store {:keys [session-id message permission-profile]}]
+  [store {:keys [session-id message permission-profile telegram-route]}]
   (let [now (common/now-str)
         handoff {:id (common/uuid-str)
                  :session_id session-id
                  :message message
                  :permission_profile (name (or permission-profile :chat))
+                 :telegram_route_json (common/json-string telegram-route)
                  :created_at now
                  :updated_at now}]
     (common/with-connection
