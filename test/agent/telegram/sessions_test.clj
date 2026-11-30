@@ -6,6 +6,7 @@
    [agent.system.events :as system-events]
    [agent.telegram :as telegram]
    [agent.telegram.sessions :as telegram-sessions]
+   [agent.ui.sessions :as ui]
    [clojure.java.io :as io]
    [clojure.string :as str]
    [clojure.test :refer [deftest is ]])
@@ -131,7 +132,7 @@
         (sqlite/close-store! store)
         (io/delete-file path true)))))
 
-(deftest telegram-session-auto-reset-notifies-and-uses-new-session
+(deftest telegram-session-auto-reset-is-a-web-system-message
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path :evict-on-close? true})
         events (atom [])
@@ -163,10 +164,17 @@
                                  {:content "pong"}))]
         (is (= :processed
                (telegram/process-update! system config opts (update-for 1 100 7 "hi")))))
-      (is (= ["Session reset after inactivity." "pong"]
-             (mapv :text @sent)))
+      (is (= ["pong"] (mapv :text @sent)))
       (is (= 1 (count @calls)))
       (is (not= (:session-id old-mapping) (first @calls)))
+      (let [session-id (first @calls)
+            [note] (sqlite/list-messages store session-id)
+            html (ui/session-messages-fragment system session-id)]
+        (is (= ["system" "Session reset after inactivity." true]
+               ((juxt :role :content :excluded-from-context?) note)))
+        (is (str/includes? html "message--system"))
+        (is (str/includes? html "Session reset after inactivity."))
+        (is (empty? (sqlite/current-llm-context store session-id))))
       (is (= :idle
              (get-in (first (filter #(= :telegram.session.auto-reset
                                             (:event-type %))

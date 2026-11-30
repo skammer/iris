@@ -265,6 +265,21 @@
                                                      order by sort_at, id")
                                     row->message)))))))
 
+(defn recent-dialogue [store session-id limit]
+  (common/with-connection
+   store
+   (fn [conn]
+     (let [leaf-id (entries/current-leaf-id conn session-id)]
+       (into []
+             (rseq
+              (common/select-many conn
+                                  (timeline-query session-id leaf-id
+                                                  "select * from active_messages
+                                                   where role in ('user', 'assistant') and excluded_from_context = 0
+                                                   order by sort_at desc, id desc limit ?"
+                                                  (common/bounded-limit limit 12 100))
+                                  row->branch-message)))))))
+
 (defn active-tool-detail-messages
   "Read only the call and result visible on the selected ancestry."
   [store session-id message-id call-id]

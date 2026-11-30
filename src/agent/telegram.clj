@@ -624,12 +624,7 @@
                            :payload {:chat-id chat-id
                                      :reason reason
                                      :previous-session-id (:previous-session-id mapping)
-                                     :session-id (:session-id mapping)}}))
-            (when (not= false (:notify? reset-policy))
-              (send! chat-id (case reason
-                               :idle "Session reset after inactivity."
-                               :daily "Session reset at the daily boundary."
-                               "Session reset."))))
+                                     :session-id (:session-id mapping)}})))
           (cond
             (stop-command? text)
             (let [result (stop-chat! system opts key (:session-id mapping))]

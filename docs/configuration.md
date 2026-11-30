@@ -130,6 +130,13 @@ topic and can send to other destinations while an upload is in flight.
 or interrupted send is recorded as `unknown` when receipt by Telegram could not
 be confirmed. Queued sends survive a restart.
 
+Automatic Telegram session rotation is recorded as a system message in Web UI.
+The next Telegram session receives up to 12 recent text messages from the
+previous session in the same chat or topic, capped at 4,000 characters and
+subject to the model's context budget. It receives the previous session ID
+for targeted lookup with `message_search` and `message_get`. An explicit
+`/reset` starts a fresh session.
+
 Chat offers the Pi file tools that its permission profile allows. Use
 `read` with line offsets, `edit` with unique text replacements, and `write`
 for new files or full rewrites. Use `bash` for commands with an optional timeout
