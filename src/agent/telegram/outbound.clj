@@ -22,7 +22,8 @@
 
 (defn- send-summary! [token chat-id {:keys [rich plain]}]
   (binding [api/*request-timeouts* {:socket-timeout 3000 :conn-timeout 2000}]
-    (api/send-reply! token chat-id {:text (or rich plain) :rich? (some? rich) :legacy-text plain})))
+    (api/send-reply! token chat-id {:text (or rich plain) :rich? (some? rich)
+                                   :legacy-text plain :legacy-plain? true})))
 
 (defn- send! [store token {:keys [chat_id thread_id kind payload_json attachment]}]
   (let [chat-id (Long/parseLong chat_id)

@@ -378,7 +378,7 @@
                              (tg-api/send-rich-message! token cid markdown)))
             send-message! (or (:send-message-fn opts)
                               (fn [cid text]
-                                (tg-api/send-message! token cid text)))
+                                (tg-api/send-plain-text! token cid text)))
             snapshot-draft! (fn []
                               (when (and draft? @active? @rich-draft-ok?)
                                 (let [id @draft-id
@@ -405,8 +405,7 @@
                         (when (visible-tool-call? system (:tool-name receipt))
                           (begin! receipt false)
                           (locking lock
-                            (let [status (get-in receipt [:result :delivery-status])]
-                              (swap! receipts append-receipt (cond-> receipt status (assoc :status status))))
+                            (swap! receipts append-receipt receipt)
                             (swap! running-calls remove-call receipt)
                             (when scheduler ((:request! scheduler))))))
             flush! (fn []
@@ -422,29 +421,29 @@
                                title-fn (or (:tool-summary-title-fn opts)
                                             (when-not queue!
                                               #(tool-summary/generate-title system (:session-id opts) (:user-request opts) %)))
-                               title (if title-fn
-                                       (title-fn batch)
-                                       (tool-summary/fallback-title (:user-request opts)))
-                               rich-summary (when rich? (tool-display/telegram-rich-batch-summary system title batch))
-                               plain-summary (tool-display/telegram-plain-batch-summary system title batch)]
+                               {:keys [rich plain]} (tool-summary/render-batch system (:user-request opts)
+                                                                              (when title-fn (title-fn batch))
+                                                                              batch)]
                            (if queue!
-                             (queue! {:rich rich-summary :plain plain-summary})
+                             (queue! {:rich (when rich? rich) :plain plain})
                              (safe-telegram! system chat-id :tool-call-summary
                                              #(if rich?
                                                 (tg-api/deliver-rich-chunks!
-                                                 [rich-summary]
+                                                 [rich]
                                                  (fn [_ markdown] (send-rich! chat-id markdown))
                                                  (fn [error _ _]
-                                                   (send-message! chat-id plain-summary)
+                                                   (send-message! chat-id plain)
                                                    (throw error)))
-                                                (send-message! chat-id plain-summary))))))))
+                                                (send-message! chat-id plain))))))))
             stop! (fn []
                     (flush!)
                     (when scheduler ((:stop! scheduler))))]
         {:on-start! (fn [call]
                       (begin! call true))
-         :on-end! (fn [{:keys [receipt]}]
-                    (complete! receipt))
+         :on-end! (fn [{:keys [receipt tool-call]}]
+                    (when receipt
+                      (complete! (cond-> receipt
+                                   (and tool-call (nil? (:call receipt))) (assoc :call tool-call)))))
          :flush! flush!
          :stop! stop!}))))
 

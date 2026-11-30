@@ -143,5 +143,5 @@
                                         :status :ok :result {:delivery-status :queued}}})
           ((:flush! controls))
           (is (re-find #"<details>" (:rich @summary)))
-          (is (re-find #"queued" (:rich @summary)))
+          (is (re-find #"Queued" (:rich @summary)))
           (finally ((:stop! controls))))))))

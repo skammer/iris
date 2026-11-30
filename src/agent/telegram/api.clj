@@ -266,14 +266,21 @@
   [token chat-id text]
   (send-legacy-chunks! token chat-id text nil))
 
-(defn send-reply! [token chat-id {:keys [text thinking legacy-text legacy-thinking-html rich? reply-markup]}]
+(defn send-plain-text! [token chat-id text]
+  (mapv (fn [chunk]
+          (request! token "sendMessage" (without-link-preview {:chat_id chat-id :text chunk})))
+        (fmt/chunk-markdown text max-source-chars)))
+
+(defn send-reply! [token chat-id {:keys [text thinking legacy-text legacy-thinking-html legacy-plain? rich? reply-markup]}]
   (let [plain (or legacy-text text)
         legacy! (fn [] (into (if (seq legacy-thinking-html)
                               [(request! token "sendMessage"
                                          {:chat_id chat-id :text legacy-thinking-html :parse_mode "HTML"})]
                               [])
                             (when-not (str/blank? plain)
-                              (send-legacy-chunks! token chat-id plain reply-markup))))]
+                              (if legacy-plain?
+                                (send-plain-text! token chat-id plain)
+                                (send-legacy-chunks! token chat-id plain reply-markup)))))]
     (if rich?
       (deliver-rich-chunks!
        (rich/final-chunks thinking text)
