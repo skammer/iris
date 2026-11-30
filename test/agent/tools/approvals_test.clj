@@ -95,7 +95,7 @@
     (try
       (is (= "ok"
              (:stdout (tools/execute-tool reg
-                                          :shell
+                                          :bash
                                           {:command "printf ok"
                                            :purpose "confirm shell output"}
                                           {:permissions #{:shell-exec}
@@ -146,7 +146,7 @@
     (try
       (let [error (try
                     (tools/execute-tool reg
-                                        :shell
+                                        :bash
                                         {:command "printf ok"}
 	                                        {:permissions #{:shell-exec}
 	                                         :user "tester"})
@@ -169,7 +169,7 @@
     (try
       (let [error (try
                     (tools/execute-tool reg
-                                        :shell
+                                        :bash
                                         {:command "printf ok"}
                                         {:permissions #{:shell-exec}
                                          :user "tester"})
@@ -199,7 +199,7 @@
                     (approvals/resolve-valid-request
                      store
                      (:id approval)
-                     :shell
+                     :bash
                      {:command "printf ok"}
                      {:user "tester"})
                     nil
