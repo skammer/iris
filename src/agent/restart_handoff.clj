@@ -5,12 +5,13 @@
    [agent.chat :as chat]
    [agent.logging :as logging]
    [agent.persistence.sqlite :as sqlite]
+   [agent.telegram :as telegram]
    [clojure.string :as str]))
 
 (def max-message-chars 20000)
 
 (defn schedule!
-  [system {:keys [session-id message permission-profile]}]
+  [system {:keys [session-id message permission-profile telegram-route]}]
   (let [message* (some-> message str str/trim)]
     (when-not (some-> session-id str str/trim not-empty)
       (throw (ex-info "Restart handoff requires a chat session"
@@ -26,23 +27,25 @@
      (:store system)
      {:session-id session-id
       :message message*
+      :telegram-route telegram-route
       :permission-profile (or permission-profile :chat)})))
 
 (defn- failed-result? [result]
   (or (:error? result) (:cancelled? result)))
 
 (defn- run-handoff!
-  [system {:keys [id session-id message permission-profile] :as handoff}]
+  [system {:keys [id session-id message permission-profile telegram-route] :as handoff}]
   (try
     (let [user-message (sqlite/ensure-restart-handoff-message! (:store system) handoff)
-          result (chat/run! system
-                            {:session-id session-id
-                             :request-id (str "handoff-" id)
-                             :messages [{:role "user" :content message}]
-                             :persist-user? false
-                             :user-message user-message
-                             :permission-profile permission-profile
-                             :context {:restart-handoff-id id}})]
+          run! (or (some->> telegram-route (telegram/handoff-runner system))
+                   (partial chat/run! system))
+          result (run! {:session-id session-id
+                        :request-id (str "handoff-" id)
+                        :messages [{:role "user" :content message}]
+                        :persist-user? false
+                        :user-message user-message
+                        :permission-profile permission-profile
+                        :context {:restart-handoff-id id}})]
       (if (failed-result? result)
         (sqlite/finish-restart-handoff! (:store system) id :failed
                                         (or (some-> (:error result) str)

@@ -109,6 +109,7 @@
    system
    {:session-id (:session-id context)
     :message message
+    :telegram-route (:telegram-handoff-route context)
     :permission-profile (or (:permission-profile context) :chat)}))
 
 (defn- handoff-tool

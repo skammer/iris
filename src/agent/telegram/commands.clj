@@ -9,6 +9,31 @@
    [agent.tools.core :as tools]
    [clojure.string :as str]))
 
+(def ^:private commands
+  [["start" nil "Start chatting with Iris"]
+   ["help" nil "Show available commands"]
+   ["stop" nil "Cancel the active response"]
+   ["reset" nil "Start a new chat session"]
+   ["memory" nil "Show memory status"]
+   ["status" nil "Show session status"]
+   ["prompt" "[name|off]" "Show or change the active prompt"]
+   ["loop" "[prompt|status|stop|run|plan]" "Manage the session loop"]
+   ["skills" "[prefix]" "List available skills"]
+   ["photo" "<url> [caption]" "Send a photo from a URL"]
+   ["file" "<url> [caption]" "Send a document from a URL"]])
+
+(defn sync-menu! [request!]
+  (let [menu (mapv (fn [[command _ description]]
+                     {:command command :description description})
+                   commands)]
+    (doseq [scope ["default" "all_private_chats" "all_group_chats"]]
+      (request! "setMyCommands" {:scope {:type scope} :commands menu}))))
+
+(defn- help-text []
+  (str/join " " (map (fn [[command args]]
+                       (str "/" command (when args (str " " args))))
+                     commands)))
+
 (defn parse-args [text]
   (let [parts (str/split text #"\s+" 2)]
     {:command (str/lower-case (first parts))
@@ -79,7 +104,7 @@
            {:keys [command rest]} (parse-args command-text)]
        (case command
          "/start" "Ready. Send message to chat."
-         "/help" "/start /help /stop /reset /memory /status /prompt [name|off] /loop [prompt|status|stop|run|plan] /skills [prefix] /photo <url> [caption] /file <url> [caption]"
+         "/help" (help-text)
          "/reset" (do
                     (telegram-sessions/reset-session! (:store system) chat)
                     "Session reset.")

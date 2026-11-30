@@ -560,7 +560,15 @@
                  (subscribers/loop-event-sink system subscribers)
                  (get-in system [:chat-service :stream-flush-scheduler]))
         event-sink (:emit! flusher)
-        tool-context (merge (or context {})
+        telegram-route (:telegram-handoff-route opts)
+        telegram-chat (:chat telegram-route)
+        tool-context (merge (when telegram-route
+                              {:telegram-handoff-route telegram-route
+                               :telegram-chat-id (:id telegram-chat)
+                               :telegram-thread-id (:thread-id telegram-chat)
+                               :telegram-topic-scoped? (boolean (or (:thread-id telegram-chat)
+                                                                    (:is_forum telegram-chat)))})
+                            context
                             {:magi-context (magi-context env)
                              :workspace-root workspace-root
                              :permission-profile (:permission-profile env)}

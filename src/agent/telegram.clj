@@ -213,7 +213,7 @@
         (try
           (async/>!! result-ch
                      {:result (chat/run! system
-                                         {:session-id session-id
+                                         (merge {:session-id session-id
                                                   :request-id request-id
                                                   :messages messages
                                                   :context (:message-context opts)
@@ -221,7 +221,9 @@
                                                   :on-resume-unstarted! (constantly nil)
                                                   :submission-scope :telegram
                                                   :user-answer-channel (:user-answer-channel opts)
-                                                  :stream? true})})
+                                                  :stream? true}
+                                                (select-keys opts [:persist-user? :user-message
+                                                                   :permission-profile :telegram-handoff-route])))})
           (catch Throwable t
             (async/>!! result-ch {:error t}))))
       (loop [result-value nil
@@ -367,7 +369,10 @@
         opts (assoc opts
                     :request-id request-id
                     :stopped? stopped?
-                    :message-context (merge (topics/context chat) (:message-context opts))
+                    :message-context (if (:handoff? opts)
+                                       (:message-context opts)
+                                       (merge (topics/context chat) (:message-context opts)))
+                    :telegram-handoff-route (tg-user-answers/handoff-route config chat (:user-answer-channel opts))
                     :clear-reply-keyboard? true
                     :reply-keyboard-active? reply-keyboard-active?)
         send! (if (tg-rich/enabled? config)
@@ -416,7 +421,7 @@
                         #(tg-user-answers/deliver-question! system config opts chat-id wait)))
       (not (:finalize! stream-controls))
       (send! chat-id (if (str/blank? final) "(no response)" final)))
-    final))
+    result))
 
 (defn- run-chat!
   [system config opts chat chat-id session-id user-content]
@@ -716,6 +721,24 @@
   (and (true? (get-in service [:config :enabled]))
        (not (str/blank? (get-in service [:config :bot-token])))))
 
+(defn handoff-runner
+  "Return a Telegram turn runner only while the saved bot and recipient are authorized."
+  [system {:keys [bot-id chat user-id]}]
+  (let [{:keys [config opts running?] :as service} (:telegram-service system)]
+    (when (and (enabled? service) @running?
+               (= bot-id (tg-api/bot-id (:bot-token config)))
+               (integer? (:id chat))
+               (allowed? config {:message {:chat chat :from {:id user-id}}}))
+      (fn [{:keys [session-id messages context] :as turn}]
+        (binding [tg-api/*destination* (tg-api/destination (:store system) (:id chat)
+                                                           (:thread-id chat) (:is_forum chat))]
+          (run-turn! system config
+                     (merge opts (select-keys turn [:request-id :persist-user? :user-message
+                                                    :permission-profile])
+                            {:message-context context :handoff? true
+                             :user-answer-channel (tg-user-answers/scope config (:id chat) user-id)})
+                     chat (:id chat) session-id messages))))))
+
 (defn- inbox-source [config]
   (str "telegram:" (tg-api/bot-id (:bot-token config))))
 
@@ -798,6 +821,9 @@
                     ;; cannot enqueue updates under a later start.
                     gate (atom true)
                     worker-pool (atom {})
+                    menu-request! (or (:menu-request-fn opts)
+                                      (when-not (= "default" bot-id)
+                                        #(tg-api/request! (:bot-token config) %1 %2)))
                     transport {:store store :source source :running? gate :last-offset last-offset
                                :status status :fetch! fetch! :report! report!
                                :poll-options {:timeout (or (:poll-timeout-seconds config) 30)
@@ -814,7 +840,14 @@
                 (reset! running? true)
                 (reset! dispatcher {:gate gate
                                     :worker (future (tg-transport/dispatch! transport))
-                                    :maintenance (future (maintenance! store system gate))})
+                                    :maintenance (future (maintenance! store system gate))
+                                    :menu-sync (when menu-request!
+                                                 (future
+                                                   (try
+                                                     (tg-commands/sync-menu! menu-request!)
+                                                     (catch InterruptedException e (throw e))
+                                                     (catch Exception e
+                                                       (poll-error! system :menu-sync e nil)))))})
                 (reset! worker (future (tg-transport/poll! transport))))
               (catch Exception e
                 (release!)
@@ -847,7 +880,7 @@
    (when service
      (locking service
        (when @(:running? service)
-         (let [{:keys [gate worker maintenance]} @(:dispatcher service)
+         (let [{:keys [gate worker maintenance menu-sync]} @(:dispatcher service)
                deadline (+ (System/nanoTime) (* 1000000 (long timeout-ms)))]
            (reset! (:running? service) false)
            (reset! gate false)
@@ -856,6 +889,7 @@
                (future-cancel poller))
              (when (= ::timeout (await-worker worker deadline)) (future-cancel worker))
              (future-cancel maintenance)
+             (when menu-sync (future-cancel menu-sync))
              (drain-active-tasks! service deadline)
              (cancel-all-pending-reply-keyboards! (current-system (:system service)))
              (notify-lifecycle! (:system service) (:config service) (:opts service)

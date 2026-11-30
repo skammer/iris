@@ -56,6 +56,7 @@
         store (sqlite/create-store {:path path :evict-on-close? true})
         sent (atom [])
         marked (atom [])
+        menu-calls (atom [])
         system {:store store
                 :config {:channel-adapters {:telegram {:enabled true
                                                        :bot-token "token"
@@ -68,6 +69,8 @@
                  {:get-updates-fn (fn [_]
                                     (Thread/sleep 50)
                                     [])
+                  :menu-request-fn (fn [method body]
+                                     (swap! menu-calls conj [method body]))
                   :send-message-fn (fn [chat-id text]
                                      (swap! sent conj {:chat-id chat-id :text text}))
                   :send-message-with-reply-markup-fn
@@ -83,6 +86,14 @@
         :title "Telegram: Test"
         :metadata {:chat {:id 100 :type "private"}}})
       (telegram/start! service)
+      (is (eventually #(= 3 (count @menu-calls))))
+      (is (= ["default" "all_private_chats" "all_group_chats"]
+             (mapv #(get-in % [1 :scope :type]) @menu-calls)))
+      (doseq [[method {:keys [commands]}] @menu-calls]
+        (is (= "setMyCommands" method))
+        (is (= ["start" "help" "stop" "reset" "memory" "status" "prompt"
+                "loop" "skills" "photo" "file"]
+               (mapv :command commands))))
       (is (= [{:chat-id 100
                :text "Agent started."
                :reply-markup {:remove_keyboard true}}]
@@ -111,6 +122,7 @@
         service (telegram/create-service
                  system
                  {:send-message-fn (fn [& _])
+                  :menu-request-fn (fn [& _])
                   :send-message-draft-fn (fn [& _])
                   :send-chat-action-fn (fn [& _])
                   :get-updates-fn (fn [{:keys [offset]}]
