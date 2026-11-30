@@ -15,7 +15,10 @@
    [agent.runtime.messages :as runtime-messages]
    [agent.sessions.service :as sessions]
    [agent.system.components :as components]
+   [agent.telegram.sessions :as telegram-sessions]
    [agent.test.chat-harness :as harness]
+   [agent.tools.common.memory :as memory-tools]
+   [agent.tools.core :as tools]
    [clojure.java.io :as io]
    [clojure.string :as str]
    [clojure.test :refer [deftest is]])
@@ -56,6 +59,63 @@
 
 (defn- first-invoke-messages [requests]
   (get-in (first (invoke-requests requests)) [:request :messages]))
+
+(deftest telegram-turn-receives-recent-dialogue-and-can-retrieve-older-messages
+  (let [path (harness/temp-db-path)
+        requests (atom [])
+        provider (chat-test/->PlannerProvider (atom ["Continued." "Internal reply."]) requests)
+        base (test-system path provider no-extractor)
+        store (:store base)
+        registry (-> (:tool-registry base)
+                     (tools/register-tool (memory-tools/create-message-search-tool {:store store}))
+                     (tools/register-tool (memory-tools/create-message-get-tool {:store store})))
+        system (assoc base :tool-registry registry)
+        chat {:id 100 :thread-id 5 :title "Project"}
+        policy {:mode :idle :idle-minutes 60}
+        start (Instant/parse "2026-01-01T10:00:00Z")]
+    (try
+      (let [previous (:session-id (telegram-sessions/ensure-session! store chat policy start))
+            older (sqlite/append-message! store previous "user" "Use the cerulean shade.")
+            _ (dotimes [n 12] (sqlite/append-message! store previous "user" (str "Earlier line " n)))
+            _ (sqlite/append-message! store previous "user" "Make the button wider.")
+            _ (sqlite/append-message! store previous "assistant" ""
+                                      {:content-blocks [{:type :thinking :text "private reasoning marker"}
+                                                        {:type :tool-call :id "call" :name :edit
+                                                         :arguments {:file "private arguments marker"}}
+                                                        {:type :text :text "I widened the button."}]})
+            _ (sqlite/append-message! store previous "tool" "private tool result marker")
+            other (:session-id (telegram-sessions/ensure-session! store (assoc chat :thread-id 8) policy start))
+            _ (sqlite/append-message! store other "user" "unrelated topic marker")
+            now (.plusSeconds start 7200)
+            session-id (:session-id (telegram-sessions/ensure-session! store chat policy now))
+            _ (telegram-sessions/ensure-session! store chat policy (.plusSeconds now 1))
+            opts {:session-id session-id :messages [{:role "user" :content "What changed?"}]
+                  :skip-memory? true}]
+        (turn/run-turn! system (assoc opts :submission-scope :telegram))
+        (let [sent (str/join "\n" (map message-text (first-invoke-messages @requests)))
+              offered (set (map #(get-in % [:function :name])
+                                (get-in (first (invoke-requests @requests)) [:request :tools])))
+              context {:permissions #{:memory-read} :session-id session-id}]
+          (is (every? offered ["message_search" "message_get"]))
+          (is (str/includes? sent (str "session-id " previous)))
+          (is (str/includes? sent "Make the button wider."))
+          (is (str/includes? sent "I widened the button."))
+          (doseq [text ["private reasoning marker" "private arguments marker" "private tool result marker"
+                        "unrelated topic marker" "cerulean" "Session reset after inactivity."]]
+            (is (not (str/includes? sent text))))
+          (is (str/includes? (tools/execute-tool registry :message_search
+                                                 {:query "cerulean" :session-id previous} context)
+                             (str "message #" (:id older))))
+          (is (str/ends-with? (tools/execute-tool registry :message_get
+                                                {:id (:id older) :session-id previous} context)
+                             "Use the cerulean shade.")))
+        (reset! requests [])
+        (turn/run-turn! system (assoc opts :submission-scope :web))
+        (is (not (str/includes? (str/join "\n" (map message-text (first-invoke-messages @requests)))
+                               "Make the button wider."))))
+      (finally
+        (sqlite/close-store! store)
+        (io/delete-file path true)))))
 
 (deftest run-turn-plain-completion-contract-test
   (let [path (harness/temp-db-path)

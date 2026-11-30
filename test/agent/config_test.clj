@@ -177,8 +177,7 @@
               :max-document-bytes 20971520
               :session-reset {:mode :none
                               :idle-minutes 1440
-                              :at-hour 4
-                              :notify? true}
+                              :at-hour 4}
               :allowlist {:allow-all? false
                           :user-ids []
                           :chat-ids []}}

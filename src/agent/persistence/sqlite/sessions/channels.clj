@@ -2,6 +2,7 @@
   "Channel mappings, session rotation, offsets and inbox state."
   (:require
    [agent.persistence.sqlite.common :as common]
+   [agent.persistence.sqlite.sessions.entries :as entries]
    [agent.persistence.sqlite.sessions.queries :as queries]
    [agent.persistence.sqlite.sessions.records :as records]))
 
@@ -50,7 +51,7 @@
     (row->channel-session mapping)))
 
 (defn ensure-channel-session!
-  [store {:keys [source external-chat-id title metadata now touch? rotation-reason-fn]}]
+  [store {:keys [source external-chat-id title metadata now touch? rotation-fn]}]
   (common/with-transaction
     store
     (fn [conn]
@@ -63,14 +64,16 @@
                                             (queries/get-channel-session-mapping-sqlvec lookup)
                                             identity)
             existing (some-> existing-row row->channel-session)
-            reset-reason (when (and existing rotation-reason-fn)
-                           (rotation-reason-fn existing))]
+            {:keys [reason session-metadata entry]} (when (and existing rotation-fn)
+                                                      (rotation-fn existing))]
         (cond
-          reset-reason
+          reason
           (let [previous-session-id (:session-id existing)
                 session-id (common/uuid-str)
                 session {:id session-id
                          :title title
+                         :kind "chat"
+                         :metadata_json (common/json-string session-metadata)
                          :created_at now*}
                 mapping {:source source*
                          :external_chat_id external-chat-id*
@@ -78,13 +81,15 @@
                          :metadata_json (common/json-string metadata)
                          :created_at now*
                          :updated_at now*}]
-            (common/execute! conn (queries/insert-session-ignore-sqlvec session))
+            (common/execute! conn (queries/create-session-sqlvec session))
+            (when entry
+              (entries/append-entry-on-connection! conn session-id (assoc entry :created-at now*)))
             (common/execute! conn (queries/upsert-channel-session-mapping-sqlvec mapping))
             (assoc (row->channel-session
                     (common/select-one conn
                                        (queries/get-channel-session-mapping-sqlvec lookup)
                                        identity))
-                   :reset-reason reset-reason
+                   :reset-reason reason
                    :previous-session-id previous-session-id))
 
           existing

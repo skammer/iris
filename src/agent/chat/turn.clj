@@ -34,6 +34,7 @@
    [agent.runtime.user-answer :as user-answer]
    [agent.security :as security]
    [agent.skills :as skills]
+   [agent.telegram.sessions :as telegram-sessions]
    [agent.tools.approvals :as tool-approvals]
    [agent.tools.bundles :as bundles]
    [agent.tools.core :as tools]
@@ -254,13 +255,17 @@
               (assoc packed :max-output-tokens (min output-limit remaining))))
           packed)))))
 
-(defn- context-injectors [system session-id prompt recall workspace-root template]
+(defn- context-injectors [system session-id prompt recall workspace-root template submission-scope]
   (let [iris-context (iris-context-messages system)
-        active-mode (some-> (and session-id (sqlite/get-session (:store system) session-id)) :active-mode)
-        mode-messages (prompts/apply-mode [] active-mode)
+        session (when session-id (sqlite/get-session (:store system) session-id))
+        mode-messages (prompts/apply-mode [] (:active-mode session))
+        telegram-history (when (= :telegram submission-scope)
+                           (telegram-sessions/previous-dialogue-context (:store system) session))
         advisory (keep identity
                        [(workspace-context-message system workspace-root)
                         (skill-context-message system prompt)
+                        (prompt-message "user" :telegram-history (:reference telegram-history))
+                        (prompt-message "user" :memory (:excerpt telegram-history))
                         (when template
                           (prompt-message "user" {:type :prompt-template :name (:name template)
                                                   :resource-revision (:revision template)}
@@ -334,7 +339,7 @@
      :context-injectors (context-injectors system session-id prompt recall
                                            (or (get-in opts [:context :workspace-root])
                                                (:workspace-root chat-profile*))
-                                           template)
+                                           template (:submission-scope opts))
      :model (or model (config/active-model llm-config))
      :provider-config (or provider-config (:llm-provider system))
      :chat-profile (cond-> chat-profile*

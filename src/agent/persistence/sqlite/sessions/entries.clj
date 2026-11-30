@@ -140,36 +140,37 @@
 
 (declare branch-path* compaction-placement)
 
+(defn ^:no-doc append-entry-on-connection!
+  [conn session-id {:keys [id parent-id type payload created-at select-leaf?]
+                    :or {select-leaf? true}}]
+  (let [type* (valid-entry-type! type)
+        now (or created-at (common/now-str))
+        parent (or parent-id (current-leaf-id conn session-id))
+        _ (when (some? parent-id)
+            (require-entry! conn session-id parent-id))
+        _ (when (= :compaction type*)
+            (let [placement (compaction-placement (branch-path* conn session-id parent true) payload)]
+              (when-let [reason (:reason placement)]
+                (throw (ex-info "Invalid session compaction"
+                                {:type :validation-failed :reason reason :session-id session-id})))))
+        payload* (if (= :message type*)
+                   (insert-message-payload! conn session-id now payload)
+                   payload)
+        entry (insert-entry-row! conn {:id id
+                                       :session-id session-id
+                                       :parent-id parent
+                                       :type type*
+                                       :payload payload*
+                                       :created-at now})]
+    (when select-leaf?
+      (upsert-leaf! conn session-id (:id entry) (:created-at entry)))
+    entry))
+
 (defn append-entry!
   ([store session-id type payload]
    (append-entry! store session-id {:type type :payload payload}))
-  ([store session-id {:keys [id parent-id type payload created-at select-leaf?]
-                      :or {select-leaf? true}}]
-   (common/with-transaction
-     store
-     (fn [conn]
-       (let [type* (valid-entry-type! type)
-             now (or created-at (common/now-str))
-             parent (or parent-id (current-leaf-id conn session-id))
-             _ (when (some? parent-id)
-                 (require-entry! conn session-id parent-id))
-             _ (when (= :compaction type*)
-                 (let [placement (compaction-placement (branch-path* conn session-id parent true) payload)]
-                   (when-let [reason (:reason placement)]
-                     (throw (ex-info "Invalid session compaction"
-                                     {:type :validation-failed :reason reason :session-id session-id})))))
-             payload* (if (= :message type*)
-                        (insert-message-payload! conn session-id now payload)
-                        payload)
-             entry (insert-entry-row! conn {:id id
-                                            :session-id session-id
-                                            :parent-id parent
-                                            :type type*
-                                            :payload payload*
-                                            :created-at now})]
-         (when select-leaf?
-           (upsert-leaf! conn session-id (:id entry) (:created-at entry)))
-         entry)))))
+  ([store session-id opts]
+   (common/with-transaction store #(append-entry-on-connection! % session-id opts))))
 
 (defn list-entries [store session-id]
   (common/with-connection
