@@ -1,6 +1,7 @@
 (ns agent.mcp.schema
   "Validate the original JSON Schema against the exact JSON sent over MCP."
   (:require [agent.tools.core :as tools]
+            [agent.util :as util]
             [cheshire.core :as json])
   (:import [com.fasterxml.jackson.databind JsonNode ObjectMapper]
            [com.networknt.schema JsonSchema JsonSchemaFactory
@@ -37,8 +38,11 @@
         (->> (.validate ^JsonSchema compiled (json-node value))
              (take 8)
              (mapv (fn [^ValidationMessage error]
-                     {:keyword (.getType error)
-                      :path (str (.getInstanceLocation error))})))
+                     (let [property (.getProperty error)]
+                       (cond-> {:keyword (.getType error)
+                                :path (str (.getInstanceLocation error))
+                                :message (util/truncate (.getMessage error) 240 (constantly "…"))}
+                         property (assoc :property (util/truncate property 240 (constantly "…"))))))))
         (catch Exception _
           (throw (tools/tool-error :mcp-invalid-schema
                                    "MCP tool schema could not validate the JSON value")))))))

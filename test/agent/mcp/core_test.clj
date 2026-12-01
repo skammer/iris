@@ -1,7 +1,10 @@
 (ns agent.mcp.core-test
   (:require
    [agent.config :as config]
+   [agent.llm.messages :as llm-messages]
    [agent.mcp.core :as mcp]
+   [agent.runtime.messages :as messages]
+   [agent.runtime.tools :as runtime-tools]
    [agent.telemetry :as telemetry]
    [agent.tools.core :as tools]
    [agent.tools.service :as tool-service]
@@ -557,6 +560,30 @@
         (execute {:config/path "ABC" :purpose "b"})
         (is (= {:config/path "ABC" :purpose "b"}
                (get-in (peek @calls) [:params :arguments])))))))
+
+(deftest remote-input-errors-explain-rejected-arguments-to-model
+  (let [requests (atom [])
+        peer (assoc-in remote-echo-tool [:inputSchema :additionalProperties] false)]
+    (with-redefs [http/post (fake-mcp-server requests [peer])]
+      (let [registry (mcp/register-remote-tools!
+                      (tools/create-registry)
+                      (mcp/create-http-client {:endpoint-url "https://mcp.example/mcp"})
+                      :tool-policy {"remote_echo" {:operation :read}})]
+        (doseq [[args keyword path property explanation]
+                [[{:message "hi" :purpose "test lookup"} "additionalProperties" "$" "purpose" #"property 'purpose' is not defined"]
+                 [{} "required" "$" "message" #"required property 'message' not found"]
+                 [{:message 1} "type" "$.message" nil #"integer found, string expected"]]]
+          (let [call {:id "call" :name "remote_echo" :arguments args}
+                {:keys [results]} (runtime-tools/execute-batch! registry [call] {:permissions #{:mcp-call}})
+                [receipt] results
+                [error] (get-in receipt [:error-data :errors])
+                protocol (messages/tool-protocol-messages "request" "" [call] results)
+                wire (llm-messages/internal->openai-compatible protocol)
+                output (json/parse-string (:content (last wire)) true)]
+            (is (= :validation-failed (:error-type receipt)))
+            (is (= [keyword path property] ((juxt :keyword :path :property) error)))
+            (is (re-find explanation (:reason output)))))
+        (is (not-any? #(= "tools/call" (:method %)) @requests))))))
 
 (deftest remote-schema-never-resolves-external-documents
   (let [client (mcp/create-http-client {:endpoint-url "https://mcp.example/mcp"})]
