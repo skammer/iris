@@ -103,7 +103,9 @@
       :validate-fn (fn [input]
                      (let [errors (validate-input input)]
                        (when (seq errors)
-                         (throw (tools/validation-error "input failed schema validation" {:errors errors})))
+                         (throw (tools/validation-error
+                                 (str "input failed schema validation. " (str/join " | " (map :message errors)))
+                                 {:errors errors})))
                        input))
       :execute-fn (fn [input context]
                     (try
