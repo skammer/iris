@@ -104,16 +104,16 @@ def quotes(url):
         comments = parse(page).xpath("//div[contains(concat(' ', @class, ' '), ' commtext ')]")
     except (OSError, ValueError, urllib3.exceptions.HTTPError):
         return []
-    snippets = []
+    selected = []
     for comment in comments:
         for controls in comment.xpath(".//div[@class='reply']"):
             controls.drop_tree()
-        text = excerpt(comment.text_content(), 180)
+        text = " ".join(comment.text_content().split())
         if len(text) >= 40:
-            snippets.append(text)
-        if len(snippets) == 2:
+            selected.append(text)
+        if len(selected) == 2:
             break
-    return snippets
+    return selected
 
 
 def main():
