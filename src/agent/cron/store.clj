@@ -228,6 +228,18 @@
                                  job-id (long limit)] identity)
               (db/select-many % ["SELECT * FROM cron_runs ORDER BY created_at DESC LIMIT ?" (long limit)] identity))))))
 
+(defn latest-success [store job-id]
+  (db/with-connection store
+    #(some-> (db/select-one % ["SELECT * FROM cron_runs WHERE job_id=? AND status='succeeded'
+                               ORDER BY created_at DESC LIMIT 1" job-id] identity) row->run)))
+
+(defn recent-outcomes [store since until]
+  (db/with-connection store
+    #(db/select-many % ["SELECT j.name, r.status, r.finished_at, substr(coalesce(r.error, r.output), 1, 650) AS content
+                         FROM cron_runs r JOIN cron_jobs j ON j.id=r.job_id
+                         WHERE r.finished_at>=? AND r.finished_at<? AND r.status IN ('succeeded','failed')
+                         ORDER BY r.finished_at DESC LIMIT 50" since until] identity)))
+
 (defn queued-runs [store limit]
   (db/with-connection store
     #(mapv row->run
