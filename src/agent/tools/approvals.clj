@@ -183,7 +183,7 @@
   [store approval-id actor reason]
   (sqlite/decide-tool-approval! store approval-id :denied actor (clean-reason reason)))
 
-(defn- review-with-magi!
+(defn review-with-magi!
   [{:keys [magi-service event-sink]} approval tool-description input context]
   (if-not (and magi-service
                (magi/approval-applicable? magi-service tool-description))
@@ -344,6 +344,9 @@
       (let [tool-name (:name tool)
             approval-id (:approval-id context)]
         (cond
+          (nil? store)
+          {:block true :reason "This action requires human approval, but approval storage is unavailable"}
+
           approval-id
           (let [approval (sqlite/get-tool-approval store approval-id)]
             (cond
@@ -355,6 +358,9 @@
               (denied-block "Parked approval requires its original session checkpoint")
 
               :else {:allow true :approval-id approval-id :reason (:decision-reason approval)}))
+
+          (:session-id context)
+          {:block true :reason "This action requires human approval"}
 
           :else
           (let [approval (request-with-magi!
