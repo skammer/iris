@@ -5,6 +5,7 @@
    [agent.cron.store :as store]
    [agent.logging :as logging]
    [agent.persistence.sqlite.requests :as requests]
+   [agent.telegram.outbound :as outbound]
    [clojure.string :as str]))
 
 (def policies #{:never :always :agent})
@@ -91,6 +92,25 @@
         (when (store/prepare-notification! db run-id :failed (assoc payload :error message))
           (emit! system :cron.notification.failed run-id {:adapter adapter-name :error message}))))))
 
+(defn- destination-key [target]
+  [(some-> (:adapter target) keyword) (str (:recipient target)) (some-> (:thread-id target) str)])
+
+(defn- report-header [run heading]
+  (str "**" heading " · " (get-in run [:snapshot :name]) "**\n\n"
+       (when (= :manual (:trigger run))
+         (str "Run: `" (:id run) "`\n\n"))))
+
+(defn- queue-completion! [system run report-target]
+  (when-let [{:keys [recipient thread-id] :as target} (get-in run [:snapshot :completion-target])]
+    (when-not (= (destination-key target) (destination-key report-target))
+      (when-let [token (get-in system [:config :channel-adapters :telegram :bot-token])]
+        (outbound/enqueue! (:store system) token {:chat-id recipient :thread-id thread-id}
+                           (str "cron-completion-" (:id run)) :reply
+                           {:text (str "Cron · " (get-in run [:snapshot :name]) "\n"
+                                       (name (:status run)) " · " (:id run))
+                            :legacy-plain? true}
+                           nil)))))
+
 (defn dispatch-success! [system run output]
   (let [{:keys [policy target]} (get-in run [:snapshot :notification])
         policy* (some-> policy keyword)
@@ -100,19 +120,22 @@
                   :always output
                   :agent staged
                   nil)]
+    (queue-completion! system run (when content target))
     (cond
       (and content target) (deliver! system (:id run) target
-                                     (str "**Cron · " (get-in run [:snapshot :name]) "**\n\n" content))
+                                     (str (report-header run "Cron") content))
       (= :never policy*) (store/prepare-notification! db (:id run) :not-configured nil)
       :else (when (store/prepare-notification! db (:id run) :suppressed nil)
               (emit! system :cron.notification.suppressed (:id run) {:reason :not-requested})))))
 
 (defn dispatch-error! [system run error-message]
-  (let [{:keys [target notify-on-error]} (get-in run [:snapshot :notification])]
-    (if (and target notify-on-error)
+  (let [{:keys [target notify-on-error]} (get-in run [:snapshot :notification])
+        report-target (when (and notify-on-error (not= :abandoned (:status run))) target)]
+    (queue-completion! system run report-target)
+    (if report-target
       (deliver! system (:id run) target
-                (str "**Cron failed · " (get-in run [:snapshot :name]) "**\n\n"
-                     "Run: `" (:id run) "`\n"
+                (str (report-header run (str "Cron " (name (:status run))))
+                     (when-not (= :manual (:trigger run)) (str "Run: `" (:id run) "`\n"))
                      "Time: " (or (:finished-at run) (:scheduled-for run)) "\n"
                      "Error: " error-message))
       (when (store/prepare-notification! (:store system) (:id run) :suppressed nil)

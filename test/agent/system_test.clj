@@ -409,7 +409,7 @@
       (doseq [[tool-name input] [[:write {:path target :content "blocked"}]
                                  [:edit {:path target :edits [{:oldText "old" :newText "new"}]}]]]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo
-                              #"approved request"
+                              #"human approval"
                               (tool-service/execute-tool {:tool-registry write-registry
                                                     :config {:tools (:tools config/default-config)}}
                                                    tool-name

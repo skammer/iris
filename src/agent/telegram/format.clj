@@ -60,8 +60,9 @@
 (declare render-inline)
 
 (defn- render-link [match]
-  (let [[_ text url] match]
-    (str "[" (render-inline text) "](" (escape-link-url url) ")")))
+  (let [[_ text url] match
+        label (str/replace text #"\\([\\\[\]])" "$1")]
+    (str "[" (render-inline label) "](" (escape-link-url url) ")")))
 
 (defn- render-entity [token body]
   (str token (render-inline body) token))
@@ -84,7 +85,7 @@
                         prefix))
         acc (volatile! [])
         s1 (str/replace (str s)
-                        #"\[([^\]\n]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)"
+                        #"\[((?:\\.|[^\\\]\n])+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)"
                         (fn [m] (stash! acc local-token (render-link m))))
         s2 (str/replace s1 #"\*\*([^*\n]+?)\*\*"
                         (fn [[_ body]]

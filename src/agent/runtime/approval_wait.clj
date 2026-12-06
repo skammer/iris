@@ -68,7 +68,8 @@
                          (throw (tools/tool-error :approval-invalid "Approval does not match the parked call"
                                                   {:approval-id approval-id})))))]
     (when created? (approvals/log-requested! (:event-sink system) approval))
-    (assoc approval :request-id request-id :tool-call-id tool-call-id)))
+    (cond-> (assoc approval :request-id request-id :tool-call-id tool-call-id)
+      approval-id (merge (select-keys (approvals/get-request (:store system) approval-id) [:magi-review])))))
 
 (defn checkpoint! [store session-id request-id]
   (waits/checkpoint! store session-id request-id))

@@ -73,7 +73,7 @@
       (:reason result) (assoc :reason (:reason result)))))
 
 (defn- error-event-status [result]
-  (if (contains? #{:tool-blocked :permission-denied :path-not-allowed}
+  (if (contains? #{:tool-blocked :permission-denied :path-not-allowed :cron-action-not-authorized}
                  (:error-type result))
     "denied"
     "error"))

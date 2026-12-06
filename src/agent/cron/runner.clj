@@ -2,6 +2,7 @@
   "Executes a claimed cron run through the normal persisted chat path."
   (:require
    [agent.chat :as chat]
+   [agent.cron.hn-digest :as hn]
    [agent.cron.store :as store]
    [agent.llm.service :as llm-service]
    [agent.logging :as logging]
@@ -26,11 +27,17 @@
 
 (defn- terminal-error [result]
   (let [reason (:stop-reason result)
-        approval-ids (keep :id (:approvals result))]
+        approval-ids (keep :id (:approvals result))
+        denied (some (fn [receipt]
+                       (when (= :cron-action-not-authorized (:error-type receipt))
+                         (:reason receipt)))
+                     (mapcat :receipts (rseq (vec (:trace result)))))]
     (when-not (= :completed reason)
-      (str "agent stopped with " (name (or reason :error))
-           (when (seq approval-ids)
-             (str "; approval IDs: " (str/join ", " approval-ids)))))))
+      (or denied
+          (when (= :doom-loop reason) (:content result))
+          (str "agent stopped with " (name (or reason :error))
+               (when (seq approval-ids)
+                 (str "; approval IDs: " (str/join ", " approval-ids))))))))
 
 (defn- contextual-prompt [run snapshot]
   (str "Cron execution context:\n"
@@ -44,64 +51,79 @@
        "- A single call must contain the entire result. Split only if ALL parts are calls in the SAME response; they are joined in call order with a blank line.\n"
        "- Do not mix return_result with other tools. Do not add delivery markers or wrappers."))
 
+(defn- run-agent! [system run provider cancellation]
+  (let [snapshot (:snapshot run)
+        allowed-tools (set (map keyword (:allowed-tools snapshot)))
+        allowed-actions (into {} (map (fn [[k v]] [(keyword k) (set (map keyword v))]))
+                              (:allowed-actions snapshot))]
+    (chat/run! system
+               {:messages [{:role "user" :content (contextual-prompt run snapshot)}]
+                :session-id (:session-id run)
+                :request-id (:request-id run)
+                :cancellation-token cancellation
+                :model (:model snapshot)
+                :provider-config provider
+                :permission-profile :cron
+                :allowed-tools allowed-tools
+                :allowed-actions allowed-actions
+                :context {:cron-run-id (:id run)
+                          :permissions (set (map keyword (:permissions snapshot)))
+                          :allowed-tools allowed-tools
+                          :allowed-actions allowed-actions}})))
+
+(defn- finish! [system run status details]
+  (let [finished (store/finish-run! (:store system) (:id run) status details)
+        payload (cond-> {:run-id (:id run) :job-id (:job-id run) :status status
+                         :finished-at (:finished-at finished)}
+                  (:output details) (assoc :output-chars (count (:output details)))
+                  (:error details) (assoc :error (:error details))
+                  (:usage details) (assoc :usage (:usage details)))]
+    (emit! system (keyword (str "cron.run." (name status))) run payload)
+    finished))
+
 (defn execute! [system run]
   (let [snapshot (:snapshot run)
+        digest? (contains? snapshot :hn-collector)
         timeout-ms (* 1000 (long (get-in system [:config :cron :run-timeout-seconds] 1800)))
         cancellation (atom false)
         provider (llm-service/create-llm-provider-with-override
                   (:llm (:config system))
                   {:provider (some-> (:provider snapshot) keyword)
                    :model (:model snapshot)})
-        allowed-tools (set (map #(if (keyword? %) % (keyword %)) (:allowed-tools snapshot)))
-        allowed-actions (into {} (map (fn [[k v]] [(keyword k) (set (map keyword v))]))
-                              (:allowed-actions snapshot))
         max-chars (long (get-in system [:config :cron :output-max-chars] 200000))]
     (when-not (store/mark-run-started! (:store system) (:id run))
       (throw (ex-info "Cron run could not acquire execution" {:type :run-not-active :run-id (:id run)})))
     (emit! system :cron.run.started run {:job-id (:job-id run) :session-id (:session-id run)})
-    (let [task (future
-                 (chat/run! system
-                   {:messages [{:role "user" :content (contextual-prompt run snapshot)}]
-                    :session-id (:session-id run)
-                    :request-id (:request-id run)
-                    :cancellation-token cancellation
-                    :model (:model snapshot)
-                    :provider-config provider
-                    :permission-profile :cron
-                    :allowed-tools allowed-tools
-                    :allowed-actions allowed-actions
-                    :context {:cron-run-id (:id run)
-                              :permissions (set (map keyword (:permissions snapshot)))
-                              :allowed-tools allowed-tools
-                              :allowed-actions allowed-actions}}))
+    (let [task (future (try
+                         (if digest?
+                           (hn/run! system run provider cancellation timeout-ms)
+                           (run-agent! system run provider cancellation))
+                         (catch Exception e e)))
           result (deref task timeout-ms ::timeout)]
-      (if (= ::timeout result)
+      (cond
+        (= ::timeout result)
         (do
           (reset! cancellation true)
           (future-cancel task)
-          (chat/cancel-request! system (:session-id run) (:request-id run))
-          (let [message (str "run timed out after " (quot timeout-ms 1000) " seconds")]
-            (store/finish-run! (:store system) (:id run) :failed {:error message})
-            (emit! system :cron.run.failed run {:error message})))
-        (let [usage (:usage result)
-              terminal-error* (terminal-error result)
-              output (bounded (if terminal-error*
-                                (:content result)
-                                (final-output result))
-                              max-chars)]
-          (if terminal-error*
-            (let [status (if (= :cancelled (:stop-reason result)) :cancelled :failed)]
-              (store/finish-run! (:store system) (:id run) status
-                                 {:output output :error terminal-error* :usage usage})
-              (emit! system (if (= :cancelled status) :cron.run.cancelled :cron.run.failed)
-                     run {:error terminal-error* :usage usage}))
-            (do
-              (store/finish-run! (:store system) (:id run) :succeeded
-                                 (cond-> {:output output :usage usage}
-                                   (= :never (some-> snapshot :notification :policy keyword))
-                                   (assoc :notification-status :not-configured)))
-              (emit! system :cron.run.succeeded run {:output-chars (count output) :usage usage})))))
-      (store/get-run (:store system) (:id run)))))
+          (when-not digest?
+            (chat/cancel-request! system (:session-id run) (:request-id run)))
+          (finish! system run :failed
+                   {:error (str "run timed out after " (quot timeout-ms 1000) " seconds")}))
+
+        (instance? Exception result) (throw result)
+
+        :else
+        (if-let [error (when-not digest? (terminal-error result))]
+          (finish! system run (if (= :cancelled (:stop-reason result)) :cancelled :failed)
+                   {:output (bounded (:content result) max-chars) :error (bounded error 4000) :usage (:usage result)})
+          (let [output (if digest? (:content result) (final-output result))]
+            (when (and digest? (> (count output) max-chars))
+              (throw (ex-info "HN digest exceeds the configured delivery size" {:type :invalid-cron-output})))
+            (finish! system run :succeeded
+                     (cond-> {:output (bounded output max-chars) :usage (:usage result)}
+                       (and (= :never (some-> snapshot :notification :policy keyword))
+                            (not (:completion-target snapshot)))
+                       (assoc :notification-status :not-configured)))))))))
 
 (defn execute-safely! [system run]
   (try
@@ -110,9 +132,9 @@
       (let [message (bounded (.getMessage e) 4000)]
         (when (and (not= :run-not-active (:type (ex-data e)))
                    (try
-                     (store/finish-run! (:store system) (:id run) :failed {:error message})
+                     (finish! system run :failed {:error message})
                      (catch Exception _ nil)))
-          (emit! system :cron.run.failed run {:error message}))
+          nil)
         (logging/log-error! :agent.cron/run-failed e {:run-id (:id run) :job-id (:job-id run)})
         (store/get-run (:store system) (:id run))))))
 

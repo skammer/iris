@@ -174,28 +174,36 @@
 
 (defn- snapshot [service job]
   (let [model (resolve-model service job)
-        profile (resolve-profile service job)
+        collectors (get-in service [:config :hn-digests])
+        collector? (contains? collectors (:id job))
+        profile (if collector?
+                  {:permissions [] :allowed-tools []}
+                  (resolve-profile service job))
         notification (:notification job)
         allowed (cond-> (:allowed-tools profile)
-                  (= :agent (some-> notification :policy keyword)) (conj :cron_notify))]
-    (merge {:job-id (:id job) :job-revision (:revision job) :name (:name job)
-            :prompt (:prompt job) :schedule (:schedule job) :timezone (:timezone job)
-            :notification notification}
-           model profile {:allowed-tools allowed
-                          :policy-hash (format "%08x" (hash profile))})))
+                  (and (not collector?) (= :agent (some-> notification :policy keyword))) (conj :cron_notify))]
+    (cond-> (merge {:job-id (:id job) :job-revision (:revision job) :name (:name job)
+                    :prompt (:prompt job) :schedule (:schedule job) :timezone (:timezone job)
+                    :notification notification}
+                   model profile {:allowed-tools allowed
+                                  :policy-hash (format "%08x" (hash profile))})
+      collector? (assoc :hn-collector (get collectors (:id job))))))
 
 (declare submit-run!)
 
-(defn run-now! [service id-or-name]
-  (let [job (job! service id-or-name)
-        _ (when-not (contains? #{:active :paused} (:status job))
-            (throw (ex-info "only active or paused cron jobs can run"
-                            {:type :job-not-runnable :id (:id job) :status (:status job)})))
-        owner (when (running? service) (:owner-id service))
-        run (store/claim-manual! (:store service) job {:owner-id owner :snapshot (snapshot service job)})]
-    (event! service :cron.run.claimed (:id job) {:run-id (:id run) :trigger :manual})
-    (when owner (submit-run! service run))
-    run))
+(defn run-now!
+  ([service id-or-name] (run-now! service id-or-name nil))
+  ([service id-or-name completion-target]
+   (let [job (job! service id-or-name)
+         _ (when-not (contains? #{:active :paused} (:status job))
+             (throw (ex-info "only active or paused cron jobs can run"
+                             {:type :job-not-runnable :id (:id job) :status (:status job)})))
+         owner (when (running? service) (:owner-id service))
+         snapshot (cond-> (snapshot service job) completion-target (assoc :completion-target completion-target))
+         run (store/claim-manual! (:store service) job {:owner-id owner :snapshot snapshot})]
+     (event! service :cron.run.claimed (:id job) {:run-id (:id run) :trigger :manual})
+     (when owner (submit-run! service run))
+     run)))
 
 (defn- next-after-occurrence [job]
   (some-> (schedule/next-fire (:schedule job) (:timezone job)

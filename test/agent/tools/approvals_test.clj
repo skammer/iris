@@ -61,7 +61,7 @@
         :approval-check (approvals/create-policy-hook
                          {:store store
                           :magi-service svc
-                          :event-sink #(swap! events conj %)
+                          :event-sink #(do (sqlite/log-event! store %) (swap! events conj %))
                           :approval-ttl-seconds 900})
         :after-execute after-execute})
       (tools/register-tool
@@ -81,36 +81,29 @@
                   :sensitive (constantly true))
     :execute-fn (fn [_ _] result)}))
 
-(deftest magi-auto-yes-approves-and-allows-tool-test
+(deftest magi-yes-is-advisory-until-human-approves-test
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path})
         events (atom [])
         hook-context (atom nil)
-        reg (registry store
-                      (magi-service :yes "all yes")
-                      events
-                      (fn [hook]
-                        (reset! hook-context (:context hook))
-                        hook))]
+        reg (registry store (magi-service :yes "all yes") events
+                      #(reset! hook-context (:context %)))
+        input {:command "printf ok" :purpose "confirm shell output"}
+        context {:permissions #{:shell-exec} :user "tester"}]
     (try
-      (is (= "ok"
-             (:stdout (tools/execute-tool reg
-                                          :bash
-                                          {:command "printf ok"
-                                           :purpose "confirm shell output"}
-                                          {:permissions #{:shell-exec}
-                                           :user "tester"}))))
-      (let [approval (first (sqlite/list-tool-approvals store {:limit 10}))]
-        (is (= "approved" (:status approval)))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"human approval"
+                            (tools/execute-tool reg :bash input context)))
+      (is (nil? @hook-context))
+      (let [id (:id (first (sqlite/list-tool-approvals store {:limit 10})))
+            approval (approvals/get-request store id)]
+        (is (= "pending" (:status approval)))
         (is (= "confirm shell output" (:reason approval)))
-        (is (= "magi" (:actor approval)))
-        (is (= "magi: yes - all yes" (:decision-reason approval))))
-      (is (= "magi: yes - all yes" (:approval-reason @hook-context)))
-      (is (= "magi: yes - all yes"
-             (some #(when (= :tool-execution-end (:event-type %))
-                      (get-in % [:payload :approval-reason]))
-                   @events)))
-      (is (some #(= :tool.approval.magi_evaluated (:event-type %)) @events))
+        (is (= {:decision "yes" :reason "all yes"} (:magi-review approval)))
+        (is (nil? (:actor approval)))
+        (approvals/approve! store id "operator" "manual approval")
+        (is (= "ok" (:stdout (tools/execute-tool reg :bash input (assoc context :approval-id id)))))
+        (is (= "manual approval" (:approval-reason @hook-context))))
+      (is (= 1 (count (filter #(= :tool.approval.magi_evaluated (:event-type %)) @events))))
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))
@@ -122,18 +115,37 @@
         reg (-> (registry store (magi-service :yes "safe cron mutation") events)
                 (tools/register-tool (approval-sensitive-tool :cronjob {:created true})))]
     (try
-      (is (= {:created true}
-             (tools/execute-tool reg
-                                 :cronjob
-                                 {:action "create"}
-                                 {:permissions #{:cron-read}
-                                  :user "tester"})))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"human approval"
+                            (tools/execute-tool reg :cronjob {:action "create"}
+                                                {:permissions #{:cron-read} :user "tester"})))
       (let [approval (first (sqlite/list-tool-approvals store {:limit 10}))]
         (is (= "cronjob" (:tool-name approval)))
-        (is (= "approved" (:status approval)))
-        (is (= "magi" (:actor approval)))
+        (is (= "pending" (:status approval)))
         (is (= #{:cron-read :cron-manage}
                (:requested-permissions approval))))
+      (finally
+        (sqlite/close-store! store)
+        (io/delete-file path true)))))
+
+(deftest cron-bash-needs-an-allow-rule-even-under-yolo
+  (let [path (temp-db-path)
+        store (sqlite/create-store {:path path})
+        events (atom [])
+        reg (registry store (magi-service :yes "unneeded") events)
+        context {:permissions #{:shell-exec} :permission-profile :cron :yolo? true}]
+    (try
+      (is (= :cron-action-not-authorized
+             (try (tools/execute-tool reg :bash {:command "printf ok"} context)
+                  (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))
+      (is (empty? (sqlite/list-tool-approvals store {:limit 10})))
+      (is (not-any? #(= :tool.approval.magi_evaluated (:event-type %)) @events))
+      (let [reg (tools/register-tool reg
+                                    (shell/create-bash-tool
+                                     {:default-decision :ask
+                                      :rules [{:argv ["/usr/bin/printf" "ok"] :decision :allow}]}))]
+        (is (= "ok" (:stdout (tools/execute-tool reg :bash {:command "/usr/bin/printf ok"} context))))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"before the run"
+                              (tools/execute-tool reg :bash {:command "printf ok"} context))))
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))

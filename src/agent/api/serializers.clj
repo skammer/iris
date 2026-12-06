@@ -135,7 +135,8 @@
               :expires_at :expires-at
               :created_at :created-at
               :decided_at :decided-at}
-             {:wait [:wait (fn [wait]
+             {:magi_review :magi-review
+              :wait [:wait (fn [wait]
                              (serialize wait {:phase [:phase ->name]
                                               :session_id :session-id
                                               :request_id :request-id
