@@ -82,6 +82,8 @@
          [:div [:dt "Status"] [:dd status]]
          [:div [:dt "Actor"] [:dd (or actor "-")]]
          [:div [:dt "Reason"] [:dd (or decision-reason "-")]]
+         (when-let [{:keys [decision reason]} (:magi-review approval)]
+           [:div [:dt "MAGI recommendation"] [:dd (str (name decision) " — " reason)]])
          [:div [:dt "Decided"] [:dd (or decided-at "-")]]
          (when wait
            [:div [:dt "Execution"] [:dd (name (:phase wait))]])]]]

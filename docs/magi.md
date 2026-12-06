@@ -22,8 +22,6 @@ MAGI is disabled by default. Add only intentional overrides:
 ```clojure
 {:magi
  {:enabled? true
-  :mode :assistive
-  :fallback :human
   :apply-to #{:tool-approvals}
   :tool-categories #{:all}
   :allow-critical? false
@@ -31,14 +29,10 @@ MAGI is disabled by default. Add only intentional overrides:
                      :scopes #{:all}}}}
 ```
 
-Approval modes:
-
-- `assistive`: evaluate and log; leave every approval pending.
-- `auto-approve`: approve unanimous `yes`, deny `no`, leave `conditional`
-  pending, and apply `fallback` to `info` or `error`.
-
-Fallback is `human` or `deny`. Critical requests remain outside automatic
-review unless `allow-critical?` is explicitly enabled.
+Tool reviews are advisory. A human decides pending requests, including when
+MAGI returns `yes` or `no`. Legacy top-level `mode` and `fallback` have no
+effect on tool approvals. Critical requests go directly to human review
+unless `allow-critical?` enables the MAGI recommendation.
 
 Memory-promotion modes:
 

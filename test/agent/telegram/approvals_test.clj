@@ -2,6 +2,7 @@
   (:require
    [agent.telegram.test-support :refer [callback-update-for chat-stub temp-db-path]]
    [agent.chat :as chat]
+   [agent.cron.service :as cron]
    [agent.persistence.sqlite :as sqlite]
    [agent.system.events :as system-events]
    [agent.telegram :as telegram]
@@ -208,6 +209,35 @@
                {:text "Deny"
                 :callback_data (str "ta:deny:" (:id nested-approval))}]]
              (get-in (first @html-sent) [:reply-markup :inline_keyboard])))
+      (finally
+        (sqlite/close-store! store)
+        (io/delete-file path true)))))
+
+(deftest telegram-cron-approval-acknowledges-launch-without-a-model-turn
+  (let [path (temp-db-path)
+        store (sqlite/create-store {:path path :evict-on-close? true})
+        sent (atom [])
+        registry (tool-service/create-tool-registry
+                  {:cfg {} :cron-service ::cron :store store})
+        approval (tool-approvals/create-request!
+                  store {:tool-name :cronjob :input {:action :run :id "daily"}
+                         :requested-by "telegram-session"})
+        system {:store store :tool-registry registry}
+        config {:bot-token "token" :allowlist {:allow-all? true}}
+        opts {:send-message-fn (fn [_ text] (swap! sent conj text))
+              :answer-callback-query-fn (fn [& _] nil)
+              :edit-message-reply-markup-fn (fn [& _] nil)}]
+    (try
+      (with-redefs [cron/run-now! (fn [service id target]
+                                  (is (= ::cron service))
+                                  (is (= "daily" id))
+                                  (is (= {:adapter :telegram :recipient 100} target))
+                                  {:id "run-2026-12-07" :status :claimed})
+                    chat/run! (fn [& _] (throw (AssertionError. "Cron launch must not continue through chat")))]
+        (is (= :processed (telegram/process-update!
+                           system config opts
+                           (callback-update-for 1 100 7 55 (str "ta:run:" (:id approval))))))
+        (is (= ["Cron run queued · run-2026-12-07\nIris will post the result or status here."] @sent)))
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))

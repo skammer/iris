@@ -184,7 +184,12 @@
 (defn- rule-policy-decision [config argv]
   (let [rules (keep normalize-rule (:rules config))
         argv* (policy-argv argv)
-        matches (filter #(argv-pattern-matches? (:argv %) argv*) rules)
+        matches (filter (fn [{pattern :argv}]
+                          (argv-pattern-matches? pattern
+                                                 (if (str/includes? (or (first pattern) "") "/")
+                                                   argv
+                                                   argv*)))
+                        rules)
         rule (last matches)]
     {:decision (or (:decision rule)
                    (normalize-decision (or (:default-decision config)
@@ -199,15 +204,6 @@
       (if (legacy-policy-config? config)
         (legacy-policy-decision config policy-argv*)
         (rule-policy-decision config policy-argv*)))))
-
-(defn- ensure-not-denied! [config argv]
-  (let [{:keys [decision reason details rule]} (shell-policy-decision config argv)]
-    (when (= :deny decision)
-      (throw (tools/tool-error :command-not-allowed
-                               (or reason "Command denied by shell rule")
-                               (merge {:argv argv
-                                       :rule rule}
-                                      details))))))
 
 (defn- preview-bytes [^ByteArrayOutputStream buffer limit]
   (let [bytes (.toByteArray buffer)
@@ -307,7 +303,6 @@
         timeout-ms (min (if timeout (max 1 (long (* timeout 1000))) (:timeout-ms config))
                         (:max-timeout-ms config))
         argv (command-argv command)
-        _ (ensure-not-denied! config argv)
         _ (cancel/throw-if-cancelled! context)
         save! (:save-tool-output! context)
         preview-limit (max 1 (min (long (:max-output-bytes config)) 51200))
@@ -371,7 +366,15 @@
                         {:default-decision :ask
                          :rules default-rules})
                       opts)
-        roots (mapv canonical-path (:roots config))]
+        roots (mapv canonical-path (:roots config))
+        policy (fn [{:keys [command]}]
+                 (let [argv (command-argv command)
+                       verdict (shell-policy-decision config argv)]
+                   (if (= :deny (:decision verdict))
+                     (merge verdict {:error-type :command-not-allowed
+                                     :reason (or (:reason verdict) "Command denied by shell rule")
+                                     :details (merge {:argv argv :rule (:rule verdict)} (:details verdict))})
+                     verdict)))]
     (tools/create-tool
      {:description
       (tools/create-tool-description
@@ -384,8 +387,7 @@
                       [:timeout {:optional true} number?]]
        :operation :act
        :approval-sensitive? true
-       :sensitive (fn [{:keys [command]}]
-                    (= :ask (:decision (shell-policy-decision config (command-argv command)))))
+       :sensitive (fn [input] (= :ask (:decision (policy input))))
        :source :builtin)
       :validate-fn (fn [{:keys [command timeout] :as input}]
                      (when (str/blank? command)
@@ -399,4 +401,5 @@
                                    :default-decision (:default-decision config)
                                    :rules (:rules config)
                                    :max-timeout-ms (:max-timeout-ms config)}})
+      :policy-fn policy
       :execute-fn (partial run-process! config roots)})))

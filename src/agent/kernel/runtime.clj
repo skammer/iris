@@ -61,7 +61,7 @@
           (get-in result [:error-data :approval-id])
           (assoc :approval-id (get-in result [:error-data :approval-id])))
 
-        (:tool-blocked :permission-denied :path-not-allowed)
+        (:tool-blocked :permission-denied :path-not-allowed :cron-action-not-authorized)
         (assoc receipt :status :denied)
 
         receipt))))
@@ -78,7 +78,7 @@
              :status :approval-required
              :reason (.getMessage error))
 
-      (:tool-blocked :permission-denied :path-not-allowed)
+      (:tool-blocked :permission-denied :path-not-allowed :cron-action-not-authorized)
       (assoc base
              :status :denied
              :reason (.getMessage error)

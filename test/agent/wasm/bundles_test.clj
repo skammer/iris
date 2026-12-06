@@ -98,7 +98,7 @@
                                   :body "[{\"entity_id\":\"light.kitchen\",\"state\":\"on\"}]"})]
       (is (thrown-with-msg?
            clojure.lang.ExceptionInfo
-           #"Sensitive tool requires approved request"
+           #"human approval"
            (tools/execute-tool (registry)
                                :homeassistant
                                {:action "call_service"

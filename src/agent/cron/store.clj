@@ -278,7 +278,7 @@
 (defn prepare-notification! [store run-id status notification]
   (pos? (db/with-connection store
           #(db/execute! % ["UPDATE cron_runs SET notification_status=?,notification_json=?
-                            WHERE id=? AND status IN ('succeeded','failed','cancelled')
+                            WHERE id=? AND status IN ('succeeded','failed','cancelled','abandoned')
                               AND notification_status IN ('not-requested','staged')"
                            (name status) (json notification) run-id]))))
 
@@ -295,8 +295,12 @@
 
 (defn ready-notifications [store limit]
   (db/with-connection store
-    #(mapv row->run (db/select-many % ["SELECT * FROM cron_runs WHERE status IN ('succeeded','failed','cancelled')
-                                        AND notification_status IN ('not-requested','staged') ORDER BY finished_at LIMIT ?"
+    #(mapv row->run (db/select-many % ["SELECT * FROM cron_runs
+                                        WHERE notification_status IN ('not-requested','staged')
+                                          AND (status IN ('succeeded','failed','cancelled')
+                                               OR (status='abandoned'
+                                                   AND json_extract(snapshot_json, '$.\"completion-target\"') IS NOT NULL))
+                                        ORDER BY finished_at LIMIT ?"
                                        (long limit)] identity))))
 
 (defn recoverable-results [store]

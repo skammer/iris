@@ -81,11 +81,13 @@
     (tools/create-tool-description
      :cronjob
      (str "Create, inspect, update, pause, resume, run, or delete persistent scheduled agent jobs. "
+          "Run starts a background task and returns its run ID. In Telegram the task announces its result or status in this conversation. "
+          "A successful run action ends the current turn with an acknowledgement. "
           "Cron schedules use schedule.expression, for example "
           "{\"kind\":\"cron\",\"expression\":\"0 9 * * 1-5\"}; never use schedule.cron or schedule.expr. "
           "Omit provider, model, and tool-profile to inherit configured cron defaults; set them only for a per-job override. "
           "For Telegram delivery from a Telegram chat, use notification "
-          "{\"policy\":\"always\",\"target\":{\"kind\":\"origin\"}}; policy=never never sends a message.")
+          "{\"policy\":\"always\",\"target\":{\"kind\":\"origin\"}}; policy=never keeps the report local.")
      :category :system
      :required-permissions #{:cron-read}
      :input-schema [:map {:closed true}
@@ -144,7 +146,13 @@
         :update (cron/update-job! service id revision (dissoc (relative-at input) :action :id :revision :limit :status))
         :pause (cron/set-status! service id :paused revision)
         :resume (cron/set-status! service id :active revision)
-        :run (cron/run-now! service id)
+        :run (let [target (origin context)
+                   run (cron/run-now! service id target)]
+               (assoc (select-keys run [:id :job-id :status :created-at])
+                      :completion (if target :telegram :cron-run-event)
+                      :terminate true
+                      :content (str "Cron run queued · " (:id run)
+                                    (when target "\nIris will post the result or status here."))))
         :delete (cron/set-status! service id :deleted revision)))}))
 
 (defn create-cron-notify-tool [service]

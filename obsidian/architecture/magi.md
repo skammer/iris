@@ -39,10 +39,10 @@ labels may be localized without changing persisted semantics.
 asks MAGI only when enabled and in scope. This preserves existing API, Web UI,
 Telegram, expiry, actor, and input-hash behavior.
 
-In `assistive`, the row stays pending. In `auto-approve`, unanimous `yes` writes
-an approved decision with actor `magi`; `no` writes denied; `conditional` stays
-pending for human review. `info` and `error` use the configured human-or-deny
-fallback. Critical risk is excluded unless explicitly enabled.
+MAGI records a recommendation and the row stays pending for a human decision.
+Critical actions go directly to human review unless advisory review is enabled
+with `allow-critical?`. Scheduled tool calls requiring interactive approval are
+rejected before execution.
 
 Tool category selection scopes evaluation; it never bypasses Filter,
 participant review, Judge, or normal tool policy.

@@ -304,7 +304,7 @@
       :else (constantly false))))
 
 (defn create-tool
-  [{:keys [description execute-fn validate-fn health-fn coerce-fn recovery-fn resume-fn]}]
+  [{:keys [description execute-fn validate-fn health-fn coerce-fn recovery-fn resume-fn policy-fn]}]
   (when-not (:malli-schema description)
     (throw (validation-error "tool description must include Malli input-schema"
                              {:tool-name (:name description)})))
@@ -322,6 +322,7 @@
                          (or health-fn (fn [] {:healthy true}))
                          (sensitive-fn description))
       recovery-fn (assoc :recovery-fn recovery-fn)
+      policy-fn (assoc :policy-fn policy-fn)
       resume-fn (assoc :resume-fn resume-fn))))
 
 (defn recovery-policy [tool input]
@@ -389,29 +390,35 @@
    :input input
    :context context})
 
-(defn- sensitive-input? [tool input]
-  (boolean ((:sensitive-fn tool) input)))
-
 (defn- enforce-approval! [registry tool tool-description input context]
-  (when (and (not (:yolo? context))
-             (sensitive-input? tool input))
-    (let [approval-check (:approval-check registry)]
-      (when-not approval-check
-        (throw (tool-error :approval-required
-                           "Sensitive tool requires approval policy"
-                           {:tool-name (:name tool-description)})))
-      (let [decision (approval-check (hook-context tool-description input context))]
-        (cond
-          (:allow decision) decision
-          (:block decision) (throw (tool-error :approval-required
-                                               (or (:reason decision) "Sensitive tool requires approved request")
-                                               (cond-> {:tool-name (:name tool-description)}
-                                                 (:approval-id decision) (assoc :approval-id (:approval-id decision))
-                                                 (:reason decision) (assoc :reason (:reason decision))
-                                                 (:type decision) (assoc :type (:type decision)))))
-          :else (throw (tool-error :approval-required
-                                   "Sensitive tool approval policy did not allow execution"
-                                   {:tool-name (:name tool-description)})))))))
+  (let [{:keys [decision reason error-type details]}
+        (if-let [policy (:policy-fn tool)]
+          (policy input)
+          {:decision (if ((:sensitive-fn tool) input) :ask :allow)})
+        tool-name (:name tool-description)]
+    (case decision
+      :allow nil
+      :deny (throw (tool-error (or error-type :tool-blocked) (or reason "Tool action denied") details))
+      :ask
+      (cond
+        (= :cron (:permission-profile context))
+        (throw (tool-error :cron-action-not-authorized
+                           (str "Cron cannot execute " (name tool-name)
+                                " without a rule authorizing this action before the run")
+                           {:tool-name tool-name}))
+
+        (:yolo? context) nil
+
+        :else
+        (let [review (if-let [check (:approval-check registry)]
+                       (check (hook-context tool-description input context))
+                       {:reason "No approval policy is configured for this action"})]
+          (if (:allow review)
+            review
+            (throw (tool-error :approval-required
+                               (or (:reason review) "This action requires human approval")
+                               (assoc (select-keys review [:type :approval-id]) :tool-name tool-name))))))
+      (throw (tool-error :tool-blocked "Invalid tool policy decision" {:tool-name tool-name})))))
 
 (defn- execute-effect! [_registry _tool-name _validated-input _context* f]
   (f))

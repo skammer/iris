@@ -181,7 +181,7 @@
                                       (swap! execute-count inc)
                                       (execute-step step))})]
     (is (= 2 @execute-count))
-    (is (= runtime-messages/doom-loop-content (:content result)))
+    (is (= (str runtime-messages/doom-loop-content " Tool: ls. Last result: ok.") (:content result)))
     (is (= :doom-loop (:stop-reason result)))
     (is (some #(= :doom-loop-detected (get-in % [:payload :kind])) @events))
     (is (= :doom-loop (get-in (last @events) [:payload :stop-reason])))))
@@ -281,27 +281,33 @@
                                                    :status :approval-required
                                                    :tool-name :bash
                                                    :tool-call-id "call_a"
-                                                   :input {:value 1}}
+                                                   :input {:value 1}
+                                                   :reason "Human approval required"}
                                                   {:directive :tool-call
                                                    :status :approval-required
                                                    :tool-name :fs_write
                                                    :tool-call-id "call_b"
-                                                   :input {:value 2}}]})
+                                                   :input {:value 2}
+                                                   :reason "Human approval required"}]})
                    :approval-fn (fn [_]
                                   [{:id "approval-b"
                                     :tool-name :fs_write
                                     :tool-call-id "call_b"
                                     :input {:value 2}
-                                    :reason "write reason"}
+                                    :reason "write reason"
+                                    :magi-review {:decision :no :reason "check destination"}}
                                    {:id "approval-a"
                                     :tool-name :bash
                                     :tool-call-id "call_a"
                                     :input {:value 1}
-                                    :reason "shell reason"}])})
+                                    :reason "shell reason"
+                                    :magi-review {:decision :conditional :reason "limit scope"}}])})
         approval-event (some #(when (= :approval-required (get-in % [:payload :kind])) %)
                              @events)
         receipts (get-in approval-event [:payload :receipts])]
-    (is (= ["shell reason" "write reason"] (mapv :reason receipts)))))
+    (is (= ["Human approval required (MAGI: conditional — limit scope)"
+            "Human approval required (MAGI: no — check destination)"]
+           (mapv :reason receipts)))))
 
 (deftest context-pack-runs-before-planner-test
   (let [requests (atom [])

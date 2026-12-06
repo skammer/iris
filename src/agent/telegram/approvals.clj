@@ -44,6 +44,9 @@
   (str "Tool approval required\n"
        "Tool: " (tool-display/escape-html (:tool-name approval)) "\n"
        "Reason: " (tool-display/escape-html (approval-reason approval)) "\n"
+       (when-let [{:keys [decision reason]} (:magi-review approval)]
+         (str "MAGI · " (tool-display/escape-html (name decision))
+              " — " (tool-display/escape-html-truncated reason 600) "\n"))
        "<blockquote expandable>details\n\n"
        (tool-display/escape-html-truncated (approval-details approval) 3000)
        "</blockquote>"))
@@ -247,13 +250,16 @@
                 (execute-approved-tool! system chat-id approval-id actor*)]
             (settle-approval-card! safe-telegram! system config opts callback-query
                                    approval :completed)
-            (send! chat-id (approved-status-text tool-name))
-            (continue! (get-in callback-query [:message :chat])
-                       chat-id
-                       (:requested-by approval)
-                       tool-name
-                       input
-                       result))
+            (if (and (= :cronjob tool-name) (= :telegram (:completion result)))
+              (send! chat-id (:content result))
+              (do
+                (send! chat-id (approved-status-text tool-name))
+                (continue! (get-in callback-query [:message :chat])
+                           chat-id
+                           (:requested-by approval)
+                           tool-name
+                           input
+                           result))))
           (catch Exception e
             (let [approval (tool-approvals/get-request (:store system) approval-id)]
               (if (and (= :claim-conflict (:type (ex-data e)))

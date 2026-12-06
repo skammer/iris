@@ -10,16 +10,6 @@
   (:import
    (java.time Instant)))
 
-(defn approval-required?
-  [tool-name _input]
-  (case tool-name
-    :bash true
-    :homeassistant (= :call_service (some-> (:action _input) keyword))
-    :cronjob (not (contains? #{:list :get :history :preview}
-                             (some-> (:action _input) keyword)))
-    (:edit :write) true
-    false))
-
 (defn granted-permissions
   [tool-name _input]
   (case tool-name
@@ -167,7 +157,14 @@
 
 (defn get-request
   [store approval-id]
-  (sqlite/get-tool-approval store approval-id))
+  (when-let [approval (sqlite/get-tool-approval store approval-id)]
+    (if (review-required? approval)
+      (if-let [review (-> (sqlite/list-events store {:event-type :tool.approval.magi_evaluated
+                                                    :entity-id approval-id :limit 1})
+                          first :payload)]
+        (assoc approval :magi-review (select-keys review [:decision :reason]))
+        approval)
+      approval)))
 
 (defn- clean-reason [reason]
   (some-> reason str str/trim not-empty))
@@ -186,63 +183,20 @@
   [store approval-id actor reason]
   (sqlite/decide-tool-approval! store approval-id :denied actor (clean-reason reason)))
 
-(defn- approval-reason [decision result]
-  (let [reason (some-> (:reason result) str str/trim not-empty)]
-    (case decision
-      :yes (str "magi: yes" (when reason (str " - " reason)))
-      :no (str "magi: no" (when reason (str " - " reason)))
-      :conditional (str "magi: conditional - human review required: "
-                        (or reason "specified condition"))
-      :info (str "magi: info" (when reason (str " - " reason)))
-      :error (str "magi: error" (when reason (str " - " reason)))
-      (str "magi: " (name decision)))))
-
-(defn- magi-action [magi-service result]
-  (let [decision (:decision result)]
-    (case (magi/mode magi-service)
-      :assistive :pending
-      :auto-approve
-      (case decision
-        :yes :approve
-        :no :deny
-        :conditional :pending
-        (:info :error) (case (magi/fallback magi-service)
-                         :deny :deny
-                         :human :pending
-                         :pending))
-      :pending)))
-
-(defn- maybe-decision-status [action]
-  (case action
-    :approve :approved
-    :deny :denied
-    nil))
-
-(defn evaluate-magi-for-approval!
-  [store {:keys [magi-service event-sink]} approval tool-description input context]
+(defn- review-with-magi!
+  [{:keys [magi-service event-sink]} approval tool-description input context]
   (if-not (and magi-service
                (magi/approval-applicable? magi-service tool-description))
     approval
     (let [start (System/nanoTime)
-          result (magi/decide magi-service
-                              (magi/approval-question approval tool-description input context))
-          duration-ms (long (/ (- (System/nanoTime) start) 1000000))
-          action (magi-action magi-service result)
-          decision (maybe-decision-status action)
-          reason (approval-reason (:decision result) result)]
+          result (try
+                   (magi/decide magi-service
+                                (magi/approval-question approval tool-description input context))
+                   (catch InterruptedException e (throw e))
+                   (catch Exception _ {:decision :error :reason "MAGI review unavailable"}))
+          duration-ms (long (/ (- (System/nanoTime) start) 1000000))]
       (log-magi-evaluated! event-sink approval result duration-ms)
-      (case action
-        :approve
-        (let [updated (approve! store (:id approval) "magi" reason)]
-          (log-decision! event-sink updated decision "magi" reason)
-          updated)
-
-        :deny
-        (let [updated (deny! store (:id approval) "magi" reason)]
-          (log-decision! event-sink updated decision "magi" reason)
-          updated)
-
-        approval))))
+      (assoc approval :magi-review (select-keys result [:decision :reason])))))
 
 (defn request-with-magi!
   [store opts request tool-description context]
@@ -254,7 +208,7 @@
                    (assoc :requested-permissions (:required-permissions tool-description)))
         approval (create-request! store request*)]
     (log-requested! (:event-sink opts) approval)
-    (evaluate-magi-for-approval! store opts approval tool-description (:input request) context)))
+    (review-with-magi! opts approval tool-description (:input request) context)))
 
 (defn valid-approval?
   ([approval tool-name input]
@@ -375,13 +329,6 @@
               not-empty)
       (str "Agent requested " (name tool-name))))
 
-(defn- approval-block
-  ([reason] (approval-block reason nil))
-  ([reason approval-id]
-   (cond-> {:block true
-            :reason reason}
-     approval-id (assoc :approval-id approval-id))))
-
 (defn- denied-block [reason]
   {:block true
    :type :tool-blocked
@@ -394,45 +341,31 @@
           store-or-opts
           {:store store-or-opts})]
     (fn [{:keys [tool input context]}]
-      (let [tool-name (:name tool)]
-        ;; `enforce-approval!` only calls this hook for inputs the tool itself
-        ;; marked sensitive. Keep legacy action rules for tools whose public
-        ;; metadata is intentionally read-oriented, and honor the generic
-        ;; approval contract for new tools such as cronjob.
-        (when (or (approval-required? tool-name input)
-                  (:approval-sensitive? tool))
-          (let [approval-id (:approval-id context)
-                approval (when approval-id (get-request store approval-id))]
-            (if (valid-approval? approval tool-name input
-                                 (assoc context :mcp-contract (:mcp-contract tool)))
-              (if (and (:wait approval)
-                       (not (identical? parked-resumption (::resumption context))))
-                (approval-block "Parked approval requires its original session checkpoint" approval-id)
-                {:allow true
-                 :approval-id (:id approval)
-                 :reason (:decision-reason approval)})
-              (if (and magi-service
-                       (= :auto-approve (magi/mode magi-service))
-                       (magi/approval-applicable? magi-service tool))
-                (let [created (request-with-magi!
-                               store
-                               {:magi-service magi-service
-                                :event-sink event-sink}
-                               {:tool-name tool-name
-                                :input input
-                                :requested-permissions
-                                (set/union (set (:required-permissions tool))
-                                           (granted-permissions tool-name input))
-                                :requested-by (or (:user context) "tool")
-                                :reason (default-approval-reason tool-name input)
-                                :expires-at (expires-at approval-ttl-seconds)}
-                               tool
-                               context)]
-                  (case (:status created)
-                    "approved" {:allow true
-                                :approval-id (:id created)
-                                :reason (:decision-reason created)}
-                    "denied" (denied-block (:decision-reason created))
-                    (approval-block (str "Sensitive tool requires approved request approval_id=" (:id created))
-                                    (:id created))))
-                (approval-block "Sensitive tool requires approved request")))))))))
+      (let [tool-name (:name tool)
+            approval-id (:approval-id context)]
+        (cond
+          approval-id
+          (let [approval (sqlite/get-tool-approval store approval-id)]
+            (cond
+              (not (valid-approval? approval tool-name input (assoc context :mcp-contract (:mcp-contract tool))))
+              (denied-block (or (:decision-reason approval) "Approval is invalid for this call"))
+
+              (and (:wait approval)
+                   (not (identical? parked-resumption (::resumption context))))
+              (denied-block "Parked approval requires its original session checkpoint")
+
+              :else {:allow true :approval-id approval-id :reason (:decision-reason approval)}))
+
+          :else
+          (let [approval (request-with-magi!
+                          store
+                          {:magi-service magi-service :event-sink event-sink}
+                          {:tool-name tool-name
+                           :input input
+                           :requested-permissions (set/union (set (:required-permissions tool))
+                                                            (granted-permissions tool-name input))
+                           :requested-by (:user context)
+                           :reason (default-approval-reason tool-name input)
+                           :expires-at (expires-at approval-ttl-seconds)}
+                          tool context)]
+            {:block true :approval-id (:id approval) :reason "This action requires human approval"}))))))

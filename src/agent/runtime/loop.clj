@@ -45,9 +45,6 @@
                         (str (:tool-name approval) " approval_id=" (:id approval)))
                       approvals))))
 
-(defn- display-reason [approval]
-  (some-> (:reason approval) str str/trim not-empty))
-
 (defn- tool-call-key [value]
   (when-let [tool-call-id (:tool-call-id value)]
     [(some-> (:tool-name value) keyword) tool-call-id]))
@@ -68,10 +65,10 @@
                                          first)
                                  (some-> (input-key receipt)
                                          approvals-by-input
-                                         first))
-                    reason (display-reason approval)]
-                (cond-> receipt
-                  reason (assoc :reason reason)))))
+                                         first))]
+                (if-let [{:keys [decision reason]} (:magi-review approval)]
+                  (update receipt :reason str " (MAGI: " (name decision) " — " reason ")")
+                  receipt))))
           receipts)))
 
 (defn- apply-context-injectors [messages injectors]
@@ -151,7 +148,15 @@
 
 (defn- doom-loop-terminal! [{:keys [sink base request-id stream?]} doom-check config step-no final-messages trace usage]
   (let [call (:call doom-check)
+        {:keys [status error-type exit http-status] :as last-result} (:last-result doom-check)
         sequence? (= :repeated-sequence (:detection doom-check))
+        content (str (if sequence? "Stopped: repeated tool-call sequence detected." runtime-messages/doom-loop-content)
+                     (when-let [tool-name (:tool-name call)] (str " Tool: " tool-name "."))
+                     (when status (str " Last result: " (name status)
+                                       (when error-type (str " (" (name error-type) ")"))
+                                       (when (some? exit) (str ", exit " exit))
+                                       (when (some? http-status) (str ", HTTP " http-status))
+                                       ".")))
         payload (cond-> {:kind :doom-loop-detected
                          :detection (:detection doom-check)
                          :count (:count doom-check)
@@ -164,16 +169,16 @@
                   call (assoc :tool-name (:tool-name call)
                               :input (:input call)
                               :fingerprint (:fingerprint call))
+                  (seq last-result) (assoc :last-result last-result)
                   sequence? (assoc :sequence-length (:sequence-length doom-check)
                                    :sequence (:sequence doom-check)))]
     (runtime-events/emit! sink :tool-execution-update base payload)
-    (runtime-events/emit-terminal-message! sink base runtime-messages/doom-loop-content {:stop-reason :doom-loop
-                                                                                         :metadata payload})
+    (runtime-events/emit-terminal-message! sink base content {:stop-reason :doom-loop :metadata payload})
     (runtime-events/emit! sink :agent-end base {:steps (inc step-no)
                                                 :stop-reason :doom-loop
                                                 :stream stream?})
-    (terminal-result runtime-messages/doom-loop-content request-id
-                     (conj final-messages {:role "assistant" :content runtime-messages/doom-loop-content})
+    (terminal-result content request-id
+                     (conj final-messages {:role "assistant" :content content})
                      trace usage :doom-loop stream?
                      {:guardrail? true
                       :doom-loop payload})))

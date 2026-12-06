@@ -26,6 +26,7 @@
 (defn new-state []
   {:recent []
    :recent-steps []
+   :last-results {}
    :outcomes {}})
 
 (declare canonical-value)
@@ -90,7 +91,8 @@
      :detected? (>= count* threshold)
      :count count*
      :detection :identical-call
-     :call call}))
+     :call call
+     :last-result (get-in state [:last-results (:fingerprint call)])}))
 
 (defn- step-signature [calls]
   (->> calls
@@ -123,7 +125,9 @@
                  :detected? (boolean repeated)
                  :detection :repeated-sequence
                  :count (when repeated sequence-threshold)}
-          repeated (merge repeated))))))
+          repeated (merge repeated
+                          {:call (first calls)
+                           :last-result (get-in state [:last-results (:fingerprint (first calls))])}))))))
 
 (defn check-step
   [state config step mcp-tool-names]
@@ -166,18 +170,27 @@
                result)
       result)))
 
+(defn- result-summary [receipt]
+  (cond-> (select-keys receipt [:status :error-type])
+    (number? (get-in receipt [:result :exit])) (assoc :exit (get-in receipt [:result :exit]))
+    (and (= "http" (normalize-tool-name (:tool-name receipt)))
+         (number? (get-in receipt [:result :status])))
+    (assoc :http-status (get-in receipt [:result :status]))))
+
 (defn observe-results
   "Credit changed successful results as progress. Never let changing error text
    or receipt telemetry reset the guard. Kernel receipts follow directive order."
   [state step receipts mcp-tool-names]
-  (let [observations (keep (fn [[directive receipt]]
-                             (when (and (= :tool-call (some-> (:type directive) keyword))
-                                        (successful-result? receipt))
+  (let [executed (keep (fn [[directive receipt]]
+                             (when (and receipt (= :tool-call (some-> (:type directive) keyword)))
                                (let [call (:payload directive)
                                      mcp? (contains? mcp-tool-names (keyword (:tool-name call)))]
-                                 [(fingerprint (assoc call :mcp? mcp?))
-                                  (security/sha256-hex (pr-str (canonical-value (outcome-value receipt))))])))
+                                 [(fingerprint (assoc call :mcp? mcp?)) receipt])))
                            (map vector (:directives step) receipts))
+        observations (keep (fn [[key receipt]]
+                             (when (successful-result? receipt)
+                               [key (security/sha256-hex (pr-str (canonical-value (outcome-value receipt))))]))
+                           executed)
         changed (set (keep (fn [[key value]]
                              (when (and (contains? (:outcomes state) key)
                                         (not= value (get-in state [:outcomes key])))
@@ -195,5 +208,9 @@
                     :calls reverse vec)
         live-keys (set (map :fingerprint recent))]
     (cond-> (assoc state :recent recent
+                   :last-results (select-keys (into (:last-results state)
+                                                    (map (fn [[key receipt]] [key (result-summary receipt)]))
+                                                    executed)
+                                               live-keys)
                    :outcomes (select-keys (into (or (:outcomes state) {}) observations) live-keys))
       (seq changed) (assoc :recent-steps []))))

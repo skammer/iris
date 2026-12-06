@@ -13,14 +13,20 @@ run gets a fresh persisted session with its own transcript.
   tools allowed by the job's tool profile.
 - Invoke a skill in the prompt with `/skill-name`; there is no separate skills
   setting.
-- To run a script, tell the agent to run it. There is no separate command-job
-  mode.
+- A script invoked by an agent turn needs an explicit shell allow rule.
 - A run is always retained locally. Telegram delivery is optional and separate.
 - Editing a job affects future runs only. An already claimed run uses its saved
   snapshot.
 
-This keeps skill use, scripts, tool calls, memory, persistence, timeouts, and
-notifications on one execution path.
+## Hacker News digest
+
+Operators can bind an existing job to a fixed collector in `:cron :hn-digests`.
+Use the job UUID as a string key and an argv vector beginning with the absolute
+executable path. The collector must emit ten distinct HN JSON Lines records.
+Iris runs that command once, requests ten summaries with no tools, then builds
+the Markdown from the original titles, links, scores, counts, and full quotes.
+The job keeps its existing schedule, provider, and delivery policy. Use
+`always` for report delivery or `never` for local output.
 
 ## Final result
 
@@ -78,6 +84,11 @@ Read operations (`list`, `get`, `history`, `preview`) do not mutate jobs.
 Create, update, pause, resume, run, and delete require `cron-manage` and approval
 under the normal tool policy.
 
+A manual launch acknowledges the run ID immediately. Iris reports completion to
+the originating Telegram conversation. A local-only report stays local and the
+conversation receives only the status and run ID. API clients can correlate
+terminal run events with the same ID.
+
 ## Quick Start: CLI
 
 Create a weekday report using a slash skill:
@@ -117,8 +128,8 @@ iris cron create \
   --prompt "Запусти через bash /opt/iris/jobs/check-backup.sh. Сообщи exit code и кратко перескажи stdout/stderr."
 ```
 
-The last example is agent-directed, not a raw scheduler exec. The agent decides
-which tool call to make, and shell approval policy still applies.
+Authorize only the required script and arguments in the shell policy before
+enabling this job. An unattended run cannot request interactive approval.
 
 Common operations:
 

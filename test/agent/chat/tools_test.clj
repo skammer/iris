@@ -319,9 +319,9 @@
         (is (= 1 (count approvals)))
         (is (= "bash" (:tool-name (first approvals))))
         (is (= "Agent requested bash" approval-reason))
-        (is (= approval-reason (:reason tool-payload)))
+        (is (= "This action requires human approval" (:reason tool-payload)))
         (is (= approval-reason (:reason event-approval)))
-        (is (= approval-reason (:reason event-receipt))))
+        (is (= (:reason tool-payload) (:reason event-receipt))))
       (finally
         (io/delete-file path true)))))
 
