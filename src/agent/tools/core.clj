@@ -412,7 +412,7 @@
         :else
         (let [review (if-let [check (:approval-check registry)]
                        (check (hook-context tool-description input context))
-                       {:reason "No approval policy is configured for this action"})]
+                       {:reason "Sensitive tool requires approval policy"})]
           (if (:allow review)
             review
             (throw (tool-error :approval-required

@@ -67,6 +67,32 @@
 (defn- error-type [f]
   (try (f) (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
 
+(deftest chat-approval-is-parked-before-advisory-review
+  (with-db
+    (fn [path]
+      (let [store (sqlite/create-store {:path path})
+            session-id (:id (sqlite/create-session! store "advisory"))
+            system (fixture-system store (fn [_] (throw (AssertionError. "Not approved"))))
+            call (parked-call session-id)
+            reviews (atom 0)]
+        (try
+          (is (= :approval-required
+                 (error-type #(tools/execute-tool (:tool-registry system) :write (:input call)
+                                                  {:session-id session-id :user session-id
+                                                   :permissions #{:filesystem-write}}))))
+          (is (empty? (sqlite/list-tool-approvals store {:limit 10})))
+          (with-redefs [approvals/review-with-magi!
+                        (fn [_ approval _ _ _]
+                          (swap! reviews inc)
+                          (is (= :waiting (:phase (waits/public-state store (:id approval)))))
+                          (assoc approval :magi-review {:decision :yes :reason "Advisory only"}))]
+            (let [approval (waits/park! system call)]
+              (is (= :yes (get-in approval [:magi-review :decision])))
+              (is (= "pending" (:status approval)))
+              (is (= (:id approval) (:id (waits/park! system call))))
+              (is (= 1 @reviews))))
+          (finally (sqlite/close-store! store)))))))
+
 (deftest approval-resumes-once-after-reopen
   (with-db
     (fn [path]

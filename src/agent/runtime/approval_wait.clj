@@ -49,8 +49,8 @@
                  expected-contract (assoc :mcp-contract expected-contract))
         expected-input-hash (approvals/approval-input-hash description input)
         effect (effect-hash description input)
-        required (cond-> (approvals/granted-permissions tool-name input)
-                   expected-contract (into (:required-permissions description)))
+        required (into (approvals/granted-permissions tool-name input)
+                       (:required-permissions description))
         {:keys [approval created?]}
         (waits/park! (:store system)
                      {:session-id session-id :request-id request-id :step step :tool-call-id tool-call-id
@@ -66,10 +66,14 @@
                                         (= effect (effect-hash description (:input approval)))
                                         (= expected-input-hash (:input-hash approval))))
                          (throw (tools/tool-error :approval-invalid "Approval does not match the parked call"
-                                                  {:approval-id approval-id})))))]
-    (when created? (approvals/log-requested! (:event-sink system) approval))
-    (cond-> (assoc approval :request-id request-id :tool-call-id tool-call-id)
-      approval-id (merge (select-keys (approvals/get-request (:store system) approval-id) [:magi-review])))))
+                                                  {:approval-id approval-id})))))
+        reviewed (if created?
+                   (do
+                     (approvals/log-requested! (:event-sink system) approval)
+                     (approvals/review-with-magi! system approval description input scope))
+                   (merge approval
+                          (select-keys (approvals/get-request (:store system) (:id approval)) [:magi-review])))]
+    (assoc reviewed :request-id request-id :tool-call-id tool-call-id)))
 
 (defn checkpoint! [store session-id request-id]
   (waits/checkpoint! store session-id request-id))
