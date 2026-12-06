@@ -28,6 +28,23 @@ the Markdown from the original titles, links, scores, counts, and full quotes.
 The job keeps its existing schedule, provider, and delivery policy. Use
 `always` for report delivery or `never` for local output.
 
+## Fixed workloads
+
+Operators can bind existing job UUIDs to `:cron :fixed-jobs`. These jobs keep
+their saved schedules and notification settings. The scheduler uses the
+configured workload instead of running the stored prompt as an agent turn.
+
+| Kind | Configuration | Behavior |
+|---|---|---|
+| `:codex-reset` | None | Reads the reset tracker once, calculates Moscow time, and compares with the last result. |
+| `:office-climate` | Absolute `:log-dir` | Reads eight Home Assistant sensors in one batch, adds one JSONL sample per run, and renders the report. |
+| `:daily-note` | Absolute `:vault-dir`, fixed `:sync-command`, optional `:hn-job-id` | Summarizes the last 24 hours without tools, writes or appends to the dated note, and synchronizes the vault. A scheduled midnight run covers the day that just ended. |
+| `:vault-sync` | Fixed `:sync-command` | Runs the vault sync once, including retries of unpushed commits after a clean working tree. |
+
+`:sync-command` is an argv vector beginning with an absolute executable.
+`scripts/cron-vault-sync.sh` takes the absolute vault directory and only
+pushes the vault's `master` branch to `origin/master`.
+
 ## Final result
 
 Cron adds a terminal `return_result` tool automatically, independently of the

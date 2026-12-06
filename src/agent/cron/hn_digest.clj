@@ -2,49 +2,17 @@
   "Operator-configured HN collection and tool-free digest composition."
   (:refer-clojure :exclude [run!])
   (:require
+   [agent.cron.command :as command]
    [agent.llm.instrumented :as llm]
    [cheshire.core :as json]
    [clojure.string :as str])
-  (:import
-   (java.io File)
-   (java.lang ProcessBuilder$Redirect)
-   (java.net URI)
-   (java.nio.charset StandardCharsets)
-   (java.util.concurrent TimeUnit)))
+  (:import (java.net URI)))
 
 (def ^:private story-count 10)
 (def ^:private max-input-bytes (* 256 1024))
 
-(defn collector-command? [argv]
-  (and (vector? argv)
-       (seq argv)
-       (every? #(and (string? %) (not (str/blank? %)) (not (str/includes? % "\u0000"))) argv)
-       (.isAbsolute (File. ^String (first argv)))))
-
 (defn- fail! [type message]
   (throw (ex-info message {:type type})))
-
-(defn- collect! [argv timeout-ms]
-  (let [process (.start (doto (ProcessBuilder. ^java.util.List argv)
-                          (.redirectError ProcessBuilder$Redirect/DISCARD)))
-        stdout (.getInputStream process)
-        capture (future
-                  (with-open [stream stdout]
-                    (.readNBytes stream (inc max-input-bytes))))]
-    (try
-      (.close (.getOutputStream process))
-      (when-not (.waitFor process timeout-ms TimeUnit/MILLISECONDS)
-        (fail! :cron-collector-timeout "HN collector timed out"))
-      (let [bytes @capture]
-        (when (> (alength ^bytes bytes) max-input-bytes)
-          (fail! :cron-collector-overflow "HN collector output exceeds 256 KiB"))
-        (when-not (zero? (.exitValue process))
-          (fail! :cron-collector-failed (str "HN collector exited with code " (.exitValue process))))
-        (String. ^bytes bytes StandardCharsets/UTF_8))
-      (finally
-        (when (.isAlive process) (.destroyForcibly process))
-        (.close stdout)
-        (future-cancel capture)))))
 
 (defn- url? [value]
   (and (string? value)
@@ -99,9 +67,8 @@
 
 (defn run! [system run provider cancellation timeout-ms]
   (let [argv (get-in run [:snapshot :hn-collector])
-        _ (when-not (collector-command? argv)
-            (fail! :invalid-cron-collector "HN collector requires an absolute executable and fixed arguments"))
-        stories (stories! (collect! argv (min timeout-ms 120000)))
+        stories (stories! (command/execute! argv {:label "HN collector" :timeout-ms (min timeout-ms 120000)
+                                                   :output-limit max-input-bytes}))
         messages [{:role "system"
                    :content (str "Напиши неформальный дайджест Hacker News на русском. "
                                  "Верни только JSON-массив из 10 строк в исходном порядке. "
