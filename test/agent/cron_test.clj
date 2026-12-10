@@ -83,7 +83,7 @@
         stories (mapv (fn [id]
                         {:title (str "Story [" id "]") :url (str "https://example.com/a(" id ")")
                          :thread (str "https://news.ycombinator.com/item?id=" id)
-                         :score id :comments (* 2 id) :article nil :quotes [quote]})
+                         :score (* 50 id) :comments (* 2 id) :article nil :quotes [quote]})
                       (range 1 11))
         cron-service (:cron-service system)
         job (cron-service/create-job! cron-service
@@ -99,7 +99,8 @@
                     llm-instrumented/invoke-with-telemetry!
                     (fn [_ provider messages opts attrs]
                       (reset! request {:provider provider :messages messages :opts opts :attrs attrs})
-                      {:content (json/generate-string (repeat 10 "Короткое пояснение."))
+                      {:content (str "```json\n" (json/generate-string (for [story (take 5 (reverse stories))]
+                                                       {:thread (:thread story) :lead "Суть статьи." :context "Деталь обсуждения."})) "\n```")
                        :stop-reason "stop" :usage {:total-tokens 12}})]
         (let [run (cron-service/run-now! service (:id job))
               finished (cron-runner/execute! system run)
@@ -108,13 +109,13 @@
           (is (= [] (get-in run [:snapshot :allowed-tools])))
           (is (= :succeeded (:status finished)))
           (is (= :not-configured (:notification-status finished)))
-          (is (= 10 (count (re-seq #"(?m)^### " output))))
-          (is (= 10 (count (re-seq #"(?m)^> «" output))))
-          (is (str/includes? output (str "> «" quote "»")))
-          (is (str/includes? output "**SCORE ↑10 | [💬 20](https://news.ycombinator.com/item?id=10)**"))
+          (is (= 5 (count (re-seq #"(?m)^### " output))))
+          (is (str/includes? output "Суть статьи.\n\nДеталь обсуждения."))
+          (is (not (str/includes? output quote)))
+          (is (str/includes? output "**SCORE ↑500 | [💬 20](https://news.ycombinator.com/item?id=10)**"))
           (is (str/includes? (telegram-format/md->markdown-v2 output)
-                             "[Story \\[1\\]](https://example.com/a%281%29)"))
-          (is (= stories (json/parse-string (:content (second (:messages @request))) true)))
+                             "[Story \\[10\\]](https://example.com/a%2810%29)"))
+          (is (= (take 5 (reverse stories)) (json/parse-string (:content (second (:messages @request))) true)))
           (is (not (contains? (:opts @request) :tools)))
           (is (= :cron.run.succeeded (:event-type event)))
           (is (= (:id run) (:entity-id event) (get-in event [:payload :run-id])))))
@@ -124,7 +125,14 @@
               finished (cron-runner/execute-safely! system run)]
           (is (= :failed (:status finished)))
           (is (nil? (:output finished)))
-          (is (str/includes? (:error finished) "ten single-paragraph summaries"))))
+          (is (str/includes? (:error finished) "two brief paragraphs"))))
+      (spit input (json/generate-string (assoc (first stories) :score 149)))
+      (with-redefs [llm-service/create-llm-provider-with-override (constantly ::provider)
+                    llm-instrumented/invoke-with-telemetry!
+                    (fn [& _] (throw (AssertionError. "Empty selection must skip the model")))]
+        (let [finished (cron-runner/execute! system (cron-service/run-now! service (:id job)))]
+          (is (= :succeeded (:status finished)))
+          (is (str/includes? (:output finished) "от 150 баллов"))))
       (finally
         (sqlite/close-store! store)
         (io/delete-file input true)

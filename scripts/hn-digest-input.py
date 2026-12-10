@@ -1,4 +1,4 @@
-"""Collect the first ten HN stories, article excerpts, and discussion quotes."""
+"""Collect the highest-scoring front-page stories and editorial source material."""
 
 import ipaddress
 import json
@@ -75,7 +75,10 @@ def count(text):
 
 def stories():
     page, _ = fetch(HN)
-    for row in parse(page).xpath("//tr[@class='athing submission']")[:10]:
+    rows = parse(page).xpath("//tr[@class='athing submission']")
+    if not rows:
+        raise ValueError("HN front page contains no story rows")
+    for row in rows:
         story_id = row.attrib["id"]
         link = row.xpath(".//span[@class='titleline']/a[1]")[0]
         discussion = f"item?id={story_id}"
@@ -92,8 +95,11 @@ def stories():
 def article(url):
     try:
         page, final_url = fetch(url)
+        if url.startswith(HN + "item?"):
+            text = parse(page).xpath("string(//div[contains(concat(' ', @class, ' '), ' toptext ')])")
+            return excerpt(text, 4200) if text else None
         text = trafilatura.extract(page, url=final_url, include_comments=False, include_tables=False)
-        return excerpt(text, 600) if text else None
+        return excerpt(text, 4200) if text else None
     except (OSError, ValueError, urllib3.exceptions.HTTPError):
         return None
 
@@ -101,7 +107,7 @@ def article(url):
 def quotes(url):
     try:
         page, _ = fetch(url)
-        comments = parse(page).xpath("//div[contains(concat(' ', @class, ' '), ' commtext ')]")
+        comments = parse(page).xpath("//tr[td//td[@indent='0'] and contains(concat(' ', @class, ' '), ' comtr ')]//div[contains(concat(' ', @class, ' '), ' commtext ')]")
     except (OSError, ValueError, urllib3.exceptions.HTTPError):
         return []
     selected = []
@@ -111,15 +117,14 @@ def quotes(url):
         text = " ".join(comment.text_content().split())
         if len(text) >= 40:
             selected.append(text)
-        if len(selected) == 2:
+        if len(selected) == 3:
             break
     return selected
 
 
 def main():
-    items = list(stories())
-    if len(items) != 10:
-        raise SystemExit(f"Expected 10 stories, found {len(items)}")
+    items = sorted((s for s in stories() if s["score"] >= 150),
+                   key=lambda s: s["score"], reverse=True)[:5]
     with ThreadPoolExecutor(max_workers=10) as pool:
         pending = [
             (pool.submit(article, item["url"]), pool.submit(quotes, item["thread"]))
