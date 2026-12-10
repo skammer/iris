@@ -22,9 +22,11 @@ run gets a fresh persisted session with its own transcript.
 
 Operators can bind an existing job to a fixed collector in `:cron :hn-digests`.
 Use the job UUID as a string key and an argv vector beginning with the absolute
-executable path. The collector must emit ten distinct HN JSON Lines records.
-Iris runs that command once, requests ten summaries with no tools, then builds
-the Markdown from the original titles, links, scores, counts, and full quotes.
+executable path. The bundled collector ranks the front page by current score and selects up to
+five stories with at least 150 points. Article excerpts and leading top-level
+comments inform two brief Russian editorial paragraphs per story. Iris renders
+the original titles, links, scores and comment counts. An empty selection
+produces a short notice without calling the model.
 The job keeps its existing schedule, provider, and delivery policy. Use
 `always` for report delivery or `never` for local output.
 
