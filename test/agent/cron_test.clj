@@ -91,16 +91,17 @@
                                        :schedule {:kind :cron :expression "0 9 * * *"}} {})
         service (assoc-in cron-service [:config :hn-digests (:id job)]
                           ["/bin/cat" (.getAbsolutePath input)])
-        request (atom nil)]
+        request (atom [])]
     (try
       (spit input (str/join "\n" (map json/generate-string stories)))
       (with-redefs [llm-service/create-llm-provider-with-override (constantly ::provider)
                     chat/run! (fn [& _] (throw (AssertionError. "HN must not start a chat turn")))
                     llm-instrumented/invoke-with-telemetry!
                     (fn [_ provider messages opts attrs]
-                      (reset! request {:provider provider :messages messages :opts opts :attrs attrs})
-                      {:content (str "```json\n" (json/generate-string (for [story (take 5 (reverse stories))]
-                                                       {:thread (:thread story) :lead "Суть статьи." :context "Деталь обсуждения."})) "\n```")
+                      (swap! request conj {:provider provider :messages messages :opts opts :attrs attrs})
+                      {:content (str "```json\n" (json/generate-string (for [story (json/parse-string (:content (second messages)) true)]
+                                                       (if (= 50 (:score story)) {:thread (:thread story) :skip true}
+                                                         {:thread (:thread story) :lead "Суть статьи." :context "Деталь обсуждения."}))) "\n```")
                        :stop-reason "stop" :usage {:total-tokens 12}})]
         (let [run (cron-service/run-now! service (:id job))
               finished (cron-runner/execute! system run)
@@ -109,14 +110,14 @@
           (is (= [] (get-in run [:snapshot :allowed-tools])))
           (is (= :succeeded (:status finished)))
           (is (= :not-configured (:notification-status finished)))
-          (is (= 5 (count (re-seq #"(?m)^### " output))))
+          (is (= 9 (count (re-seq #"(?m)^### " output))))
           (is (str/includes? output "Суть статьи.\n\nДеталь обсуждения."))
           (is (not (str/includes? output quote)))
           (is (str/includes? output "**SCORE ↑500 | [💬 20](https://news.ycombinator.com/item?id=10)**"))
           (is (str/includes? (telegram-format/md->markdown-v2 output)
                              "[Story \\[10\\]](https://example.com/a%2810%29)"))
-          (is (= (take 5 (reverse stories)) (json/parse-string (:content (second (:messages @request))) true)))
-          (is (not (contains? (:opts @request) :tools)))
+          (is (= (reverse stories) (mapcat #(json/parse-string (:content (second (:messages %))) true) @request)))
+          (is (not (contains? (:opts (first @request)) :tools)))
           (is (= :cron.run.succeeded (:event-type event)))
           (is (= (:id run) (:entity-id event) (get-in event [:payload :run-id])))))
       (with-redefs [llm-service/create-llm-provider-with-override (constantly ::provider)
@@ -126,13 +127,13 @@
           (is (= :failed (:status finished)))
           (is (nil? (:output finished)))
           (is (str/includes? (:error finished) "two brief paragraphs"))))
-      (spit input (json/generate-string (assoc (first stories) :score 149)))
+      (spit input "")
       (with-redefs [llm-service/create-llm-provider-with-override (constantly ::provider)
                     llm-instrumented/invoke-with-telemetry!
                     (fn [& _] (throw (AssertionError. "Empty selection must skip the model")))]
         (let [finished (cron-runner/execute! system (cron-service/run-now! service (:id job)))]
           (is (= :succeeded (:status finished)))
-          (is (str/includes? (:output finished) "от 150 баллов"))))
+          (is (str/includes? (:output finished) "нет материалов"))))
       (finally
         (sqlite/close-store! store)
         (io/delete-file input true)

@@ -78,8 +78,14 @@ def stories():
     rows = parse(page).xpath("//tr[@class='athing submission']")
     if not rows:
         raise ValueError("HN front page contains no story rows")
+    best_page, _ = fetch(urljoin(HN, "best"))
+    best_ids = set(parse(best_page).xpath("//tr[@class='athing submission']/@id"))
+    if not best_ids:
+        raise ValueError("HN Best contains no story rows")
     for row in rows:
         story_id = row.attrib["id"]
+        if story_id not in best_ids:
+            continue
         link = row.xpath(".//span[@class='titleline']/a[1]")[0]
         discussion = f"item?id={story_id}"
         details = row.getnext()
@@ -123,8 +129,7 @@ def quotes(url):
 
 
 def main():
-    items = sorted((s for s in stories() if s["score"] >= 150),
-                   key=lambda s: s["score"], reverse=True)[:5]
+    items = sorted(stories(), key=lambda s: s["score"], reverse=True)
     with ThreadPoolExecutor(max_workers=10) as pool:
         pending = [
             (pool.submit(article, item["url"]), pool.submit(quotes, item["thread"]))
