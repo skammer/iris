@@ -53,32 +53,23 @@
     (let [[provider model] (str/split model-pair #"\|" 2)]
       {:provider (keyword provider) :model model})))
 
+(defn- form-job [{:keys [name prompt timezone max_occurrences tool_profile model_pair
+                        notify_policy telegram_recipient] :as body}]
+  (let [target (when-not (str/blank? telegram_recipient)
+                 {:kind :channel :adapter :telegram :recipient telegram_recipient})]
+    (merge {:name name :prompt prompt :timezone timezone
+            :schedule (cron-form-schedule body)
+            :notification {:policy (keyword (or notify_policy "never")) :target target}
+            :max-occurrences (when-not (str/blank? max_occurrences) (parse-long max_occurrences))
+            :tool-profile (when-not (str/blank? tool_profile) (keyword tool_profile))}
+           (or (cron-model-pin model_pair) {:provider nil :model nil}))))
+
 (defn cron-create [system request]
-  (let [{:keys [name prompt timezone max_occurrences tool_profile model_pair
-                notify_policy telegram_recipient] :as body} (h/read-form-body request)
-        target (when-not (str/blank? telegram_recipient)
-                 {:kind :channel :adapter :telegram :recipient telegram_recipient})
-        input (cond-> (merge {:name name :prompt prompt :timezone timezone
-                       :schedule (cron-form-schedule body)
-                       :notification {:policy (keyword (or notify_policy "never")) :target target}}
-                             (cron-model-pin model_pair))
-                (not (str/blank? max_occurrences)) (assoc :max-occurrences (parse-long max_occurrences))
-                (not (str/blank? tool_profile)) (assoc :tool-profile (keyword tool_profile)))]
-    (cron-service/create-job! (:cron-service system) input {:created-by "ui"})
-    (responses/html-response 200 (ui/cron-fragment system {:tab :jobs}))))
+  (cron-service/create-job! (:cron-service system) (form-job (h/read-form-body request)) {:created-by "ui"})
+  (responses/html-response 200 (ui/cron-fragment system {:tab :jobs})))
 
 (defn cron-preview [system request]
-  (let [{:keys [name prompt timezone max_occurrences tool_profile model_pair
-                notify_policy telegram_recipient] :as body} (h/read-form-body request)
-        target (when-not (str/blank? telegram_recipient)
-                 {:kind :channel :adapter :telegram :recipient telegram_recipient})
-        input (cond-> (merge {:name name :prompt prompt :timezone timezone
-                       :schedule (cron-form-schedule body)
-                       :notification {:policy (keyword (or notify_policy "never")) :target target}}
-                             (cron-model-pin model_pair))
-                (not (str/blank? max_occurrences)) (assoc :max-occurrences (parse-long max_occurrences))
-                (not (str/blank? tool_profile)) (assoc :tool-profile (keyword tool_profile)))
-        preview (cron-service/preview (:cron-service system) input)]
+  (let [preview (cron-service/preview (:cron-service system) (form-job (h/read-form-body request)))]
     (responses/html-response
      200
      (agent.ui.render/render
@@ -90,18 +81,17 @@
                     (get-in preview [:resolved-tools :tool-profile]))]]))))
 
 (defn- cron-update! [service id revision body]
-  (let [{:keys [name prompt timezone max_occurrences tool_profile
-                model_pair notify_policy telegram_recipient]} body
-        target (when-not (str/blank? telegram_recipient)
-                 {:kind :channel :adapter :telegram :recipient telegram_recipient})
-        changes (merge {:name name :prompt prompt :timezone timezone
-                        :schedule (cron-form-schedule body)
-                        :notification {:policy (keyword (or notify_policy "never")) :target target}
-                        :max-occurrences (when-not (str/blank? max_occurrences)
-                                           (parse-long max_occurrences))
-                        :tool-profile (when-not (str/blank? tool_profile) (keyword tool_profile))}
-                       (or (cron-model-pin model_pair) {:provider nil :model nil}))]
-    (cron-service/update-job! service id revision changes)))
+  (let [existing (:notification (cron-service/get-job service id))
+        changes (form-job body)
+        {:keys [target policy]} (:notification changes)
+        same-recipient? (= (str (:recipient target)) (str (get-in existing [:target :recipient])))
+        ;; Editing a prompt must not discard a thread ID or a separately
+        ;; configured error destination which the basic editor doesn't expose.
+        notification (cond
+                       (and (= :never policy (keyword (:policy existing))) (nil? target)) existing
+                       (and target same-recipient?) (assoc existing :policy policy)
+                       :else (:notification changes))]
+    (cron-service/update-job! service id revision (assoc changes :notification notification))))
 
 (defn cron-action [system request]
   (let [{:keys [id revision action cron_tab] :as body} (h/read-form-body request)

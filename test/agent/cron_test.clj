@@ -216,7 +216,7 @@
         (is (= (str (:revision job)) (field editor "revision")))
         (is (= (:id job) (field editor "id")))
         (is (= "update" (field editor "action")))
-        (is (= "cron" (field editor "schedule_kind")))
+        (is (= "cron" (.attr (.selectFirst editor "select[name=schedule_kind] option[selected]") "value")))
         (is (= "0 9 * * *" (field editor "cron_expression")))
         (is (= #{"never" "always" "agent"}
                (set (map #(.attr % "value") (.select editor "select[name=notify_policy] option")))))
@@ -490,3 +490,27 @@
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))
+
+(deftest editing-cron-prompt-preserves-telegram-topic-and-error-preference
+  (let [{:keys [path store]} (temp-store)
+        system (test-system store)
+        job (cron-store/create-job!
+             store {:name "topic" :prompt "Before" :schedule {:kind :interval :every-seconds 7200
+                                                              :anchor-at "2026-08-10T09:00:00Z"}
+                    :timezone "UTC" :status :active
+                    :notification {:policy :always :notify-on-error false
+                                   :target {:kind :channel :adapter :telegram :recipient "123" :thread-id "456"}}
+                    :next-run-at "2026-08-10T09:00:00Z" :created-by "test"})]
+    (try
+      (ui-handlers/cron-action
+       system {:form-params {"id" (:id job) "revision" (str (:revision job)) "action" "update"
+                             "name" "topic" "prompt" "After" "timezone" "UTC"
+                             "schedule_kind" "interval" "every_seconds" "7200"
+                             "anchor_at" "2026-08-10T09:00:00Z"
+                             "notify_policy" "always" "telegram_recipient" "123"}})
+      (let [saved (cron-store/get-job store (:id job))]
+        (is (= "After" (:prompt saved)))
+        (is (= "456" (get-in saved [:notification :target :thread-id])))
+        (is (false? (get-in saved [:notification :notify-on-error])))
+        (is (= "2026-08-10T09:00:00Z" (get-in saved [:schedule :anchor-at]))))
+      (finally (sqlite/close-store! store) (io/delete-file path true)))))

@@ -278,7 +278,7 @@
 
 (defn- job-fields [system job]
   (let [schedule (:schedule job)
-        kind (some-> (:kind schedule) keyword)
+        kind (keyword (or (:kind schedule) :cron))
         policy (keyword (get-in job [:notification :policy] :never))
         pinned (when (:provider job) (str (name (:provider job)) "|" (:model job)))
         pairs (configured-model-pairs system)
@@ -290,36 +290,32 @@
       [:textarea {:name "prompt" :required true :rows 5 :placeholder "What should Iris do?"} (:prompt job)]]
      [:fieldset.cron-form-grid
       [:legend "Schedule"]
-      (if kind
-        [:input {:type "hidden" :name "schedule_kind" :value (name kind)}]
-        [:label [:span "Schedule type"]
-         [:select {:name "schedule_kind"}
-          [:option {:value "cron"} "Cron"]
-          [:option {:value "at"} "Once"]
-          [:option {:value "interval"} "Every"]]])
+      [:label [:span "Schedule type"]
+       [:select {:name "schedule_kind"}
+        (for [[value label] [[:cron "Cron"] [:at "Once"] [:interval "Every"]]]
+          [:option {:value (name value) :selected (= kind value)} label])]]
       [:label [:span "Timezone"]
        [:input {:name "timezone" :required true :value (or (:timezone job) (get-in system [:config :cron :timezone]) "UTC")}]]
-      (when-not kind
-        [:label {:data-schedule "cron"} [:span "Preset"]
-         [:select {:name "cron_preset"}
-          [:option {:value ""} "Custom"]
-          [:option {:value "0 9 * * *"} "Daily · 09:00"]
-          [:option {:value "0 9 * * 1-5"} "Weekdays · 09:00"]
-          [:option {:value "0 9 * * 1"} "Weekly · Monday 09:00"]]])
-      (when (or (nil? kind) (= :cron kind))
-        [:label {:data-schedule "cron"} [:span "Cron expression"]
-         [:input {:name "cron_expression" :required true :value (or (:expression schedule) "0 9 * * 1-5")}]])
-      (when (or (nil? kind) (= :at kind))
-        [:label {:data-schedule "at" :hidden (nil? kind)} [:span "Once at (UTC)"]
-         [:input {:name "at" :required true :disabled (nil? kind) :value (:at schedule) :placeholder "YYYY-MM-DDThh:mm:ssZ"}]])
+      [:label {:data-schedule "cron" :hidden (not= kind :cron)} [:span "Preset"]
+       [:select {:name "cron_preset" :disabled (not= kind :cron)}
+        [:option {:value ""} "Custom"]
+        [:option {:value "0 9 * * *"} "Daily · 09:00"]
+        [:option {:value "0 9 * * 1-5"} "Weekdays · 09:00"]
+        [:option {:value "0 9 * * 1"} "Weekly · Monday 09:00"]]]
+      [:label {:data-schedule "cron" :hidden (not= kind :cron)} [:span "Cron expression"]
+       [:input {:name "cron_expression" :required true :disabled (not= kind :cron)
+                :value (or (:expression schedule) "0 9 * * 1-5")}]]
+      [:label {:data-schedule "at" :hidden (not= kind :at)} [:span "Once at (UTC)"]
+       [:input {:name "at" :required true :disabled (not= kind :at) :value (:at schedule)
+                :placeholder "YYYY-MM-DDThh:mm:ssZ"}]]
       (when (= :interval kind)
         [:input {:type "hidden" :name "anchor_at" :value (:anchor-at schedule)}])
-      (when (or (nil? kind) (= :interval kind))
-        [:label {:data-schedule "interval" :hidden (nil? kind)} [:span "Every (seconds)"]
-         [:input {:name "every_seconds" :type "number" :required true :disabled (nil? kind)
-                  :min "60" :value (or (:every-seconds schedule) "3600")}]])
-      [:label [:span "Occurrence limit"]
-       [:input {:name "max_occurrences" :type "number" :min "1" :placeholder "Unlimited" :value (:max-occurrences job)}]]]
+      [:label {:data-schedule "interval" :hidden (not= kind :interval)} [:span "Every (seconds)"]
+       [:input {:name "every_seconds" :type "number" :required true :disabled (not= kind :interval)
+                :min "60" :value (or (:every-seconds schedule) "3600")}]]
+      [:label {:data-schedule "cron interval" :hidden (= kind :at)} [:span "Occurrence limit"]
+       [:input {:name "max_occurrences" :type "number" :min "1" :placeholder "Unlimited"
+                :disabled (= kind :at) :value (when-not (= kind :at) (:max-occurrences job))}]]]
      [:fieldset.cron-form-grid
       [:legend "Execution & delivery"]
       [:label [:span "Tool profile"]

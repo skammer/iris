@@ -25,7 +25,7 @@ document.addEventListener("change", ({ target }) => {
   };
   if (target.name === "schedule_kind") {
     for (const label of form.querySelectorAll("[data-schedule]")) {
-      show(label, label.dataset.schedule === target.value);
+      show(label, label.dataset.schedule.split(" ").includes(target.value));
     }
   } else if (target.name === "cron_preset" && target.value) {
     form.elements.cron_expression.value = target.value;
