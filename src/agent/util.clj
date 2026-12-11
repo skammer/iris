@@ -17,8 +17,8 @@
 (defn message-time
   "Fixed fractions preserve chronological order in the transcript's text
    index. With variable precision, .123Z sorts after .123001Z."
-  []
-  (.format message-clock (now-instant)))
+  ([] (message-time (now-instant)))
+  ([instant] (.format message-clock instant)))
 
 (defn duration-ms [start-ns]
   (/ (double (- (System/nanoTime) start-ns)) 1000000.0))

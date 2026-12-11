@@ -382,7 +382,9 @@
   ([store query] (search-messages store query {}))
   ([store query {:keys [limit session-id session-kind include-tool-results? since until]
                  :or {limit 20 include-tool-results? true}}]
-   (let [fts-query (common/fts5-query query)]
+   (let [fts-query (common/fts5-query query)
+         since (some-> since str java.time.Instant/parse util/message-time)
+         until (some-> until str java.time.Instant/parse util/message-time)]
      (common/with-connection
        store
        (fn [conn]

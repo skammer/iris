@@ -590,4 +590,10 @@
           (sqlite/append-message! store sid "assistant" text)))
       (is (= ["third" "fourth"]
              (mapv :content (sqlite/recent-transcript store sid {:limit 2}))))
+      (doseq [query ["" "second"]]
+        (is (= ["second"]
+               (mapv :content
+                     (sqlite/search-messages store query
+                                             {:since "2026-12-12T01:02:03.123Z"
+                                              :until "2026-12-12T01:02:03.123001Z"})))))
       (finally (sqlite/close-store! store)))))
