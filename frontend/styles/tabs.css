@@ -113,6 +113,7 @@
 
 .shell-nav.ui-card-tabs .ui-card-tab-list::-webkit-scrollbar { display: none; }
 .shell-nav.ui-card-tabs .ui-card-tab { width: clamp(82px, 12vw, 110px); }
+.shell-nav .ui-card-tab--red[aria-selected="true"] { --tab-bg: var(--logs-bg); --tab-ink: var(--logs-ink); }
 .shell-nav.ui-card-tabs .ui-card-tab:not([aria-selected="true"]) { filter: none; }
 
 .ui-card-tabs--vertical .ui-card-tab,

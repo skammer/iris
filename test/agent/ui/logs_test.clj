@@ -42,6 +42,30 @@
         (io/delete-file path true)
         (io/delete-file dir true)))))
 
+(deftest log-failures-count-the-displayed-rows
+  (let [store (sqlite/create-store {:path ":memory:"})
+        system {:store store :trace {:mode :none}}
+        failures (fn [doc] (.text (.select doc ".log-metric:last-child strong")))]
+    (try
+      (doseq [[event payload] [[:telegram.error {}]
+                               [:memory.notes.extraction_failed {}]
+                               [:tool-execution-end {:status "error"}]
+                               [:error.recovered {}]
+                               [:cron.run.succeeded {}]
+                               [:telegram.operation.failed {:status 403}]
+                               [:telegram.operation.failed {:status 403}]]]
+        (sqlite/log-event! store {:event-type event :payload payload}))
+      (let [doc (Jsoup/parse (ui/logs-fragment system {:limit 4}))]
+        (is (= "2" (failures doc)))
+        (is (= ["failed" "failed" "ok" "event"]
+               (vec (.eachText (.select doc ".log-state"))))))
+      (with-redefs [trace/load-events (fn [_ _] [{:id "t" :event-type "llm.call" :success false}])]
+        (is (= "5" (failures (Jsoup/parse (ui/logs-fragment system)))))
+        (let [doc (Jsoup/parse (ui/logs-fragment (assoc system :trace {:mode :rolling})))]
+          (is (= "6" (failures doc)))
+          (is (= 6 (.size (.select doc ".log-state--failed"))))))
+      (finally (sqlite/close-store! store)))))
+
 (deftest magi-fragment-shows-decision-log
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path})]

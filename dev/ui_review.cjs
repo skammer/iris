@@ -23,6 +23,18 @@ const assert = require('node:assert/strict');
     const r=e.getBoundingClientRect();return r.left>=0 && r.right<=innerWidth;
    }), 'active tab visible '+tab+' '+w);
    assert.ok(tabJoin.bottom>tabJoin.panelTop && tabJoin.labelBottom<tabJoin.panelTop,`tab joins panel without hiding label: ${tab} ${w}`);
+   if(tab==='logs') {
+    const active=await page.locator('#shell-tab-logs').evaluate(e=>getComputedStyle(e).backgroundColor);
+    assert.equal(active,await page.locator('#workspace-content').evaluate(e=>getComputedStyle(e).backgroundColor));
+    const failed=page.locator('.log-record__summary').filter({hasText:'telegram.operation.failed'});
+    assert.equal(await failed.locator('.log-state--failed').count(),2);
+    assert.equal(await page.locator('.log-metric--failed strong').textContent(),String(await page.locator('.log-state--failed').count()));
+    assert.ok(await failed.locator('.log-record__event').first().evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+    await failed.first().click();
+    await page.locator('.log-record[open] .log-record__payload pre').filter({hasText:'403'}).waitFor();
+    assert.ok(await page.locator('.log-record[open]').evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+    await failed.first().click();
+   }
    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`${tab} ${w}`);
    const offenders=await page.locator('.workspace-content .panel').evaluateAll(els=>els.filter(e=>e.clientWidth>0 && e.scrollWidth>e.clientWidth+1).map(e=>({html:e.outerHTML.slice(0,1800),children:[...e.querySelectorAll('*')].filter(c=>c.getBoundingClientRect().right>e.getBoundingClientRect().right).map(c=>({tag:c.tagName,cls:c.className,width:c.clientWidth})).slice(0,15)})));
    if(offenders.length) console.log(JSON.stringify(offenders));
