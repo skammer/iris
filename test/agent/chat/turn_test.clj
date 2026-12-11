@@ -190,6 +190,7 @@
     (try
       (let [result (turn/run-turn! system {:session-id (:id session)
                                            :messages [{:role "user" :content "debug auth 500"}]})
+            _ (is (chat-service/await-drained! (:chat-service system) 3000))
             updated (sqlite/get-session (:store system) (:id session))
             title-request (second (invoke-requests @requests))
             events (session-events system (:id session))]
