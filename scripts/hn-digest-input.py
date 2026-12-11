@@ -129,14 +129,13 @@ def quotes(url):
     return selected
 
 
-def editorial_input(index, item):
+def editorial_header(index, item):
     def url(text):
         return text.replace("(", "%28").replace(")", "%29")
     title = re.sub(r"([\\\[\]])", r"\\\1", item["title"])
     heading = f"### {index}. 🔧 [{title}]({url(item['url'])})"
     score = f"**SCORE ↑{item['score']} | [💬 {item['comments']}]({url(item['thread'])})**"
-    return {"heading": heading, "rating": score, "article": excerpt(item["article"] or "", 2200),
-            "discussion": [excerpt(comment, 500) for comment in item["quotes"]]}
+    return f"{heading}\n{score}"
 
 
 def main():
@@ -152,8 +151,15 @@ def main():
         for index, (item, (article_task, quotes_task)) in enumerate(zip(items, pending), 1):
             item["article"] = article_task.result()
             item["quotes"] = quotes_task.result()
-            record = editorial_input(index, item) if args.edition else item
+            record = ({"number": index, "title": item["title"], "article": excerpt(item["article"] or "", 2200),
+                       "discussion": [excerpt(comment, 500) for comment in item["quotes"]]}
+                      if args.edition else item)
             print(json.dumps(record, ensure_ascii=False), flush=True)
+
+    if args.edition:
+        print("\nЗаголовки и рейтинг для верстки:")
+        for index, item in enumerate(items, 1):
+            print(editorial_header(index, item))
 
 
 if __name__ == "__main__":
