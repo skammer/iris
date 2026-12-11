@@ -114,3 +114,30 @@
                     (is (= "knob.stl" (.getFilename (multipart/make-multipart-body part))))
                     {:message_id 1}))]
     (is (= {:message_id 1} (api/send-document-bytes! "token" 100 (byte-array [1 2 3]) "knob.stl" nil)))))
+
+(deftest enqueue-between-empty-claim-and-wait-wakes-worker
+  (let [empty-claim (promise)
+        release (promise)
+        sent (promise)
+        queued? (atom false)
+        token "9204:test"]
+    (with-redefs [outbox/mark-interrupted-unknown! (constantly nil)
+                  outbox/enqueue! (fn [& _] (reset! queued? true) {:delivery-status :queued})
+                  outbox/claim! (fn [& _]
+                                  (if (compare-and-set! queued? true false)
+                                    {:id "answer"}
+                                    (do (deliver empty-claim true) @release nil)))
+                  outbox/settle! (fn [& _] (deliver sent true))
+                  outbound/workers-per-bot 1
+                  outbound/idle-poll-ms 30000
+                  outbound/delivery-outcome (fn [& _] {:state :sent})]
+      (let [{:keys [worker stop!]} (outbound/start! nil token nil)]
+        (try
+          (is (deref empty-claim 2000 false))
+          (outbound/enqueue! nil token {:chat-id 100} "answer" :reply {:text "ok"} nil)
+          (deliver release true)
+          (is (deref sent 2000 false))
+          (finally
+            (deliver release true)
+            (stop!)
+            (is (not= ::timeout (deref worker 2000 ::timeout)))))))))

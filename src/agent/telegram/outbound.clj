@@ -8,6 +8,19 @@
 
 (def ^:private bot-locks (ConcurrentHashMap.))
 (def ^:private workers-per-bot 4)
+(def ^:private idle-poll-ms 200)
+
+(defn- wake! [signal all?]
+  (locking signal
+    (swap! signal inc)
+    (if all? (.notifyAll signal) (.notify signal))))
+
+(defn- await-work! [signal observed lifecycle]
+  ;; Enqueue can race the empty SELECT. Check its generation under the same
+  ;; monitor as notification, keeping a fallback poll for other processes.
+  (locking signal
+    (when (and (= :running @lifecycle) (= observed @signal))
+      (.wait signal (long idle-poll-ms)))))
 
 (defn delivery-id [context]
   (if (every? some? ((juxt :request-id :tool-step :tool-call-id) context))
@@ -15,10 +28,15 @@
     (db/uuid-str)))
 
 (defn enqueue! [store token {:keys [chat-id thread-id] :as route} id kind payload attachment]
-  (outbox/enqueue! store {:id id :bot-id (api/bot-id token) :chat-id chat-id
-                          :thread-id thread-id :kind kind
-                          :payload (assoc payload :forum? (:forum? route))
-                          :attachment attachment}))
+  (let [bot-id (api/bot-id token)
+        result (outbox/enqueue! store {:id id :bot-id bot-id :chat-id chat-id
+                                       :thread-id thread-id :kind kind
+                                       :payload (assoc payload :forum? (:forum? route))
+                                       :attachment attachment})]
+    (when (= :queued (:delivery-status result))
+      (when-let [signal (:signal (.get bot-locks bot-id))]
+        (wake! signal false)))
+    result))
 
 (defn- send-summary! [token chat-id {:keys [rich plain]}]
   (binding [api/*request-timeouts* {:socket-timeout 3000 :conn-timeout 2000}]
@@ -66,10 +84,11 @@
         settled?
         (do (Thread/sleep 1000) (recur))))))
 
-(defn- work! [store token bot-id db-lock lifecycle event-sink]
+(defn- work! [store token bot-id db-lock lifecycle event-sink signal]
   (loop []
     (when (not= :stopped @lifecycle)
-      (let [continue? (try
+      (let [observed @signal
+            continue? (try
                         (if-let [{:keys [id] :as job} (locking db-lock
                                                         (when (not= :stopped @lifecycle)
                                                           (outbox/claim! store bot-id)))]
@@ -78,7 +97,7 @@
                               (report! event-sink :telegram.delivery.settled id outcome))
                             true)
                           (when (= :running @lifecycle)
-                            (Thread/sleep 200)
+                            (await-work! signal observed lifecycle)
                             true))
                         (catch InterruptedException error (throw error))
                         (catch Exception _
@@ -92,15 +111,18 @@
         bot-id (api/bot-id token)
         ;; Share one SQLite connection slot across the delivery workers.
         db-lock (Object.)
-        lock (.computeIfAbsent bot-locks bot-id (reify java.util.function.Function
-                                                (apply [_ _] (Object.))))
+        {:keys [owner signal]} (.computeIfAbsent bot-locks bot-id
+                                                 (reify java.util.function.Function
+                                                   (apply [_ _] {:owner (Object.) :signal (atom 0)})))
         worker (future
-                 (locking lock
+                 (locking owner
                    (when (not= :stopped @lifecycle)
                      (outbox/mark-interrupted-unknown! store bot-id)
-                     (let [workers (mapv (fn [_] (future (work! store token bot-id db-lock lifecycle event-sink)))
+                     (let [workers (mapv (fn [_] (future (work! store token bot-id db-lock lifecycle event-sink signal)))
                                          (range workers-per-bot))]
                        (doseq [worker workers] @worker)))))]
     {:worker worker
-     :drain! #(compare-and-set! lifecycle :running :draining)
-     :stop! #(reset! lifecycle :stopped)}))
+     :drain! #(when (compare-and-set! lifecycle :running :draining)
+                (wake! signal true)
+                true)
+     :stop! #(do (reset! lifecycle :stopped) (wake! signal true))}))
