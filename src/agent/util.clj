@@ -3,10 +3,22 @@
   (:require
    [cheshire.core :as json])
   (:import
-   (java.time Instant)))
+   (java.time Instant)
+   (java.time.format DateTimeFormatter DateTimeFormatterBuilder)))
+
+(defn now-instant [] (Instant/now))
 
 (defn now-str []
-  (str (Instant/now)))
+  (str (now-instant)))
+
+(def ^:private ^DateTimeFormatter message-clock
+  (.toFormatter (.appendInstant (DateTimeFormatterBuilder.) 9)))
+
+(defn message-time
+  "Fixed fractions preserve chronological order in the transcript's text
+   index. With variable precision, .123Z sorts after .123001Z."
+  []
+  (.format message-clock (now-instant)))
 
 (defn duration-ms [start-ns]
   (/ (double (- (System/nanoTime) start-ns)) 1000000.0))

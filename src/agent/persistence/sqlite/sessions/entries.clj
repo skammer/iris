@@ -2,6 +2,7 @@
   "Session entry trees, leaf selection and compacted LLM history."
   (:require
    [agent.persistence.sqlite.common :as common]
+   [agent.util :as util]
    [agent.persistence.sqlite.sessions.queries :as queries]
    [agent.runtime.compaction-plan :as compaction-plan]
    [agent.runtime.messages :as runtime-messages]
@@ -144,7 +145,7 @@
   [conn session-id {:keys [id parent-id type payload created-at select-leaf?]
                     :or {select-leaf? true}}]
   (let [type* (valid-entry-type! type)
-        now (or created-at (common/now-str))
+        now (or created-at (if (= :message type*) (util/message-time) (common/now-str)))
         parent (or parent-id (current-leaf-id conn session-id))
         _ (when (some? parent-id)
             (require-entry! conn session-id parent-id))

@@ -170,7 +170,7 @@
 
 (defn activate-queued-message! [system {:keys [queued-message request-id]}]
   (update-queued-message! system queued-message request-id
-                          {:metadata-extra {:activated-at (util/now-str)}
+                          {:metadata-extra {:activated-at (util/message-time)}
                            :excluded? false
                            :runtime-flags {:reparent-to-current-leaf? true
                                            :select-leaf? true}}))

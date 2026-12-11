@@ -2,6 +2,7 @@
   "Message persistence, paging, search and usage aggregation."
   (:require
    [agent.persistence.sqlite.common :as common]
+   [agent.util :as util]
    [clojure.string :as str]
    [agent.persistence.sqlite.sessions.queries :as queries]
    [agent.persistence.sqlite.sessions.entries :as entries]))
@@ -23,7 +24,7 @@
                   :tool_call_id tool-call-id
                   :metadata_json metadata-json
                   :excluded_from_context (if excluded-from-context? 1 0)
-                  :created_at (common/now-str)}
+                  :created_at (util/message-time)}
          id (common/with-transaction
               store
               (fn [conn]
