@@ -30,10 +30,15 @@ const repl=code=>execFileSync(process.execPath,[require.resolve('./nrepl-eval.cj
   const started=Date.now();
   await sender.locator('#chat-form button[type=submit]').click();
   await Promise.all([sender,observer].map(p=>p.waitForFunction(()=>window.streamSamples.length>=2)));
+  const draft=sender.locator('#chat-form textarea');
+  assert.equal(await draft.inputValue(),'');
+  await draft.fill('Next draft');
+  await draft.press('Enter');
   const reply=await response;
   const body=await reply.text();
   const finished=Date.now();
   await sender.waitForFunction(()=>!document.querySelector('#chat-form button[type=submit]').disabled);
+  assert.equal(await draft.inputValue(),'Next draft','Enter cannot send during generation');
   await observer.waitForFunction(()=>document.querySelector('#streaming-message')?.hidden===true);
   for(const p of [sender,observer]) {
    const samples=await p.evaluate(()=>window.streamSamples);
@@ -44,21 +49,38 @@ const repl=code=>execFileSync(process.execPath,[require.resolve('./nrepl-eval.cj
    await p.locator('#chat-stop').waitFor({state:'hidden'});
    console.log(JSON.stringify({client:p===sender?'sender':'observer',partialUpdates:samples.length}));
   }
-  assert.equal((body.match(/id="session-messages-panel"/g)||[]).length,2);
-  assert.ok((body.match(/HISTORY_SENTINEL/g)||[]).length<=120);
+  assert.equal((body.match(/id="session-messages-panel"/g)||[]).length,1);
+  assert.ok((body.match(/HISTORY_SENTINEL/g)||[]).length<=60);
   assert.ok(body.includes('word119'));
+  assert.ok(body.includes('datastar-iris-accepted'));
+  const partials=body.split(/\r?\n\r?\n/).filter(f=>f.includes('datastar-iris-delta'));
+  assert.equal((partials.join('').match(/word[0-9]+ /g)||[]).length,120);
+  console.log('Incremental frames:',partials.length,'bytes:',Buffer.byteLength(partials.join('')));
   assert.deepEqual(errors,[]);
-  console.log(JSON.stringify({elapsedMs:finished-started,postBytes:Buffer.byteLength(body),fullPatches:2}));
-  assert.match(repl(`@stream-review-full`), /=> 4/);
+  console.log(JSON.stringify({elapsedMs:finished-started,postBytes:Buffer.byteLength(body),fullPatches:1}));
+  assert.match(repl(`@stream-review-full`), /=> 3/);
   assert.match(repl(`@(get-in post-review [:system :ui-state :chat-posts])`), /=> \{\}/);
+  repl('(reset! stream-chunks 480)');
+  const longReply=sender.waitForResponse(r=>r.url().endsWith('/ui/chat')&&r.request().method()==='POST');
+  await draft.press('Enter');
+  const longBody=await (await longReply).text();
+  const updates=longBody.split(/\r?\n\r?\n/).filter(f=>f.includes('datastar-iris-delta')).join('');
+  assert.equal((updates.match(/word[0-9]+ /g)||[]).length,480);
+  assert.equal((longBody.match(/id="session-messages-panel"/g)||[]).length,1);
+  assert.ok(Buffer.byteLength(updates)<32000);
+  console.log('480 words, delta bytes',Buffer.byteLength(updates),'total',Buffer.byteLength(longBody));
+  await sender.getByText('Next draft',{exact:true}).waitFor();
+  assert.equal(await draft.inputValue(),'');
+  assert.deepEqual(errors,[]);
   await browser.close();
   for(let n=0;n<30;n++) {
    if(repl(`(count @(get-in post-review [:system :ui-state :session-streams]))`).includes('=> 0')) break;
    await new Promise(resolve=>setTimeout(resolve,100));
   }
   assert.match(repl(`(count @(get-in post-review [:system :ui-state :session-streams]))`), /=> 0/);
-  console.log('4 total history renders; both SSE subscriptions released');
+  console.log('Both SSE subscriptions released');
  } finally {
+  repl('(reset! stream-chunks 120)');
   repl(`(when (bound? #'stream-review-original) (alter-var-root #'agent.ui/session-messages-fragment (constantly stream-review-original)))`);
   await browser.close();
  }

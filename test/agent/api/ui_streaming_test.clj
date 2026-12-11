@@ -157,3 +157,26 @@
         (api/stop-server! server)
         (sqlite/close-store! (:store system))
         (io/delete-file path true)))))
+
+(deftest browser-turn-acknowledges-admission-and-sends-only-one-history-page
+  (let [path (temp-db-path)
+        port (free-port)
+        {:keys [server system]} (started-test-system path port identity)
+        sid (:id (sqlite/create-session! (:store system) "incremental"))]
+    (try
+      (sqlite/append-message! (:store system) sid "user" "unchanged-history-marker")
+      (let [response (http-post-form (str "http://127.0.0.1:" port "/ui/chat")
+                                     (str "session_id=" sid "&prompt=hello&client_id=browser&stream_format=delta"))
+            body (:body response)
+            deltas (for [[_ data] (re-seq #"event: datastar-iris-delta\ndata: payload (.+)" body)]
+                     (json/parse-string data true))]
+        (is (= 200 (:status response)))
+        (is (= 1 (count (re-seq #"event: datastar-iris-accepted" body))))
+        (is (true? (:reset (first deltas))))
+        (is (= "hello world" (apply str (map :content deltas))))
+        (is (= 1 (count (re-seq #"unchanged-history-marker" body))))
+        (is (= 1 (count (re-seq #"session-messages-panel" body)))))
+      (finally
+        (api/stop-server! server)
+        (sqlite/close-store! (:store system))
+        (io/delete-file path true)))))

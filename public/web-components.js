@@ -93,11 +93,25 @@ var syncRoute = (path, replace = false) => {
 };
 var routerStatePath = () => document.getElementById("router-state")?.dataset.routePath || "";
 var routerInitialized = false;
+var closeSessions = () => {
+  const workspace = document.querySelector(".chat-workspace--sessions-open");
+  if (!workspace) return;
+  workspace.classList.remove("chat-workspace--sessions-open");
+  workspace.querySelector(".chat-sessions-toggle").setAttribute("aria-expanded", "false");
+};
+var revealTab = () => {
+  const tab = document.querySelector("#shell-nav [aria-selected=true]");
+  if (!tab) return;
+  const list = tab.parentElement;
+  list.scrollLeft = tab.offsetLeft - (list.clientWidth - tab.offsetWidth) / 2;
+};
+window.addEventListener("resize", revealTab);
 var syncRouterState = () => {
   const path = routerStatePath();
   if (!path) return;
   syncRoute(path, !routerInitialized);
   routerInitialized = true;
+  requestAnimationFrame(revealTab);
   const links = [...document.querySelectorAll("#sessions-panel .session-link")];
   const selected = links.find((link) => link.dataset.route === path);
   if (!selected) return;
@@ -140,6 +154,14 @@ var openToolDetail = (trigger) => {
 document.addEventListener("click", (event) => {
   const target = event.target;
   if (!(target instanceof Element)) return;
+  const toggle = target.closest(".chat-sessions-toggle");
+  if (toggle) {
+    const workspace = toggle.closest(".chat-workspace");
+    const open = workspace.classList.toggle("chat-workspace--sessions-open");
+    toggle.setAttribute("aria-expanded", String(open));
+    if (open) workspace.querySelector("#sessions-panel").dispatchEvent(new Event("iris-open"));
+    return;
+  }
   const close = target.closest("[data-tool-detail-close]");
   if (close) {
     closeToolDetail();
@@ -151,25 +173,36 @@ document.addEventListener("click", (event) => {
     return;
   }
   const route = target.closest("[data-route]");
-  if (route instanceof HTMLElement) {
-    const path = route.dataset.route;
-    if (path) {
-      window.irisRouteController.abort();
-      window.irisRouteController = new AbortController();
-      syncRoute(path);
-      if (route.matches(".session-link")) {
-        const workspace = route.closest(".chat-workspace");
-        workspace?.classList.remove("chat-workspace--sessions-open");
-        workspace?.querySelector(".chat-sessions-toggle")?.setAttribute("aria-expanded", "false");
-      }
-    }
-  }
+  if (!route?.dataset.route) return;
+  window.irisRouteController.abort();
+  window.irisRouteController = new AbortController();
+  if (route.matches(".session-link[aria-current=page]")) closeSessions();
 }, true);
+document.addEventListener("datastar-fetch", ({ detail: { el, type } }) => {
+  if (!el?.matches?.("[data-route], #create-session-form")) return;
+  if (type === "started") {
+    el.setAttribute("aria-busy", "true");
+    document.getElementById("connection-notice").hidden = true;
+  }
+  if (type === "finished") el.removeAttribute("aria-busy");
+  if (type === "datastar-patch-elements") {
+    if (el.matches(".session-link, #create-session-form")) closeSessions();
+    requestAnimationFrame(revealTab);
+  }
+  if (type === "error" || type === "retries-failed") {
+    const notice = document.getElementById("connection-notice");
+    notice.hidden = false;
+    notice.textContent = el.matches("#create-session-form") ? "Could not create session. Check the project and try again." : "Could not open this page. Please try again.";
+  }
+});
 window.addEventListener("popstate", () => {
   window.location.reload();
 });
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") closeToolDetail();
+  if (event.key === "Escape") {
+    closeToolDetail();
+    closeSessions();
+  }
   const target = event.target;
   if (!(target instanceof Element)) return;
   const current = target.closest("#shell-nav .ui-card-tab[role=tab]");
@@ -509,7 +542,122 @@ function attachSkillAutocomplete(form) {
   };
 }
 
+// frontend/js/stream.js
+function appendDelta(panel, patch) {
+  const stream = panel.querySelector("chat-stream");
+  if (!stream || stream.dataset.history === "true") return;
+  let article = stream.querySelector("#streaming-message");
+  if (!article) return;
+  if (patch.reset || !article.matches("[data-live-text]")) {
+    const next = document.createElement("article");
+    next.id = article.id;
+    next.className = "message message--assistant message--streaming";
+    next.dataset.liveText = "";
+    next.innerHTML = '<div class="message-role assistant">assistant</div><details class="message-thinking" hidden><summary>thinking</summary><div class="code"></div></details><div class="message-content live-text"></div><div class="meta">streaming\u2026</div>';
+    article.replaceWith(next);
+    article = next;
+  }
+  if (patch.thinking) {
+    const thinking = article.querySelector("details");
+    thinking.hidden = false;
+    thinking.querySelector(".code").append(patch.thinking);
+  }
+  if (patch.content) article.querySelector(".message-content").append(patch.content);
+}
+function showAcceptedPrompt(form) {
+  const stream = form.closest("agent-chat-panel").querySelector("chat-stream");
+  const target = stream?.querySelector("#streaming-message");
+  if (!target || stream.dataset.history === "true") return;
+  const message = document.createElement("article");
+  message.className = "message message--user";
+  message.innerHTML = '<div class="message-role user">user</div><div class="message-content live-text"></div>';
+  message.lastElementChild.textContent = [
+    form.elements.prompt.value.trim(),
+    ...Array.from(form.elements.image.files, (file) => file.name)
+  ].filter(Boolean).join("\n");
+  stream.querySelector(":scope > .empty")?.remove();
+  target.before(message);
+}
+document.addEventListener("datastar-fetch", (event) => {
+  const { type, el, argsRaw } = event.detail;
+  if (!el?.matches?.("agent-chat-panel, #chat-form")) return;
+  if (!el.isConnected) {
+    if (type === "datastar-patch-elements") event.stopImmediatePropagation();
+    return;
+  }
+  if (type === "datastar-iris-delta") appendDelta(el.closest("agent-chat-panel"), JSON.parse(argsRaw.payload));
+}, true);
+
 // frontend/js/composer.js
+function attachSubmission(form, input, signal) {
+  const upload = form.elements.image;
+  const files = form.querySelector(".chat-files");
+  const error = form.querySelector(".chat-error");
+  const send = form.querySelector("button[type=submit]");
+  let pending = false;
+  let accepted = false;
+  const showError = (text) => {
+    error.hidden = false;
+    error.textContent = text;
+  };
+  const renderFiles = () => {
+    files.replaceChildren(...Array.from(upload.files, (file, index) => {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = file.name + " \xD7";
+      remove.setAttribute("aria-label", "Remove " + file.name);
+      remove.addEventListener("click", () => {
+        const keep = new DataTransfer();
+        Array.from(upload.files).forEach((item, i) => {
+          if (i !== index) keep.items.add(item);
+        });
+        upload.files = keep.files;
+        renderFiles();
+      });
+      return remove;
+    }));
+  };
+  upload.addEventListener("change", renderFiles, { signal });
+  form.addEventListener("submit", (event) => {
+    const empty = !input.value.trim() && !upload.files.length;
+    if (pending || send.disabled || empty) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (empty && !pending) {
+        showError("Write a message or attach an image.");
+        input.focus();
+      }
+    }
+  }, { capture: true, signal });
+  const lockDraft = (locked) => {
+    input.readOnly = locked;
+    files.inert = locked;
+    upload.parentElement.inert = locked;
+  };
+  document.addEventListener("datastar-fetch", ({ detail: { el, type, argsRaw } }) => {
+    if (el !== form) return;
+    if (type === "started") {
+      pending = true;
+      accepted = false;
+      error.hidden = true;
+      lockDraft(true);
+    } else if (type === "datastar-iris-accepted" && !accepted) {
+      accepted = true;
+      showAcceptedPrompt(form);
+      form.reset();
+      renderFiles();
+      lockDraft(false);
+    } else if (type === "error" || type === "retries-failed") {
+      showError(accepted ? "Reply interrupted. Check the conversation before retrying." : "Send failed" + (argsRaw?.status ? " (" + argsRaw.status + ")" : "") + ". Your draft is here. Try again.");
+    } else if (type === "finished") {
+      pending = false;
+      lockDraft(false);
+      if (!accepted && error.hidden) showError("Delivery unconfirmed. Check the conversation before retrying.");
+    }
+  }, { signal });
+  lockDraft(false);
+  renderFiles();
+}
 var IrisChatComposer = class extends HTMLElement {
   static observedAttributes = ["data-session-id"];
   #cleanup;
@@ -546,6 +694,7 @@ var IrisChatComposer = class extends HTMLElement {
         input.value = sessionStorage.getItem(key) || "";
       } catch (_) {
       }
+      attachSubmission(form, input, lifetime.signal);
       const cleanupAutocomplete = attachSkillAutocomplete(form);
       input.addEventListener("input", save, { signal: lifetime.signal });
       form.addEventListener("reset", () => queueMicrotask(save), { signal: lifetime.signal });
@@ -696,11 +845,11 @@ document.addEventListener("datastar-fetch", ({ detail }) => {
     if (type === "retrying" || type === "error") el.setConnection("retrying");
     if (type === "retries-failed") el.setConnection("failed");
     if (type === "datastar-patch-elements") el.setConnection("connected");
-  } else if (type === "retries-failed" && el?.isConnected) {
+  } else if (type === "retries-failed" && el?.isConnected && !el.closest("#chat-form, #cron-workspace, [data-route], #create-session-form")) {
     const notice = document.getElementById("connection-notice");
     if (notice) {
       notice.hidden = false;
-      notice.textContent = "Request failed. Please retry the action. Your draft is kept.";
+      notice.textContent = "Request failed. Please retry the action.";
     }
   }
 });

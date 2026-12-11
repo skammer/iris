@@ -1017,3 +1017,15 @@ iris-markdown { display: block; }
 .connection-status { display: flex; align-items: center; gap: 8px; padding: 6px 12px; color: var(--warning); }
 .connection-status[hidden], #connection-notice[hidden] { display: none; }
 #connection-notice { position: fixed; top: 8px; right: 8px; z-index: 100; max-width: 360px; padding: 12px; background: var(--surface-raised); color: var(--warning); }
+
+.new-session-project summary { cursor: pointer; font-size: 12px; padding: 9px 0; }
+.compact-form-row:has(.new-session-project[open]) { grid-template-columns: auto minmax(0, 1fr); align-items: start; }
+.new-session-project input { width: 100%; }
+.chat-files, .chat-error { grid-column: 1 / -1; font-size: 12px; }
+.chat-error { color: var(--warning); }
+.chat-files { display: flex; flex-wrap: wrap; gap: 4px; max-height: 100px; overflow-y: auto; }
+.chat-files:empty, .chat-error[hidden] { display: none; }
+.chat-files button { text-transform: none; overflow-wrap: anywhere; max-width: 100%; }
+.live-text { white-space: pre-wrap; }
+#connection-notice { max-width: calc(100vw - 16px); border: 1px solid var(--border-visible); border-radius: var(--radius-md); }
+[data-route][aria-busy=true] { cursor: progress; opacity: .7; }

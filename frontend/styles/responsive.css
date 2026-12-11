@@ -72,9 +72,6 @@
     display: flex;
   }
 
-  .compact-form-row {
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
 
   .compact-form-row button,
   #chat-form > button,
@@ -86,9 +83,6 @@
     padding: 8px;
   }
 
-  .session-link strong {
-    font-size: 11px;
-  }
 
   .session-meta {
     display: block;
@@ -99,7 +93,7 @@
   }
 
   #chat-form {
-    grid-template-columns: minmax(0, 1fr) auto auto; padding: 8px; gap: 6px;
+    grid-template-columns: auto auto minmax(0, 1fr); padding: 8px; gap: 6px;
   }
 
   #chat-form .chat-input {
@@ -133,8 +127,16 @@
   }
 
   .overview-action-tile {
-    min-height: 108px;
+    min-height: 90px;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 10px;
   }
+  .overview-action-tile__mark { display: none; }
+  .overview-action-tile__copy { padding-right: 0; }
+  .overview-action-tile__copy strong { padding-right: 12px; }
+  .overview-action-tile__arrow { top: 8px; right: 7px; }
+  .overview-action-grid .overview-action-tile:last-child { grid-column: 1 / -1; }
 
   .runtime-card__header {
     align-items: flex-start;
@@ -166,9 +168,12 @@
   .shell-header .status-bar { min-width: 0; }
   .shell-header .status-block { padding: 4px 6px; }
   .shell-header .status-block:nth-child(n+3) { display: none; }
-  .chat-sessions-toggle { display: block; text-align: left; text-transform: none; }
+  .chat-sessions-toggle { display: flex; align-items: center; justify-content: space-between; min-height: 38px; text-transform: none; font-size: 13px; }
+  .chat-sessions-toggle[aria-expanded=true] span:last-child { transform: rotate(180deg); }
   .chat-workspace #sessions-panel { display: none; }
-  .workspace-grid.chat-workspace--sessions-open { grid-template-rows: auto minmax(150px, 35%) minmax(0, 1fr); }
+  .chat-workspace--sessions-open #session-detail-panel { display: none; }
+  .session-kind-tab, .session-pagination button { min-height: 38px; min-width: 40px; }
+  .session-link strong { font-size: 13px; }
   .chat-workspace--sessions-open #sessions-panel { display: grid; }
   .session-sidebar-heading h2 { display: none; }
   .session-project-form input { padding: 6px; font-size: 11px; }
@@ -177,8 +182,22 @@
   .thread-stats { margin-inline: -10px; padding-inline: 10px; font-size: 10px; }
   #chat-form > button, #chat-form > .chat-file-input { width: auto; min-width: 60px; }
   .tool-row__id { display: none; }
-  .shell-nav.ui-card-tabs { overflow-x: auto; overflow-y: hidden; }
-  .shell-nav.ui-card-tabs .ui-card-tab-list { min-width: 490px; }
+  #chat-form > button[type=submit] { grid-column: 3; min-width: 0; background: var(--text-primary); color: var(--surface); }
+  #chat-form > button[type=submit]:disabled { opacity: .5; }
+  #chat-form > button, #chat-form > .chat-file-input { min-height: 42px; }
+  .shell-nav.ui-card-tabs .ui-card-tab-list { padding-inline: 5px; }
+  .shell-nav.ui-card-tabs .ui-card-tab-list { mask-image: linear-gradient(90deg, transparent, black 5px, black calc(100% - 5px), transparent); }
   .shell-nav.ui-card-tabs .ui-card-tab { min-width: 70px; }
   .shell-nav .ui-card-tab__label { font-size: 10px; max-width: none; }
+}
+
+@media (max-width: 480px) {
+  .shell-header .status-block:nth-child(n+2) { display: none; }
+  .memory-table tbody { display: grid; gap: 12px; }
+  .memory-table thead { display: none; }
+  .memory-table tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .memory-table td { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .memory-table td::before { content: attr(data-label); display: block; color: var(--text-secondary); font-size: 10px; text-transform: uppercase; }
+  .memory-table td:last-child { grid-column: 1 / -1; }
+  .memory-table td:last-child:empty { display: none; }
 }

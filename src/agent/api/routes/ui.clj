@@ -90,6 +90,7 @@
   [:map
    [:resync {:optional true} :string]
    [:snapshot_id {:optional true} :int]
+   [:stream_format {:optional true} :string]
    [:session_id schemas/NonBlankString]
    [:client_id {:optional true} :string]])
 

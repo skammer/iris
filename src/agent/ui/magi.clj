@@ -132,7 +132,7 @@
      {:id (str "magi-invocation-" id)
       "data-preserve-attr" "open"}
      [:summary.magi-invocation__summary
-      {"data-on:click" (str "@get('/ui/magi/" id "/detail')")}
+      {"data-on:click" (ui-render/detail-request (str "/ui/magi/" id "/detail"))}
       [:span.magi-log-id (str "#" (or id "-"))]
       [:span source]
       [:span (or tool-name "-")]
@@ -148,7 +148,7 @@
 (defn magi-detail-fragment [event]
   (ui-render/render
    (if event
-     [:div.magi-invocation__detail {:id (str "magi-detail-" (:id event))}
+     [:div.magi-invocation__detail {:id (str "magi-detail-" (:id event)) :data-loaded "true"}
       (magi-decision-card event)
       [:div.magi-readout.magi-readout--wide
        [:span "event"]

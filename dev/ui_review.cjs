@@ -19,6 +19,9 @@ const assert = require('node:assert/strict');
      labelBottom:selected.querySelector('.ui-card-tab__label').getBoundingClientRect().bottom,
      panelTop:document.querySelector('#workspace-content').getBoundingClientRect().top};
    });
+   assert.ok(await page.locator('#shell-nav [aria-selected=true]').evaluate(e=>{
+    const r=e.getBoundingClientRect();return r.left>=0 && r.right<=innerWidth;
+   }), 'active tab visible '+tab+' '+w);
    assert.ok(tabJoin.bottom>tabJoin.panelTop && tabJoin.labelBottom<tabJoin.panelTop,`tab joins panel without hiding label: ${tab} ${w}`);
    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`${tab} ${w}`);
    const offenders=await page.locator('.workspace-content .panel').evaluateAll(els=>els.filter(e=>e.clientWidth>0 && e.scrollWidth>e.clientWidth+1).map(e=>({html:e.outerHTML.slice(0,1800),children:[...e.querySelectorAll('*')].filter(c=>c.getBoundingClientRect().right>e.getBoundingClientRect().right).map(c=>({tag:c.tagName,cls:c.className,width:c.clientWidth})).slice(0,15)})));
@@ -30,9 +33,17 @@ const assert = require('node:assert/strict');
    if(tab==='chat') {
     const composer=await page.locator('#chat-form').boundingBox();
     assert.ok(composer.height>0 && composer.y+composer.height<=h,`composer ${w}`);
+    const details=[];
+    const countDetail=r=>{if(r.url().includes('/ui/chat/tool-detail?'))details.push(r.url())};
+    page.on('request',countDetail);
     const summary=page.locator('.tool-entry summary').first();
     await summary.click();
     await page.locator('.tool-entry[open] .tool-entry__section').first().waitFor();
+    await summary.click();
+    await summary.click();
+    await page.waitForTimeout(80);
+    page.off('request',countDetail);
+    assert.equal(details.length,1,'immutable tool result fetched once');
     if(w<=760) await page.locator('.chat-sessions-toggle').click();
     await page.getByRole('tab',{name:'Ephemeral 12'}).click();
     await page.waitForFunction(()=>document.querySelector('.session-kind-tab[aria-selected=\"true\"]')?.textContent.includes('Ephemeral'));

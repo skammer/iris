@@ -12,6 +12,7 @@
    [agent.runtime.user-answer :as user-answer]
    [agent.sessions.service :as session-service]
    [agent.ui :as ui]
+   [cheshire.core :as json]
    [clojure.core.async :as async]
    [clojure.string :as str]
    [agent.ui.render]
@@ -272,6 +273,26 @@
              (seq (sqlite/list-events store {:entity-type :session :entity-id session-id
                                              :after-id snapshot-id :limit 1}))))))
 
+(defn- send-ui-event! [ctx event payload]
+  ;; JSON preserves whitespace and embedded newlines across SSE framing.
+  (streaming/send-sse-text! ctx (str "event: datastar-iris-" event "\n"
+                                     "data: payload " (json/generate-string payload) "\n\n")))
+
+(defn- live-update! [ctx system session-id cursor]
+  ;; Observers can join mid-turn. Send a fresh prefix on the first update,
+  ;; on turn changes and after a gap, then only the new suffix.
+  (if-not cursor
+    (streaming/send-datastar-patch! ctx (ui/session-streaming-fragment system session-id))
+    (let [state (chat/streaming-state system session-id)
+          previous @cursor
+          fields [:content :thinking]
+          reset? (or (nil? previous)
+                     (some #(not (str/starts-with? (str (% state)) (str (% previous)))) fields))
+          suffix (fn [key] (subs (str (key state)) (if reset? 0 (count (key previous)))))]
+      (vreset! cursor state)
+      (send-ui-event! ctx "delta" {:reset (boolean reset?) :content (suffix :content)
+                                   :thinking (suffix :thinking)}))))
+
 (defn session-live-response
   [system request]
   (let [query (-> request :parameters :query)
@@ -295,8 +316,10 @@
                                                  :slow-client :drop-new})
              ch (:channel subscription)
              heartbeat-ms 5000
+             cursor (when (= "delta" (:stream_format query)) (volatile! nil))
              seen-drops (atom 0)
              refresh! (fn [transcript?]
+                        (when cursor (vreset! cursor nil))
                         (streaming/send-datastar-patch!
                          ctx (str (ui/session-title-fragments system session-id)
                                   (when (and transcript?
@@ -322,13 +345,15 @@
                (cond
                  (= source deadline)
                  (when (if (and pending (not= session-id (history-session system client-id)) (not (owns-chat-stream? system client-id session-id)))
-                         (streaming/send-datastar-patch!
-                          ctx (ui/session-streaming-fragment system session-id))
+                         (live-update! ctx system session-id cursor)
                          (streaming/send-sse-text! ctx ":\n\n"))
                    (recur nil))
 
                  value
                  (let [event (:payload (streaming/check-message! value resync!))]
+                   (when (and cursor (or (transcript-changed-event? event session-id)
+                                         (branch-changed-event? event session-id)))
+                     (vreset! cursor nil))
                    (cond
                      (branch-changed-event? event session-id)
                      (do
@@ -362,6 +387,7 @@
 (defn chat-action [system request]
   (let [body (h/read-form-body request)
         {:keys [session_id client_id prompt image wait_id wait_choice wait_answer]} body
+        incremental? (and (= "delta" (:stream_format body)) (not wait_id))
         content (when-not wait_id
                   (try
                   (chat-content prompt image)
@@ -401,6 +427,7 @@
                                                  :slow-client :drop-new})
              ch (:channel subscription)
              streaming-state (atom {})
+             first-delta? (volatile! true)
              lost-deltas? (atom false)
              push! (fn
                      ([]
@@ -421,7 +448,10 @@
                                                                   {:answer wait_answer :choice (some-> wait_choice parse-long)})
                                       {:messages [{:role "user" :content content}]
                                        :session-id session_id :submission-scope :web})]
-                           (chat/run! system (assoc turn :stream? true))))]
+                           (chat/run! system
+                                      (cond-> (assoc turn :stream? true)
+                                        incremental? (assoc :on-admitted!
+                                                            (fn [] (send-ui-event! ctx "accepted" {})))))))]
          (streaming/send-datastar-patch! ctx (ui/session-status-fragment system session_id))
          (loop [done? false
                 result-ch* result-ch
@@ -451,9 +481,20 @@
                        (message-stream-update-event? event session_id)
                        (let [{:keys [delta thinking-delta]} (:payload event)]
                          (reset! final-pushed? false)
-                         (if @lost-deltas?
-                           (when-not (= session_id (history-session system client_id))
-                             (streaming/send-datastar-patch! ctx (ui/session-streaming-fragment system session_id)))
+                         (cond
+                           (= session_id (history-session system client_id))
+                           (reset! lost-deltas? true)
+
+                           @lost-deltas?
+                           (streaming/send-datastar-patch! ctx (ui/session-streaming-fragment system session_id))
+
+                           incremental?
+                           (do
+                             (send-ui-event! ctx "delta" {:reset @first-delta?
+                                                          :content delta :thinking thinking-delta})
+                             (vreset! first-delta? false))
+
+                           :else
                            (push! (swap! streaming-state
                                        (fn [state]
                                          (cond-> state
@@ -463,6 +504,7 @@
                        (stream-ending-message-event? event session_id)
                        (do
                          (reset! streaming-state {})
+                         (vreset! first-delta? true)
                          (if (get-in event [:payload :final?])
                            (push-final!)
                            (when (= "assistant" (get-in event [:payload :role])) (push!))))
@@ -471,6 +513,10 @@
                        (streaming/send-datastar-patch!
                         ctx
                         (ui/session-title-fragments system session_id))
+
+                       ;; The sender already has its own prompt. Reconcile the
+                       ;; full page once at completion, or on structural changes.
+                       (and incremental? (= "agent-start" (:event-type event))) nil
 
                        (transcript-changed-event? event session_id)
                        (push!)

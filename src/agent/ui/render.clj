@@ -280,7 +280,7 @@
         result-data (when result-message (tool-result-data result-message))]
     [:div.tool-entry__detail
      (cond-> {:id (str detail-id "-detail")}
-       result-message (assoc "data-ignore-morph" true))
+       result-message (assoc "data-ignore-morph" true :data-loaded "true"))
      [:section.tool-entry__section
       [:h3 "Call"]
       [:pre.tool-detail__pre.code
@@ -302,6 +302,11 @@
                        :raw-content (:raw-content result-data)})]
         [:div.empty "No result yet."])]]))
 
+(defn detail-request [url]
+  ;; A summary click runs before the native details toggle. Immutable
+  ;; responses carry a marker on the patched sibling, never on a failed GET.
+  (str "!el.parentElement.open && !el.nextElementSibling.hasAttribute('data-loaded') && @get('" url "')"))
+
 (defn- tool-entry [system assistant-message tool-call result-message]
   (let [call-id (tool-call-id tool-call)
         name* (tool-call-name tool-call)
@@ -322,10 +327,10 @@
      {:id detail-id
       "data-preserve-attr" "open"}
      [:summary.tool-row.tool-entry__summary
-      {"data-on:click" (str "@get('/ui/chat/tool-detail?session_id="
-                            (url-encode (:session-id assistant-message))
-                            "&message_id=" (url-encode (:id assistant-message))
-                            "&tool_call_id=" (url-encode call-id) "')")}
+      {"data-on:click" (detail-request
+                         (str "/ui/chat/tool-detail?session_id=" (url-encode (:session-id assistant-message))
+                              "&message_id=" (url-encode (:id assistant-message))
+                              "&tool_call_id=" (url-encode call-id)))}
       [:span.tool-row__main
        (status-dot status)
        [:span.tool-row__name tool-name]
