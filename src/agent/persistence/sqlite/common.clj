@@ -105,6 +105,12 @@
                  (.setConnectionTimeout (long connection-timeout-ms))
                  (.setAutoCommit true)
                  (.setInitializationFailTimeout -1))]
+    ;; A private in-memory database exists on exactly one physical connection.
+    (when (= ":memory:" path)
+      (doto config
+        (.setMaximumPoolSize 1)
+        (.setMinimumIdle 1)
+        (.setMaxLifetime 0)))
     (HikariDataSource. config)))
 
 (declare close-connection! with-connection)

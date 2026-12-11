@@ -48,7 +48,7 @@
                :busy-timeout-ms (or busy-timeout-ms common/default-busy-timeout-ms)
                :datasource (common/create-datasource config)
                :tx-lock (Object.)
-               :evict-on-close? (true? (:evict-on-close? config))
+               :evict-on-close? (and (not= ":memory:" path) (true? (:evict-on-close? config)))
                :journal-mode (or (:journal-mode config) "WAL")}]
     (try
       (common/apply-journal-mode! store)
