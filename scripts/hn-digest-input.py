@@ -5,6 +5,9 @@ import ipaddress
 import json
 import re
 import socket
+import time
+from email.utils import parsedate_to_datetime
+from threading import Lock
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin, urlsplit
 
@@ -15,6 +18,26 @@ from lxml import html
 
 HN = "https://news.ycombinator.com/"
 MAX_PAGE_BYTES = 2_000_000
+
+
+class HTTPStatusError(ValueError):
+    def __init__(self, status, url, retry_after):
+        super().__init__(f"HTTP {status} fetching {url}" + (f" (Retry-After: {retry_after})" if retry_after else ""))
+        self.status = status
+        self.retry_after = retry_after
+
+
+_hn_lock = Lock()
+_next_hn_request = 0.0
+
+
+def pace_hn():
+    global _next_hn_request
+    with _hn_lock:
+        delay = _next_hn_request - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        _next_hn_request = time.monotonic() + 0.5
 
 
 def fetch(url):
@@ -37,6 +60,8 @@ def fetch(url):
         else:
             pool = urllib3.HTTPConnectionPool(address, port=port)
         try:
+            if parts.hostname == "news.ycombinator.com":
+                pace_hn()
             with pool.urlopen(
                 "GET",
                 parts.path + ("?" + parts.query if parts.query else "") or "/",
@@ -51,7 +76,7 @@ def fetch(url):
                     url = urljoin(url, location)
                     continue
                 if response.status != 200:
-                    raise ValueError(f"HTTP {response.status}")
+                    raise HTTPStatusError(response.status, url, response.headers.get("Retry-After"))
                 return response.read(MAX_PAGE_BYTES), url
         finally:
             pool.close()
@@ -74,12 +99,38 @@ def count(text):
     return int(match[0]) if match else 0
 
 
+def retry_delay(header, backoff):
+    if header:
+        try:
+            if re.fullmatch(r"[0-9]+", header.strip()):
+                return max(backoff, int(header))
+            return max(backoff, parsedate_to_datetime(header).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return backoff
+
+
+def listing(url, deadline):
+    for attempt in range(3):
+        try:
+            return fetch(url)
+        except HTTPStatusError as error:
+            if attempt == 2 or error.status not in {429, 500, 502, 503, 504}:
+                raise
+            delay = retry_delay(error.retry_after, 2 ** (attempt + 1))
+            if delay > deadline - time.monotonic():
+                raise
+            time.sleep(delay)
+
+
 def stories():
-    page, _ = fetch(HN)
+    # Share a retry window across both mandatory pages within the cron shell timeout.
+    deadline = time.monotonic() + 12
+    page, _ = listing(HN, deadline)
     rows = parse(page).xpath("//tr[@class='athing submission']")
     if not rows:
         raise ValueError("HN front page contains no story rows")
-    best_page, _ = fetch(urljoin(HN, "best"))
+    best_page, _ = listing(urljoin(HN, "best"), deadline)
     best_ids = set(parse(best_page).xpath("//tr[@class='athing submission']/@id"))
     if not best_ids:
         raise ValueError("HN Best contains no story rows")
