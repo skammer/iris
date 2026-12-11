@@ -281,3 +281,31 @@
                :summarizer-fn (fn [_] (reset! cancelled? true) "Ignore this late summary")})]
     (is (nil? (:compaction pack)))
     (is (= (llm-messages/messages->internal original) (:messages pack)))))
+
+(deftest measure-once-per-unchanged-context
+  (let [calls (atom 0)
+        ctx {:messages [{:role "user" :content "hello"}]
+             :project-for-budget (fn [ms] (swap! calls inc) ms)}
+        packed (context-pack/pack-context ctx)]
+    (is (= 1 @calls))
+    (is (= (:tokens-before packed) (:tokens-after packed)))
+    (is (= (:tokens-after packed)
+           (reduce + (map #(get-in packed [:budgets % :used])
+                          [:system :recent-conversation :tool-schema :output-reserve]))))))
+
+(deftest dropped-memory-uses-projected-cost-and-remeasures-remainder
+  (let [calls (atom 0)
+        packed (context-pack/pack-context
+                {:messages [{:role "user" :content "short"
+                             :metadata {:prompt-section {:source :memory}}}
+                            {:role "user" :content "keep"}]
+                 :project-for-budget
+                 (fn [ms]
+                   (swap! calls inc)
+                   (mapv #(if (:metadata %) (assoc-in % [:content 0 :text] (big "a" 2000)) %) ms))
+                 :config {:budgets {:memory 100}}})]
+    (is (= 2 @calls))
+    (is (= ["keep"] (mapv text (:messages packed))))
+    (is (= 0 (get-in packed [:budgets :memory :used])))
+    (is (= (- (:tokens-before packed) (:tokens-after packed))
+           (get-in packed [:decisions 0 :tokens])))))
