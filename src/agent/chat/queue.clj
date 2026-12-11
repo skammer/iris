@@ -120,6 +120,7 @@
                         (vreset! activated? true)
                         {:result (turn/run-turn! system
                                                  (cond-> (assoc opts :request-id request-id
+                                                                     ::turn/queued-at-ns (:queued-at-ns item)
                                                                      :cancellation-token cancelled?)
                                                    attempt-id (assoc-in [:context :request-attempt-id] attempt-id)
                                                    attempt-id (assoc :take-steering! #(take-steering! system (:session-id opts) request-id))
@@ -278,6 +279,7 @@
                 (existing-outcome service request)
                 (run-admitted! system
                                (cond-> {:opts opts :request-id request-id :result (promise) :steering-scope scope
+                                        :queued-at-ns (System/nanoTime)
                                         :cancelled? (let [token (:cancellation-token opts)]
                                                       (if (instance? clojure.lang.IAtom token) token (atom false)))}
                                  durable? (assoc :activate! #(requests/activate! store owner session-id request-id)
