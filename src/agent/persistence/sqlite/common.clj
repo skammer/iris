@@ -214,15 +214,13 @@
     (.setObject stmt (inc idx) value))
   stmt)
 
-(defn- read-row [^ResultSet rs]
-  (let [metadata (.getMetaData rs)
-        column-count (.getColumnCount metadata)]
-    (reduce (fn [acc idx]
-              (assoc acc
-                     (keyword (.getColumnLabel metadata idx))
-                     (.getObject rs idx)))
-            {}
-            (range 1 (inc column-count)))))
+(defn- column-keys [^ResultSet rs]
+  (let [metadata (.getMetaData rs)]
+    (mapv #(keyword (.getColumnLabel metadata %)) (range 1 (inc (.getColumnCount metadata))))))
+
+(defn- read-row [^ResultSet rs columns]
+  (reduce-kv (fn [row i column] (assoc row column (.getObject rs (int (inc i)))))
+             {} columns))
 
 (defn execute! [^Connection conn [sql & params]]
   (with-open [stmt (.prepareStatement conn sql)]
@@ -235,17 +233,18 @@
     (bind-params! stmt params)
     (with-open [rs (.executeQuery stmt)]
       (when (.next rs)
-        (row-fn (read-row rs))))))
+        (row-fn (read-row rs (column-keys rs)))))))
 
 (defn select-many
   [^Connection conn [sql & params] row-fn]
   (with-open [stmt (.prepareStatement conn sql)]
     (bind-params! stmt params)
     (with-open [rs (.executeQuery stmt)]
-      (loop [acc []]
-        (if (.next rs)
-          (recur (conj acc (row-fn (read-row rs))))
-          acc)))))
+      (let [columns (column-keys rs)]
+        (loop [acc []]
+          (if (.next rs)
+            (recur (conj acc (row-fn (read-row rs columns))))
+            acc))))))
 
 (defn select-value [^Connection conn [sql & params]]
   (with-open [stmt (.prepareStatement conn sql)]

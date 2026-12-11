@@ -556,3 +556,23 @@
                         task)))]
         (is (= session (deref reader 2000 nil))))
       (finally (sqlite/close-store! store)))))
+
+(deftest bounded-transcript-and-idle-reads-preserve-display-order
+  (let [store (sqlite/create-store {:path ":memory:"})
+        sid (:id (sqlite/create-session! store "timeline"))]
+    (try
+      (sqlite/append-message! store sid "user" "old")
+      (let [queued (sqlite/append-message! store sid "user" "queued"
+                                           {:metadata {:activated-at "2100-01-01T00:00:00Z"}})
+            answer (sqlite/append-message! store sid "assistant" "answer"
+                                           {:content-blocks [{:type :text :text "answer"}]})]
+        (sqlite/append-message! store sid "tool" "tool")
+        (sqlite/append-message! store (:id (sqlite/create-session! store "other")) "user" "other")
+        (is (= ["tool" "queued"] (mapv :content (sqlite/recent-transcript store sid {:limit 2}))))
+        (is (= ["answer" "queued"]
+               (mapv :content (sqlite/recent-transcript store sid {:limit 2 :dialogue-only? true}))))
+        (let [page (sqlite/list-messages-after store sid {:after-id (:id queued) :through-id (:id answer)})]
+          (is (= ["answer"] (mapv :content page)))
+          (is (= "answer" (get-in page [0 :content-blocks 0 :text]))))
+        (is (empty? (sqlite/list-messages-after store sid {:after-id 100000}))))
+      (finally (sqlite/close-store! store)))))

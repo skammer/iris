@@ -300,15 +300,15 @@
                       #(str " [truncated " % " chars]"))))
 
 (defn- session-transcript [memory-service session-id limit]
-  (let [messages (sqlite/list-messages (:store memory-service) session-id)
-        selected (take-last (extraction-limit limit) messages)
+  (let [store (:store memory-service)
+        selected (sqlite/recent-transcript store session-id {:limit (extraction-limit limit)})
         transcript (-> (str/join "\n\n" (map message-transcript-line selected))
                        (util/truncate policy/session-extract-transcript-chars
                                       #(str "\n\n[transcript truncated " % " chars]")))]
     {:session-id session-id
-     :total-message-count (count messages)
+     :total-message-count (sqlite/count-messages store session-id)
      :included-message-count (count selected)
-     :messages (vec selected)
+     :messages selected
      :transcript transcript}))
 
 (defn extract-session-and-save-notes!

@@ -151,3 +151,11 @@
     (is (< (count (:results parsed)) 1000))
     (is (<= (count json-text) chat-memory/memory-max-chars))
     (is (nil? (:preview parsed)))))
+
+(deftest oversized-query-cannot-overflow-recall-json
+  (doseq [query [(apply str (repeat 8000 "a")) (apply str (repeat 4000 "\""))]]
+    (let [content (:content (chat-memory/memory-message {:query query :results [{:text "relevant"}]}))
+          text (subs content (count "Relevant memory JSON: "))
+          parsed (json/parse-string text true)]
+      (is (<= (count text) chat-memory/memory-max-chars))
+      (is (= {:truncated true :results [{:text "relevant"}]} parsed)))))

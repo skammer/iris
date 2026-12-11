@@ -126,6 +126,9 @@
 (defn count-messages [store session-id]
   (sessions/count-messages store session-id))
 
+(defn recent-transcript [store session-id opts]
+  (sessions/recent-transcript store session-id opts))
+
 (defn list-recent-messages [store session-id limit]
   (sessions/list-recent-messages store session-id limit))
 
