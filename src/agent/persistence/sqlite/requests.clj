@@ -5,6 +5,7 @@
             [agent.persistence.sqlite.sessions.messages :as messages]
             [agent.persistence.sqlite.sessions.queries :as queries]
             [agent.security :as security]
+            [agent.util :as util]
             [hugsql.core :as hugsql])
   (:import (java.lang ProcessHandle)))
 
@@ -162,7 +163,7 @@
           (let [child (get-request* conn request-id)
                 metadata (-> (:metadata queued-message)
                              (dissoc :queued)
-                             (assoc :activated-at (common/now-str) :steered-into active-id))
+                             (assoc :activated-at (util/message-time) :steered-into active-id))
                 result {:request-id request-id :content "Steering added to the active request."
                         :stop-reason :steered :steered-into active-id}]
             (when-not (and (= :admitted (:phase child)) (= session-id (:session-id child)) (= owner-id (:owner-id child)))

@@ -5,6 +5,7 @@
    [agent.persistence.sqlite.migrations :as migrations]
    [agent.persistence.sqlite :as sqlite]
    [agent.persistence.sqlite.requests :as requests]
+   [agent.util :as util]
    [clojure.java.io :as io]
    [clojure.test :refer [deftest is]])
   (:import
@@ -471,9 +472,9 @@
         chat-session (sqlite/create-session! store "chat-title")
         cron-session (sqlite/create-session! store "cron-title" {:kind :cron})]
     (try
-      (let [first-message (with-redefs [sqlite-common/now-str (constantly "2026-09-06T00:00:01Z")]
+      (let [first-message (with-redefs [util/now-instant (constantly (java.time.Instant/parse "2026-09-06T00:00:01Z"))]
                             (sqlite/append-message! store (:id chat-session) "user" "first full message"))
-            second-message (with-redefs [sqlite-common/now-str (constantly "2026-09-06T00:00:02Z")]
+            second-message (with-redefs [util/now-instant (constantly (java.time.Instant/parse "2026-09-06T00:00:02Z"))]
                              (sqlite/append-message! store (:id cron-session) "assistant" "second full message"))
             tool-message (sqlite/append-message! store (:id chat-session) "tool" "private tool payload")
             rows (sqlite/search-messages store ""
@@ -575,4 +576,18 @@
           (is (= ["answer"] (mapv :content page)))
           (is (= "answer" (get-in page [0 :content-blocks 0 :text]))))
         (is (empty? (sqlite/list-messages-after store sid {:after-id 100000}))))
+      (finally (sqlite/close-store! store)))))
+
+(deftest transcript-order-with-mixed-fractional-precision
+  (let [store (sqlite/create-store {:path ":memory:"})
+        sid (:id (sqlite/create-session! store "precision"))]
+    (try
+      (doseq [[stamp text] [["2026-12-12T01:02:03Z" "first"]
+                            ["2026-12-12T01:02:03.123Z" "second"]
+                            ["2026-12-12T01:02:03.123001Z" "third"]
+                            ["2026-12-12T01:02:03.123001010Z" "fourth"]]]
+        (with-redefs [util/now-instant (constantly (java.time.Instant/parse stamp))]
+          (sqlite/append-message! store sid "assistant" text)))
+      (is (= ["third" "fourth"]
+             (mapv :content (sqlite/recent-transcript store sid {:limit 2}))))
       (finally (sqlite/close-store! store)))))
