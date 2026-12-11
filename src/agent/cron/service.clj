@@ -174,23 +174,15 @@
 
 (defn- snapshot [service job]
   (let [model (resolve-model service job)
-        collectors (get-in service [:config :hn-digests])
-        collector? (contains? collectors (:id job))
-        fixed-jobs (get-in service [:config :fixed-jobs])
-        fixed? (contains? fixed-jobs (:id job))
-        profile (if (or collector? fixed?)
-                  {:permissions [] :allowed-tools []}
-                  (resolve-profile service job))
+        profile (resolve-profile service job)
         notification (:notification job)
         allowed (cond-> (:allowed-tools profile)
-                  (and (not (or collector? fixed?)) (= :agent (some-> notification :policy keyword))) (conj :cron_notify))]
-    (cond-> (merge {:job-id (:id job) :job-revision (:revision job) :name (:name job)
+                  (= :agent (some-> notification :policy keyword)) (conj :cron_notify))]
+    (merge {:job-id (:id job) :job-revision (:revision job) :name (:name job)
                     :prompt (:prompt job) :schedule (:schedule job) :timezone (:timezone job)
                     :notification notification}
                    model profile {:allowed-tools allowed
-                                  :policy-hash (format "%08x" (hash profile))})
-      collector? (assoc :hn-collector (get collectors (:id job)))
-      fixed? (assoc :fixed-job (get fixed-jobs (:id job))))))
+                                  :policy-hash (format "%08x" (hash profile))})))
 
 (declare submit-run!)
 

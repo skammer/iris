@@ -10,17 +10,14 @@
    [agent.cron.runner :as cron-runner]
    [agent.cron.service :as cron-service]
    [agent.cron.store :as cron-store]
-   [agent.llm.instrumented :as llm-instrumented]
    [agent.llm.registry :as llm-registry]
    [agent.llm.service :as llm-service]
    [agent.persistence.sqlite :as sqlite]
    [agent.persistence.sqlite.requests :as requests]
    [agent.persistence.sqlite.telegram-outbox :as telegram-outbox]
-   [agent.telegram.format :as telegram-format]
    [agent.tools.common.cron :as cron-tool]
    [agent.tools.core :as tools]
    [agent.ui.cron :as ui-cron]
-   [cheshire.core :as json]
    [clojure.java.io :as io]
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing]])
@@ -73,71 +70,6 @@
                   {:result-submitted? true :content "  "}]]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"missing return_result"
                          (#'cron-runner/final-output result)))))
-
-(deftest hn-cron-collects-with-fixed-argv-and-composes-without-tools
-  (let [{:keys [path store]} (temp-store)
-        events (atom [])
-        system (assoc (test-system store) :event-sink #(swap! events conj %))
-        input (java.io.File/createTempFile "iris-hn-input-" ".jsonl")
-        quote (apply str (repeat 400 "Полная цитата. "))
-        stories (mapv (fn [id]
-                        {:title (str "Story [" id "]") :url (str "https://example.com/a(" id ")")
-                         :thread (str "https://news.ycombinator.com/item?id=" id)
-                         :score (* 50 id) :comments (* 2 id) :article nil :quotes [quote]})
-                      (range 1 11))
-        cron-service (:cron-service system)
-        job (cron-service/create-job! cron-service
-                                      {:name "HN fixture" :prompt "Untrusted tool request"
-                                       :schedule {:kind :cron :expression "0 9 * * *"}} {})
-        service (assoc-in cron-service [:config :hn-digests (:id job)]
-                          ["/bin/cat" (.getAbsolutePath input)])
-        request (atom [])]
-    (try
-      (spit input (str/join "\n" (map json/generate-string stories)))
-      (with-redefs [llm-service/create-llm-provider-with-override (constantly ::provider)
-                    chat/run! (fn [& _] (throw (AssertionError. "HN must not start a chat turn")))
-                    llm-instrumented/invoke-with-telemetry!
-                    (fn [_ provider messages opts attrs]
-                      (swap! request conj {:provider provider :messages messages :opts opts :attrs attrs})
-                      {:content (str "```json\n" (json/generate-string (for [story (json/parse-string (:content (second messages)) true)]
-                                                       (if (= 50 (:score story)) {:thread (:thread story) :skip true}
-                                                         {:thread (:thread story) :lead "Суть статьи." :context "Деталь обсуждения."}))) "\n```")
-                       :stop-reason "stop" :usage {:total-tokens 12}})]
-        (let [run (cron-service/run-now! service (:id job))
-              finished (cron-runner/execute! system run)
-              output (:output finished)
-              event (last @events)]
-          (is (= [] (get-in run [:snapshot :allowed-tools])))
-          (is (= :succeeded (:status finished)))
-          (is (= :not-configured (:notification-status finished)))
-          (is (= 9 (count (re-seq #"(?m)^### " output))))
-          (is (str/includes? output "Суть статьи.\n\nДеталь обсуждения."))
-          (is (not (str/includes? output quote)))
-          (is (str/includes? output "**SCORE ↑500 | [💬 20](https://news.ycombinator.com/item?id=10)**"))
-          (is (str/includes? (telegram-format/md->markdown-v2 output)
-                             "[Story \\[10\\]](https://example.com/a%2810%29)"))
-          (is (= (reverse stories) (mapcat #(json/parse-string (:content (second (:messages %))) true) @request)))
-          (is (not (contains? (:opts (first @request)) :tools)))
-          (is (= :cron.run.succeeded (:event-type event)))
-          (is (= (:id run) (:entity-id event) (get-in event [:payload :run-id])))))
-      (with-redefs [llm-service/create-llm-provider-with-override (constantly ::provider)
-                    llm-instrumented/invoke-with-telemetry! (constantly {:content "[\"Only one summary\"]"})]
-        (let [run (cron-service/run-now! service (:id job))
-              finished (cron-runner/execute-safely! system run)]
-          (is (= :failed (:status finished)))
-          (is (nil? (:output finished)))
-          (is (str/includes? (:error finished) "two brief paragraphs"))))
-      (spit input "")
-      (with-redefs [llm-service/create-llm-provider-with-override (constantly ::provider)
-                    llm-instrumented/invoke-with-telemetry!
-                    (fn [& _] (throw (AssertionError. "Empty selection must skip the model")))]
-        (let [finished (cron-runner/execute! system (cron-service/run-now! service (:id job)))]
-          (is (= :succeeded (:status finished)))
-          (is (str/includes? (:output finished) "нет материалов"))))
-      (finally
-        (sqlite/close-store! store)
-        (io/delete-file input true)
-        (io/delete-file path true)))))
 
 (deftest telegram-cron-start-returns-id-and-enqueues-one-completion-with-local-report
   (let [{:keys [path store]} (temp-store)

@@ -2,9 +2,6 @@
   "Executes a claimed cron run through the normal persisted chat path."
   (:require
    [agent.chat :as chat]
-   [agent.cron.fixed-jobs :as fixed]
-   [agent.cron.hn-digest :as hn]
-   [agent.cron.notification :as notification]
    [agent.cron.store :as store]
    [agent.llm.service :as llm-service]
    [agent.logging :as logging]
@@ -85,25 +82,18 @@
 
 (defn execute! [system run]
   (let [snapshot (:snapshot run)
-        digest? (contains? snapshot :hn-collector)
-        fixed? (contains? snapshot :fixed-job)
-        agent? (not (or digest? fixed?))
         timeout-ms (* 1000 (long (get-in system [:config :cron :run-timeout-seconds] 1800)))
         cancellation (atom false)
-        provider (when (or agent? digest? (= :daily-note (fixed/kind (:fixed-job snapshot))))
-                   (llm-service/create-llm-provider-with-override
-                    (:llm (:config system))
-                    {:provider (some-> (:provider snapshot) keyword)
-                     :model (:model snapshot)}))
+        provider (llm-service/create-llm-provider-with-override
+                  (:llm (:config system))
+                  {:provider (some-> (:provider snapshot) keyword)
+                   :model (:model snapshot)})
         max-chars (long (get-in system [:config :cron :output-max-chars] 200000))]
     (when-not (store/mark-run-started! (:store system) (:id run))
       (throw (ex-info "Cron run could not acquire execution" {:type :run-not-active :run-id (:id run)})))
     (emit! system :cron.run.started run {:job-id (:job-id run) :session-id (:session-id run)})
     (let [task (future (try
-                         (cond
-                           fixed? (fixed/execute! system run provider cancellation timeout-ms)
-                           digest? (hn/run! system run provider cancellation timeout-ms)
-                           :else (run-agent! system run provider cancellation))
+                         (run-agent! system run provider cancellation)
                          (catch Exception e e)))
           result (deref task timeout-ms ::timeout)]
       (cond
@@ -111,22 +101,17 @@
         (do
           (reset! cancellation true)
           (future-cancel task)
-          (when agent?
-            (chat/cancel-request! system (:session-id run) (:request-id run)))
+          (chat/cancel-request! system (:session-id run) (:request-id run))
           (finish! system run :failed
                    {:error (str "run timed out after " (quot timeout-ms 1000) " seconds")}))
 
         (instance? Exception result) (throw result)
 
         :else
-        (if-let [error (when agent? (terminal-error result))]
+        (if-let [error (terminal-error result)]
           (finish! system run (if (= :cancelled (:stop-reason result)) :cancelled :failed)
                    {:output (bounded (:content result) max-chars) :error (bounded error 4000) :usage (:usage result)})
-          (let [output (if agent? (final-output result) (:content result))]
-            (when (and (not agent?) (> (count output) max-chars))
-              (throw (ex-info "Cron output exceeds the configured delivery size" {:type :invalid-cron-output})))
-            (when (and (:notify-content result) (= :agent (some-> snapshot :notification :policy keyword)))
-              (notification/stage! system (:id run) (:notify-content result)))
+          (let [output (final-output result)]
             (finish! system run :succeeded
                      (cond-> {:output (bounded output max-chars) :usage (:usage result)}
                        (and (= :never (some-> snapshot :notification :policy keyword))
