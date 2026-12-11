@@ -1,0 +1,27 @@
+#!/usr/bin/python3
+"""Execute the host-configured vault sync or inspect its pending changes."""
+import json
+import os
+from pathlib import Path
+import sys
+
+
+def command(args, preview):
+    if not isinstance(args, list) or not args or not all(isinstance(s, str) and s for s in args):
+        raise ValueError("Expected a nonempty sync argv")
+    if not Path(args[0]).is_absolute():
+        raise ValueError("Sync executable must be an absolute path")
+    if not preview:
+        return args
+    if args[0] == "/usr/bin/rsync":
+        return [args[0], "--dry-run", *args[1:]]
+    if len(args) == 3 and args[0] == "/usr/bin/bash" and Path(args[1]).name == "vault-sync.sh":
+        return ["/usr/bin/git", "-C", args[2], "status", "--short", "--branch"]
+    raise ValueError("Preview unavailable for configured sync command")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] not in ([], ["--preview"]):
+        sys.exit("usage: sync-daily [--preview]")
+    args = command(json.loads(Path(__file__).with_name("sync.json").read_text()), bool(sys.argv[1:]))
+    os.execv(args[0], args)

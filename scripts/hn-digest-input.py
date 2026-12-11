@@ -1,5 +1,6 @@
 """Collect the highest-scoring front-page stories and editorial source material."""
 
+import argparse
 import ipaddress
 import json
 import re
@@ -128,17 +129,31 @@ def quotes(url):
     return selected
 
 
+def editorial_input(index, item):
+    def url(text):
+        return text.replace("(", "%28").replace(")", "%29")
+    title = re.sub(r"([\\\[\]])", r"\\\1", item["title"])
+    heading = f"### {index}. 🔧 [{title}]({url(item['url'])})"
+    score = f"**SCORE ↑{item['score']} | [💬 {item['comments']}]({url(item['thread'])})**"
+    return {"heading": heading, "rating": score, "article": excerpt(item["article"] or "", 2200),
+            "discussion": [excerpt(comment, 500) for comment in item["quotes"]]}
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--edition", action="store_true", help="Include ready-to-copy headings and compact editorial evidence")
+    args = parser.parse_args()
     items = sorted(stories(), key=lambda s: s["score"], reverse=True)
     with ThreadPoolExecutor(max_workers=10) as pool:
         pending = [
             (pool.submit(article, item["url"]), pool.submit(quotes, item["thread"]))
             for item in items
         ]
-        for item, (article_task, quotes_task) in zip(items, pending):
+        for index, (item, (article_task, quotes_task)) in enumerate(zip(items, pending), 1):
             item["article"] = article_task.result()
             item["quotes"] = quotes_task.result()
-            print(json.dumps(item, ensure_ascii=False), flush=True)
+            record = editorial_input(index, item) if args.edition else item
+            print(json.dumps(record, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":
