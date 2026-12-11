@@ -578,19 +578,32 @@ function showAcceptedPrompt(form) {
   stream.querySelector(":scope > .empty")?.remove();
   target.before(message);
 }
+var submittingSession = /* @__PURE__ */ new WeakMap();
 document.addEventListener("datastar-fetch", (event) => {
   const { type, el, argsRaw } = event.detail;
   if (!el?.matches?.("agent-chat-panel, #chat-form")) return;
-  if (!el.isConnected) {
-    if (type === "datastar-patch-elements") event.stopImmediatePropagation();
+  const panel = el.closest("agent-chat-panel");
+  if (type === "started" && el.id === "chat-form") {
+    submittingSession.set(el, el.elements.session_id.value);
+  }
+  if (type === "finished") {
+    submittingSession.delete(el);
     return;
   }
-  if (type === "datastar-iris-delta") appendDelta(el.closest("agent-chat-panel"), JSON.parse(argsRaw.payload));
+  if (!el.isConnected || !panel || submittingSession.has(el) && submittingSession.get(el) !== panel.dataset.sessionId) {
+    event.stopImmediatePropagation();
+    return;
+  }
+  if (type === "datastar-iris-delta") appendDelta(panel, JSON.parse(argsRaw.payload));
 }, true);
 
 // frontend/js/composer.js
+var uploadSession = /* @__PURE__ */ new WeakMap();
 function attachSubmission(form, input, signal) {
   const upload = form.elements.image;
+  const sessionId = form.elements.session_id.value;
+  if (uploadSession.has(upload) && uploadSession.get(upload) !== sessionId) upload.value = "";
+  uploadSession.set(upload, sessionId);
   const files = form.querySelector(".chat-files");
   const error = form.querySelector(".chat-error");
   const send = form.querySelector("button[type=submit]");
@@ -635,7 +648,7 @@ function attachSubmission(form, input, signal) {
     upload.parentElement.inert = locked;
   };
   document.addEventListener("datastar-fetch", ({ detail: { el, type, argsRaw } }) => {
-    if (el !== form) return;
+    if (el !== form || type !== "started" && !pending) return;
     if (type === "started") {
       pending = true;
       accepted = false;
@@ -693,14 +706,16 @@ var IrisChatComposer = class extends HTMLElement {
       try {
         input.value = sessionStorage.getItem(key) || "";
       } catch (_) {
+        input.value = "";
       }
       attachSubmission(form, input, lifetime.signal);
       const cleanupAutocomplete = attachSkillAutocomplete(form);
       input.addEventListener("input", save, { signal: lifetime.signal });
-      form.addEventListener("reset", () => queueMicrotask(save), { signal: lifetime.signal });
+      form.addEventListener("reset", () => queueMicrotask(() => {
+        if (!lifetime.signal.aborted) save();
+      }), { signal: lifetime.signal });
       window.addEventListener("pagehide", save, { signal: lifetime.signal });
       this.#cleanup = () => {
-        save();
         lifetime.abort();
         cleanupAutocomplete();
       };

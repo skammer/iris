@@ -38,13 +38,24 @@ export function showAcceptedPrompt(form) {
   target.before(message);
 }
 
+// A route patch can reuse the same form node for a different conversation.
+// The submit indicator allows only one active request per form.
+const submittingSession = new WeakMap();
 document.addEventListener("datastar-fetch", event => {
   const { type, el, argsRaw } = event.detail;
   if (!el?.matches?.("agent-chat-panel, #chat-form")) return;
-  if (!el.isConnected) {
-    // A previous session may finish after a new transcript is mounted.
-    if (type === "datastar-patch-elements") event.stopImmediatePropagation();
+  const panel = el.closest("agent-chat-panel");
+  if (type === "started" && el.id === "chat-form") {
+    submittingSession.set(el, el.elements.session_id.value);
+  }
+  if (type === "finished") {
+    submittingSession.delete(el);
+    return; // Let Datastar release its submit indicator.
+  }
+  if (!el.isConnected || !panel ||
+      (submittingSession.has(el) && submittingSession.get(el) !== panel.dataset.sessionId)) {
+    event.stopImmediatePropagation();
     return;
   }
-  if (type === "datastar-iris-delta") appendDelta(el.closest("agent-chat-panel"), JSON.parse(argsRaw.payload));
+  if (type === "datastar-iris-delta") appendDelta(panel, JSON.parse(argsRaw.payload));
 }, true);
