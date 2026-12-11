@@ -50,11 +50,18 @@
 (defn- tools-tokens [tools]
   (tokens/estimate (or tools [])))
 
-(defn- total-context-tokens [{:keys [messages system-prompt tools reserve-output-tokens]}]
-  (+ (tokens/estimate system-prompt)
-     (tools-tokens tools)
-     (long (or reserve-output-tokens 0))
-     (messages-tokens messages)))
+(defn- measure-context [project fixed-tokens messages]
+  (let [projected (project messages)
+        costs (mapv message-tokens projected)]
+    {:messages messages :projected projected :costs costs
+     :total (reduce + fixed-tokens costs)}))
+
+(defn- apply-stage
+  "Reuse the measurement until a stage changes the immutable message vector."
+  [state measure stage & args]
+  (let [{:keys [messages decisions] :as result} (apply stage (:messages state) args)]
+    (cond-> (merge state result {:decisions (into (:decisions state) decisions)})
+      (not (identical? messages (:messages state))) (merge (measure messages)))))
 
 (defn- threshold-tokens [limit threshold]
   (let [threshold* (or threshold 1.0)]
@@ -109,10 +116,6 @@
     (cond-> (into leading recent-loop)
       latest-user (conj latest-user))))
 
-(defn- tool-budget-protected-indices [messages]
-  (into (protected-indices messages)
-        (active-turn-indices messages)))
-
 (defn- memory-message? [message]
   (or (= :memory (get-in message [:metadata :prompt-section :source]))
       (and (= "system" (role message))
@@ -134,30 +137,31 @@
 (defn- tool-result-token-count [messages]
   (messages-tokens (filter tool-result-message? messages)))
 
-(defn- budget-report [cfg messages system-prompt tools]
+(defn- budget-report [cfg {:keys [projected costs]} system-cost tool-cost]
   (let [budgets (:budgets cfg)
-        active (active-turn-indices messages)
+        active-start (or (latest-user-index projected) (count projected))
         file-block? #(contains? #{:file :image :audio :video} (:type %))
         file-tokens (transduce (comp (mapcat :content) (filter file-block?) (map block-tokens))
-                               + 0 messages)
-        used (reduce (fn [acc message]
-                       (let [n (message-tokens message)
-                             category (if (= "system" (role message))
-                                        :system :recent-conversation)]
-                         (cond-> (update acc category + n)
-                           (memory-message? message) (update :memory + n))))
-                     {:system (tokens/estimate system-prompt)
-                      :recent-conversation 0 :memory 0}
-                     messages)]
+                               + 0 projected)
+        used (reduce-kv (fn [acc i message]
+                          (let [n (nth costs i)
+                                category (if (= "system" (role message))
+                                           :system :recent-conversation)]
+                            (cond-> (update acc category + n)
+                              (memory-message? message) (update :memory + n)
+                              (and (>= i active-start) (tool-result-message? message))
+                              (update :pending + n))))
+                        {:system system-cost :recent-conversation 0 :memory 0 :pending 0}
+                        projected)]
     {:system {:used (:system used)
               :limit (:system budgets)}
      :memory {:used (:memory used)
               :limit (:memory budgets)}
      :recent-conversation {:used (:recent-conversation used)
                            :limit (:recent-conversation budgets)}
-     :tool-schema {:used (tools-tokens tools)
+     :tool-schema {:used tool-cost
                    :limit (:tool-schema budgets)}
-     :pending-tool-result {:used (tool-result-token-count (map #(nth messages %) active))
+     :pending-tool-result {:used (:pending used)
                            :limit (:pending-tool-result budgets)}
      :referenced-file {:used file-tokens
                        :limit (:referenced-file budgets)}
@@ -317,6 +321,26 @@
           {:messages messages :decisions decisions}))
       {:messages messages :decisions decisions})))
 
+(defn- shrink-tools [state measure cfg warning? destructive-at]
+  (let [custom-budget? (not= (get-in cfg [:budgets :pending-tool-result])
+                             (get-in default-config [:budgets :pending-tool-result]))
+        destructive? (>= (:total state) destructive-at)]
+    (if (or warning? custom-budget? destructive?)
+      (let [protected (protected-indices (:messages state))
+            active (active-turn-indices (:messages state))
+            keep-tools (into protected active)
+            budgeted (cond-> state
+                       warning? (apply-stage measure truncate-old-tool-results keep-tools cfg)
+                       (or warning? custom-budget?) (apply-stage measure compact-excess-tool-results keep-tools cfg))
+            over? #(and destructive? (> (:total %) destructive-at))
+            truncated (if (over? budgeted)
+                        (apply-stage budgeted measure truncate-active-tool-results active protected cfg)
+                        budgeted)]
+        (if (over? truncated)
+          (apply-stage truncated measure compact-old-tool-results keep-tools)
+          truncated))
+      state)))
+
 (defn pack-context
   "Return a ContextPack map. Input keys: :messages, :system-prompt, :tools,
    :config, :summarizer-fn."
@@ -328,23 +352,29 @@
         cfg (update cfg :max-context-tokens min hard-limit)
         cfg (assoc cfg :budgets (merge (:budgets default-config)
                                        (:budgets config)))
-        estimate-total #(total-context-tokens {:messages (project-for-budget %)
-                                               :system-prompt system-prompt
-                                               :tools tools
-                                               :reserve-output-tokens (:reserve-output-tokens cfg)})
+        system-cost (tokens/estimate system-prompt)
+        tool-cost (tools-tokens tools)
+        fixed (+ system-cost tool-cost (long (or (:reserve-output-tokens cfg) 0)))
+        measure (partial measure-context project-for-budget fixed)
         normalized (drop-stale-nudges (normalize-messages messages))
-        tokens-before (estimate-total normalized)
+        initial (assoc (measure normalized) :decisions [])
+        tokens-before (:total initial)
         max-context (:max-context-tokens cfg)
         warning-at (threshold-tokens max-context (:warning-threshold cfg))
         destructive-at (threshold-tokens max-context (:destructive-threshold cfg))
         recalled-memory? #(= :memory (get-in % [:metadata :prompt-section :source]))
-        memory-tokens (messages-tokens (filter recalled-memory? normalized))
+        memory-tokens (reduce-kv (fn [total i message]
+                                   (if (recalled-memory? message)
+                                     (+ total (nth (:costs initial) i))
+                                     total))
+                                 0 (:projected initial))
         omit-memory? (and (pos? memory-tokens)
                           (or (>= tokens-before warning-at)
                               (> memory-tokens (get-in cfg [:budgets :memory]))))
-        messages* (if omit-memory? (filterv (complement recalled-memory?) normalized) normalized)
-        after-memory (- tokens-before (if omit-memory? memory-tokens 0))
-        memory-decisions (if omit-memory? [{:action :drop-recalled-memory :tokens memory-tokens}] [])
+        after-memory (if omit-memory?
+                       (assoc (measure (filterv (complement recalled-memory?) normalized))
+                              :decisions [{:action :drop-recalled-memory :tokens memory-tokens}])
+                       initial)
         warnings (cond-> []
                    (>= tokens-before warning-at)
                    (conj {:level :warning
@@ -354,55 +384,22 @@
                    (conj {:level :destructive
                           :tokens tokens-before
                           :threshold destructive-at}))
-        protected (protected-indices messages*)
-        active-turn (active-turn-indices messages*)
-        tool-budget-protected (tool-budget-protected-indices messages*)
-        truncated (if (>= after-memory warning-at)
-                    (truncate-old-tool-results messages* tool-budget-protected cfg)
-                    {:messages messages* :decisions []})
-        budgeted-tools (if (or (>= after-memory warning-at)
-                               (not= (get-in cfg [:budgets :pending-tool-result])
-                                     (get-in default-config [:budgets :pending-tool-result])))
-                         (compact-excess-tool-results (:messages truncated) tool-budget-protected cfg)
-                         {:messages (:messages truncated) :decisions []})
-        tokens-after-budget (estimate-total (:messages budgeted-tools))
-        active-truncated (if (and (>= after-memory destructive-at)
-                                  (> tokens-after-budget destructive-at))
-                           (truncate-active-tool-results (:messages budgeted-tools)
-                                                         active-turn
-                                                         protected
-                                                         cfg)
-                           {:messages (:messages budgeted-tools) :decisions []})
-        compacted-tools (if (and (>= after-memory destructive-at)
-                                 (> (estimate-total (:messages active-truncated)) destructive-at))
-                          (compact-old-tool-results (:messages active-truncated)
-                                                    tool-budget-protected)
-                          {:messages (:messages active-truncated) :decisions []})
-        tokens-after-tools (estimate-total (:messages compacted-tools))
-        prefix-packed (if (and (>= after-memory destructive-at)
-                               (> tokens-after-tools destructive-at))
-                        (pack-by-prefix-summary (assoc ctx
-                                                       :messages (:messages compacted-tools)
-                                                       :tokens-before tokens-before)
-                                                cfg
-                                                (vec (concat memory-decisions (:decisions truncated)
-                                                             (:decisions budgeted-tools)
-                                                             (:decisions active-truncated)
-                                                             (:decisions compacted-tools))))
-                        {:messages (:messages compacted-tools)
-                         :decisions (vec (concat memory-decisions (:decisions truncated)
-                                                 (:decisions budgeted-tools)
-                                                 (:decisions active-truncated)
-                                                 (:decisions compacted-tools)))
-                         :compaction nil})
-        tokens-after (estimate-total (:messages prefix-packed))]
-    {:messages (:messages prefix-packed)
-     :budgets (budget-report cfg (project-for-budget (:messages prefix-packed)) system-prompt tools)
-     :decisions (:decisions prefix-packed)
+        after-tools (shrink-tools after-memory measure cfg (>= (:total after-memory) warning-at)
+                                  destructive-at)
+        packed (if (and (>= (:total after-memory) destructive-at)
+                        (> (:total after-tools) destructive-at))
+                 (apply-stage after-tools measure
+                              #(pack-by-prefix-summary (assoc ctx :messages % :tokens-before tokens-before)
+                                                       cfg []))
+                 after-tools)
+        tokens-after (:total packed)]
+    {:messages (:messages packed)
+     :budgets (budget-report cfg packed system-cost tool-cost)
+     :decisions (:decisions packed)
      :tokens-before tokens-before
      :tokens-after tokens-after
      :warnings warnings
      :over-budget? (> tokens-after hard-limit)
-     :ephemeral-compaction? (true? (:ephemeral-compaction? prefix-packed))
-     :compaction (some-> (:compaction prefix-packed)
+     :ephemeral-compaction? (true? (:ephemeral-compaction? packed))
+     :compaction (some-> (:compaction packed)
                          (assoc :tokens-after tokens-after))}))
