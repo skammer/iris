@@ -211,7 +211,7 @@
 (defn- action-form [job action label]
   [:form.cron-inline-form
    {:method "post"
-    "data-on:submit" "@post('/ui/cron/action', {contentType: 'form'})"}
+    "data-on:submit" "@post('/ui/cron/action', {contentType: 'form', retry: 'never'})"}
    [:input {:type "hidden" :name "id" :value (:id job)}]
    [:input {:type "hidden" :name "revision" :value (:revision job)}]
    [:input {:type "hidden" :name "action" :value action}]
@@ -219,43 +219,49 @@
    [:button.btn-small {:type "submit"} label]])
 
 (defn- edit-job-button [job label class]
-  (let [editor-id (str "cron-job-editor-" (:id job))]
-    [:button {:type "button"
-              :class class
-              :onclick (str "const editor=document.getElementById('" editor-id
-                            "');editor.open=true;editor.scrollIntoView({behavior:'smooth',block:'start'});"
-                            "return false;")
-              "data-on:click" (str "@get('/ui/cron/jobs/" (:id job) "/detail')")}
-     label]))
+  [:button {:type "button" :class class
+            :aria-haspopup "dialog" :aria-controls "cron-editor"
+            :data-edit-job (:id job) :data-job-name (:name job)
+            "data-on:click" (str "@get('/ui/cron/jobs/" (:id job) "/detail', {retry: 'never'})")}
+   label])
 
-(defn- jobs-table [jobs]
-  [:div.cron-table-wrap.scroll-fade
-   [:table.ui-table.cron-table
-    [:thead [:tr
-             [:th "Job"] [:th "Status"] [:th "Schedule"] [:th "Next"]
-             [:th "Last"] [:th "Delivery"] [:th "Actions"]]]
-    [:tbody
-     (if (seq jobs)
+(defn- editor-dialog []
+  [:dialog#cron-editor.cron-dialog {:aria-labelledby "cron-editor-title"}
+   [:header.cron-dialog__header
+    [:h2#cron-editor-title "Edit job"]
+    [:button {:type "button" :data-close-editor true :aria-label "Close editor"} "Close"]]
+   [:div.cron-dialog__body]])
+
+(defn- jobs-table [jobs limit]
+  (if (empty? jobs)
+    [:div.cron-empty
+     [:strong "No cron jobs."]
+     [:button {:type "button" "data-on:click" (str "@get('/ui/cron?tab=new&limit=" limit "')")}
+      "Create first job"]]
+    [:div.cron-table-wrap
+     [:table.ui-table.cron-table.cron-jobs
+      [:thead [:tr (for [title ["Job" "Status" "Schedule" "Next" "Last" "Delivery" "Actions"]]
+                     [:th title])]]
+      [:tbody
        (for [job jobs]
          [:tr {:class (when (= :active (:status job)) "cron-row--active")}
           [:td (edit-job-button job (:name job) "cron-job-link")
-           [:small (str "r" (:revision job) " · " (:id job))]]
+           [:small {:title (:id job)} (str "r" (:revision job) " · " (subs (:id job) 0 (min 8 (count (:id job)))))]]
           [:td [:span.status-badge {:class (str "status-badge--" (name (:status job)))}
                 (name (:status job))]]
-          [:td [:span (schedule-label (:schedule job))] [:small (:timezone job)]]
-          [:td (or (:next-run-at job) "—")]
-          [:td [:span (or (some-> (:last-run-status job) name) "—")]
+          [:td {:data-label "Schedule"} [:span (schedule-label (:schedule job))] [:small (:timezone job)]]
+          [:td {:data-label "Next"} (or (:next-run-at job) "—")]
+          [:td {:data-label "Last"} [:span (or (some-> (:last-run-status job) name) "—")]
            [:small (or (:last-run-at job) "never")]]
-          [:td [:span (name (keyword (get-in job [:notification :policy] :never)))]
+          [:td {:data-label "Delivery"} [:span (name (keyword (get-in job [:notification :policy] :never)))]
            [:small (target-label (:notification job))]]
           [:td
            [:div.cron-actions
+            (edit-job-button job "Edit" "btn-small cron-primary")
             (if (= :active (:status job))
               (action-form job "pause" "Pause")
               (action-form job "resume" "Resume"))
-            (edit-job-button job "Edit" "btn-small")
-            (action-form job "run" "Run now")]]])
-       [:tr [:td {:colspan 7} "No cron jobs."]])]]])
+            (action-form job "run" "Run now")]]])]]]))
 
 (defn- configured-model-pairs [system]
   (for [[provider {:keys [models]}] (get-in system [:llm-registry :providers])
@@ -270,87 +276,89 @@
         model (or (:model cron-cfg) (get-in llm-cfg [:providers provider :model]))]
     (str "Cron default (" (name provider) "/" model ")")))
 
-(defn- job-editor-detail-node [system job]
-  (let [profiles (keys (get-in system [:config :tools :profiles]))
-        model-pairs (configured-model-pairs system)
-        form-id (str "cron-edit-form-" (:id job))
-        schedule-kind (some-> (get-in job [:schedule :kind]) keyword)]
-    [:div.cron-job-editor__detail {:id (str "cron-job-detail-" (:id job))}
-     [:form.cron-edit-form
-       {:id form-id
-        :method "post"
-        "data-on:submit" "@post('/ui/cron/action', {contentType: 'form'})"}
-       [:input {:type "hidden" :name "action" :value "update"}]
-       [:input {:type "hidden" :name "id" :value (:id job)}]
-       [:input {:type "hidden" :name "revision" :value (:revision job)}]
-       [:input {:type "hidden" :name "schedule_kind" :value (name schedule-kind)}]
-       (when (= :interval schedule-kind)
-         [:input {:type "hidden" :name "anchor_at" :value (get-in job [:schedule :anchor-at])}])
-       [:div.cron-form-grid
-        [:label [:span "Name"] [:input {:name "name" :value (:name job) :required true}]]
-        [:label [:span "Timezone"] [:input {:name "timezone" :value (:timezone job) :required true}]]
-        (case schedule-kind
-          :cron [:label [:span "Cron expression"] [:input {:name "cron_expression" :value (get-in job [:schedule :expression])}]]
-          :at [:label [:span "Once at"] [:input {:name "at" :value (get-in job [:schedule :at])}]]
-          :interval [:label [:span "Every seconds"] [:input {:name "every_seconds" :type "number" :min "60"
-                                                               :value (get-in job [:schedule :every-seconds])}]]
-          nil)
-        [:label [:span "Occurrence limit"]
-         [:input {:name "max_occurrences" :type "number" :min "1" :value (:max-occurrences job)}]]
-        [:label [:span "Tool profile"]
-         [:select {:name "tool_profile"}
-          [:option {:value "" :selected (nil? (:tool-profile job))} "Cron default"]
-          (for [profile profiles]
-            [:option {:value (name profile) :selected (= profile (:tool-profile job))} (name profile)])]]
-        [:label [:span "Model"]
-         [:select {:name "model_pair"}
-          [:option {:value "" :selected (nil? (:provider job))} (default-model-label system)]
-          (for [[value label] model-pairs]
-            [:option {:value value
-                      :selected (= value (str (some-> (:provider job) name) "|" (:model job)))} label])]]
-        [:label [:span "Notify"]
-         [:select {:name "notify_policy"}
-          (for [[policy label] [[:never "Local only — save result"]
-                                [:always "Telegram — always send result"]
-                                [:agent "Telegram — only when agent calls cron_notify"]]]
-            [:option {:value (name policy)
-                      :selected (= policy (keyword (get-in job [:notification :policy] :never)))}
-             label])]]
-        [:label [:span "Telegram chat ID"]
-         [:input {:name "telegram_recipient"
-                  :placeholder "Required for Telegram delivery"
-                  :oninput "if(this.value.trim() && this.form.elements.notify_policy.value === 'never'){this.form.elements.notify_policy.value='always'}"
-                  :value (get-in job [:notification :target :recipient])}]]
-        [:label.cron-prompt [:span "Prompt"] [:textarea {:name "prompt" :rows 5 :required true} (:prompt job)]]]
-       [:p.cron-delivery-help "Local only keeps output in Runs. Telegram modes require a saved chat ID."]
-       [:div.cron-editor__actions
-        [:button.cron-delete-button {:type "submit"
-                                     "data-on:click" "el.form.elements.action.value='delete'"}
-         "Delete"]
-        [:button {:type "submit"
-                  "data-on:click" "el.form.elements.action.value='update'"}
-         "Save"]
-        [:button {:type "submit"
-                  "data-on:click" "el.form.elements.action.value='update-run'"}
-         "Save & run"]]]]))
+(defn- job-fields [system job]
+  (let [schedule (:schedule job)
+        kind (some-> (:kind schedule) keyword)
+        policy (keyword (get-in job [:notification :policy] :never))
+        pinned (when (:provider job) (str (name (:provider job)) "|" (:model job)))
+        pairs (configured-model-pairs system)
+        profiles (keys (get-in system [:config :tools :profiles]))]
+    [:div.cron-fields
+     [:label [:span "Name"]
+      [:input {:name "name" :value (:name job) :required true :placeholder "Daily report"}]]
+     [:label [:span "Prompt"]
+      [:textarea {:name "prompt" :required true :rows 5 :placeholder "What should Iris do?"} (:prompt job)]]
+     [:fieldset.cron-form-grid
+      [:legend "Schedule"]
+      (if kind
+        [:input {:type "hidden" :name "schedule_kind" :value (name kind)}]
+        [:label [:span "Schedule type"]
+         [:select {:name "schedule_kind"}
+          [:option {:value "cron"} "Cron"]
+          [:option {:value "at"} "Once"]
+          [:option {:value "interval"} "Every"]]])
+      [:label [:span "Timezone"]
+       [:input {:name "timezone" :required true :value (or (:timezone job) (get-in system [:config :cron :timezone]) "UTC")}]]
+      (when-not kind
+        [:label {:data-schedule "cron"} [:span "Preset"]
+         [:select {:name "cron_preset"}
+          [:option {:value ""} "Custom"]
+          [:option {:value "0 9 * * *"} "Daily · 09:00"]
+          [:option {:value "0 9 * * 1-5"} "Weekdays · 09:00"]
+          [:option {:value "0 9 * * 1"} "Weekly · Monday 09:00"]]])
+      (when (or (nil? kind) (= :cron kind))
+        [:label {:data-schedule "cron"} [:span "Cron expression"]
+         [:input {:name "cron_expression" :required true :value (or (:expression schedule) "0 9 * * 1-5")}]])
+      (when (or (nil? kind) (= :at kind))
+        [:label {:data-schedule "at" :hidden (nil? kind)} [:span "Once at (UTC)"]
+         [:input {:name "at" :required true :disabled (nil? kind) :value (:at schedule) :placeholder "YYYY-MM-DDThh:mm:ssZ"}]])
+      (when (= :interval kind)
+        [:input {:type "hidden" :name "anchor_at" :value (:anchor-at schedule)}])
+      (when (or (nil? kind) (= :interval kind))
+        [:label {:data-schedule "interval" :hidden (nil? kind)} [:span "Every (seconds)"]
+         [:input {:name "every_seconds" :type "number" :required true :disabled (nil? kind)
+                  :min "60" :value (or (:every-seconds schedule) "3600")}]])
+      [:label [:span "Occurrence limit"]
+       [:input {:name "max_occurrences" :type "number" :min "1" :placeholder "Unlimited" :value (:max-occurrences job)}]]]
+     [:fieldset.cron-form-grid
+      [:legend "Execution & delivery"]
+      [:label [:span "Tool profile"]
+       [:select {:name "tool_profile"}
+        [:option {:value "" :selected (nil? (:tool-profile job))} "Cron default"]
+        (for [profile profiles]
+          [:option {:value (name profile) :selected (= profile (:tool-profile job))} (name profile)])]]
+      [:label [:span "Model"]
+       [:select {:name "model_pair"}
+        [:option {:value "" :selected (nil? pinned)} (default-model-label system)]
+        (when (and pinned (not-any? #(= pinned (first %)) pairs))
+          [:option {:value pinned :selected true} pinned])
+        (for [[value label] pairs]
+          [:option {:value value :selected (= value pinned)} label])]]
+      [:label [:span "Notify"]
+       [:select {:name "notify_policy"}
+        (for [[value label] [[:never "Local only"] [:always "Telegram · always"] [:agent "Telegram · agent decides"]]]
+          [:option {:value (name value) :selected (= value policy)} label])]]
+      [:label {:data-telegram true :hidden (= :never policy)} [:span "Telegram chat ID"]
+       [:input {:name "telegram_recipient" :required true :disabled (= :never policy)
+                :value (get-in job [:notification :target :recipient])}]]]
+     [:p.cron-delivery-help "Results are saved in Runs. Agent delivery sends only messages requested via cron_notify."]]))
 
 (defn job-editor-detail-fragment [system job]
   (render/render
    (if job
-     (job-editor-detail-node system job)
+     [:div.cron-job-editor__detail {:id (str "cron-job-detail-" (:id job))}
+      [:form.cron-edit-form
+       {:id (str "cron-edit-form-" (:id job)) :method "post"
+        "data-on:submit" "@post('/ui/cron/action', {contentType: 'form', retry: 'never'})"}
+       [:input {:type "hidden" :name "id" :value (:id job)}]
+       [:input {:type "hidden" :name "revision" :value (:revision job)}]
+       (job-fields system job)
+       [:footer.cron-editor__actions
+        [:div.form-error {:role "alert" :hidden true}]
+        [:button.cron-primary {:type "submit" :name "action" :value "update"} "Save"]
+        [:button {:type "submit" :name "action" :value "update-run"} "Save & run"]
+        [:button.cron-delete-button {:type "submit" :name "action" :value "delete"} "Delete"]]]]
      [:div#cron-job-detail-missing.cron-job-editor__detail "Cron job not found."])))
-
-(defn- job-editors [jobs]
-  [:section.cron-editors
-   (for [job jobs]
-     [:details.cron-job-editor
-      {:id (str "cron-job-editor-" (:id job))
-       "data-preserve-attr" "open"}
-      [:summary
-       {"data-on:click" (str "@get('/ui/cron/jobs/" (:id job) "/detail')")}
-       (str "Edit · " (:name job))]
-      [:div.cron-job-editor__detail {:id (str "cron-job-detail-" (:id job))}
-       "Loading editor…"]])])
 
 (defn- duration-label [run]
   (when (and (:started-at run) (:finished-at run))
@@ -409,60 +417,18 @@
      [:div#cron-run-detail-missing "Cron run not found."])))
 
 (defn- create-form [system]
-  (let [cron-cfg (get-in system [:config :cron])
-        profiles (keys (get-in system [:config :tools :profiles]))
-        model-pairs (configured-model-pairs system)]
-    [:form#cron-create-form.cron-editor.panel
-     {:method "post"
-      "data-on:submit" "@post('/ui/cron/jobs', {contentType: 'form', selector: '#cron-create-form'})"
-      "data-on:datastar-fetch" "evt.detail.el === el && evt.detail.type === 'finished' && el.reset()"}
-     [:div.panel-head [:div [:h2 "Create job"]]]
-     [:div.cron-form-grid
-      [:label [:span "Name"] [:input {:name "name" :required true :placeholder "Check production logs"}]]
-      [:label [:span "Timezone"] [:input {:name "timezone" :required true :value (:timezone cron-cfg)}]]
-      [:label [:span "Schedule type"]
-       [:select {:name "schedule_kind"}
-        [:option {:value "cron"} "Cron"]
-        [:option {:value "at"} "Once"]
-        [:option {:value "interval"} "Every"]]]
-      [:label [:span "Common cron preset"]
-       [:select {:name "cron_preset"
-                 :onchange "if(this.value){this.form.elements.cron_expression.value=this.value}"}
-        [:option {:value ""} "Custom"]
-        [:option {:value "0 9 * * *"} "Daily · 09:00"]
-        [:option {:value "0 9 * * 1-5"} "Weekdays · 09:00"]
-        [:option {:value "0 9 * * 1"} "Weekly · Monday 09:00"]]]
-      [:label [:span "Cron expression"] [:input {:name "cron_expression" :value "0 9 * * 1-5"}]]
-      [:label [:span "Once at (UTC)"] [:input {:name "at" :placeholder "2026-08-10T06:00:00Z"}]]
-      [:label [:span "Every seconds"] [:input {:name "every_seconds" :type "number" :min "60" :value "3600"}]]
-      [:label [:span "Occurrence limit"] [:input {:name "max_occurrences" :type "number" :min "1"}]]
-      [:label [:span "Tool profile"]
-       [:select {:name "tool_profile"}
-        [:option {:value ""} (str "Cron default (" (name (:tool-profile cron-cfg)) ")")]
-        (for [profile profiles] [:option {:value (name profile)} (name profile)])]]
-      [:label [:span "Model"]
-       [:select {:name "model_pair"}
-        [:option {:value ""} (default-model-label system)]
-        (for [[value label] model-pairs] [:option {:value value} label])]]
-      [:label [:span "Notify"]
-       [:select {:name "notify_policy"}
-        [:option {:value "never"} "Local only — save result"]
-        [:option {:value "always"} "Telegram — always send result"]
-        [:option {:value "agent"} "Telegram — only when agent calls cron_notify"]]]
-      [:label [:span "Telegram chat ID"]
-       [:input {:name "telegram_recipient"
-                :placeholder "Required for Telegram delivery"
-                :oninput "if(this.value.trim() && this.form.elements.notify_policy.value === 'never'){this.form.elements.notify_policy.value='always'}"}]]
-      [:label.cron-prompt [:span "Prompt"]
-       [:textarea {:name "prompt" :required true :rows 7
-                   :placeholder "Inspect logs. Notify only if suspicious."}]]]
-     [:p.cron-delivery-help "Every run and full transcript are saved. Delivery is separate: Always sends the final answer; Agent sends only content passed to cron_notify."]
-     [:div.cron-editor__actions
-      [:button {:type "button"
-                "data-on:click" "@post('/ui/cron/preview', {contentType: 'form', selector: '#cron-create-form'})"}
-       "Preview next runs"]
-      [:button {:type "submit"} "Create job"]]
-     [:div#cron-preview.cron-preview "Preview schedule before saving."]]))
+  [:form#cron-create-form.cron-editor.panel
+   {:method "post"
+    "data-on:submit" "@post('/ui/cron/jobs', {contentType: 'form', retry: 'never'})"}
+   [:h2 "Create job"]
+   (job-fields system nil)
+   [:div#cron-preview.cron-preview "Preview schedule before saving."]
+   [:footer.cron-editor__actions
+    [:div.form-error {:role "alert" :hidden true}]
+    [:button {:type "button"
+              "data-on:click" "@post('/ui/cron/preview', {contentType: 'form', selector: '#cron-create-form'})"}
+     "Preview next runs"]
+    [:button.cron-primary {:type "submit"} "Create job"]]])
 
 (defn- summary-node
   ([health limit tab] (summary-node health limit tab :week nil))
@@ -528,8 +494,8 @@
         :new (create-form system)
         [:section.panel.cron-tab-panel
          [:div.panel-head [:div [:h2 "Jobs"]]]
-         (jobs-table jobs)
-         (job-editors jobs)])
+         (jobs-table jobs limit)
+         (editor-dialog)])
       (when (or (= (count jobs) limit) (= (count runs) limit))
         [:button.chat-history-more
          {:type "button"

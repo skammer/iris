@@ -1,3 +1,4 @@
+import "./cron.js";
 import "./navigation.js";
 import "./tabs.js";
 import "./chat-scroll.js";

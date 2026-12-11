@@ -1,0 +1,71 @@
+const {openBrowser}=require('./browser.cjs');
+const assert=require('node:assert/strict');
+const base='http://127.0.0.1:'+process.env.IRIS_UI_PORT;
+(async()=>{
+  const browser=await openBrowser();
+  const page=await browser.newPage({viewport:{width:390,height:844}});
+  page.setDefaultTimeout(7500);
+  const errors=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  page.on('response',r=>{if(r.status()>=400)console.log(r.status(),r.url())});
+  const shot=name=>page.screenshot({path:'target/ui-review/cron-'+name+'.png'});
+  try {
+    await page.goto(base+'/cron');
+    await page.locator('.cron-tabs').getByText('New job').click();
+    const create=page.locator('#cron-create-form');
+    await create.locator('[name=name]').fill('Morning summary');
+    await create.locator('textarea').fill('Review new items');
+    await create.locator('[name=schedule_kind]').selectOption('interval');
+    assert.equal(await create.locator('[name=cron_expression]').isEnabled(),false);
+    await create.locator('[name=schedule_kind]').selectOption('cron');
+    assert.equal(await create.locator('[name=every_seconds]').isVisible(),false);
+    await create.locator('[name=notify_policy]').selectOption('always');
+    assert.ok(await create.locator('[name=telegram_recipient]').isVisible());
+    await create.locator('[name=notify_policy]').selectOption('never');
+    await page.setViewportSize({width:320,height:568});
+    await shot('create-320');
+    assert.ok(await create.locator('[name=cron_expression]').evaluate(e=>e.clientWidth>=e.scrollWidth));
+    await page.route('**/ui/cron/jobs',r=>r.fulfill({status:422,json:{}}),{times:1});
+    await create.locator('button[type=submit]').click();
+    await create.locator('.form-error').waitFor();
+    assert.equal(await create.locator('textarea').inputValue(),'Review new items');
+    await create.locator('button[type=submit]').click();
+    const job=page.locator('.cron-job-link').filter({hasText:'Morning summary'});
+    await job.waitFor();
+    assert.equal(await page.locator('details.cron-job-editor').count(),0);
+    await shot('jobs-320');
+    await job.click();
+    const dialog=page.getByRole('dialog'),editor=dialog.locator('form');
+    await editor.waitFor();
+    assert.equal(await editor.locator('textarea').inputValue(),'Review new items');
+    for (const [width,height] of [[320,568],[390,844],[1440,900]]) {
+      await page.setViewportSize({width,height});
+      await shot('edit-'+width);
+      assert.ok(await dialog.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+      const button=await editor.locator('[value=update]').boundingBox();
+      assert.ok(button.y>=0&&button.y+button.height<=height);
+    }
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state:'hidden'});
+    await page.getByRole('button',{name:'Edit',exact:true}).first().click();
+    await editor.locator('[name=name]').fill('Updated summary');
+    await page.route('**/ui/cron/action',r=>r.fulfill({status:409,json:{}}),{times:1});
+    await editor.locator('[value=update]').click();
+    await editor.locator('.form-error').waitFor();
+    assert.equal(await editor.locator('[name=name]').inputValue(),'Updated summary');
+    await editor.locator('[value=update]').click();
+    await dialog.waitFor({state:'hidden'});
+    await page.getByText('Updated summary',{exact:true}).click();
+    await editor.waitFor();
+    page.once('dialog',d=>d.dismiss());
+    await editor.locator('[value=delete]').click();
+    assert.ok(await editor.isVisible());
+    page.once('dialog',d=>d.accept());
+    await editor.locator('[value=delete]').click();
+    await dialog.waitFor({state:'hidden'});
+    assert.equal(await page.getByText('Updated summary',{exact:true}).count(),0);
+    assert.deepEqual(errors,[]);
+    console.log('Cron creation, validation, edit, conflict and delete passed');
+  } catch(e) {await shot('failed');console.log(errors);throw e;}
+  finally {await browser.close();}
+})().catch(e=>{console.error(e);process.exitCode=1;});
