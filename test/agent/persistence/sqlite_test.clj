@@ -541,3 +541,18 @@
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))
+
+(deftest private-memory-store-keeps-one-database-throughout-its-lifetime
+  (let [store (sqlite/create-store {:path ":memory:" :maximum-pool-size 2 :evict-on-close? true})]
+    (try
+      (let [session (sqlite/create-session! store "in memory")
+            started (promise)
+            reader (sqlite-common/with-connection
+                    store
+                    (fn [_]
+                      (let [task (future (deliver started true) (sqlite/get-session store (:id session)))]
+                        (is (deref started 2000 false))
+                        (is (= :waiting (deref task 100 :waiting)))
+                        task)))]
+        (is (= session (deref reader 2000 nil))))
+      (finally (sqlite/close-store! store)))))
