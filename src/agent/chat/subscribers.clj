@@ -7,6 +7,7 @@
    [agent.chat.service :as service]
    [agent.chat.util :as chat-util]
    [agent.logging :as logging]
+   [agent.runtime.cancel :as cancel]
    [agent.runtime.compaction :as compaction]))
 
 (defn- publish-observation! [event f]
@@ -88,43 +89,40 @@
             (and session-id (= "tool" role) tool-turn?)
             (history/append-message-record! system session-id "tool" content (history/message-extra payload* request-id))))))))
 
-(defn streaming-subscriber
-  [system session-id on-delta]
-  (fn [event]
-    (let [payload (chat-util/event-payload event)
-          service (service/require-service system)
-          request-id (:request-id event)]
-      (locking (:manager-lock service)
-        (when (let [owner (or (get-in @(:session-runtimes service) [session-id :active :request-id])
-                             (get-in @(:streaming-state service) [session-id :request-id]))]
-                (or (nil? owner) (= owner request-id)))
+(defn- append-delta! [service session-id request-id field value]
+  (locking (:manager-lock service)
+    (let [active (get-in @(:session-runtimes service) [session-id :active])
+          streams (:streaming-state service)
+          owner (or (:request-id active) (get-in @streams [session-id :request-id]))]
+      (when (and (not (service/stopping? service))
+                 (not (cancel/cancelled? active))
+                 (or (nil? owner) (= owner request-id)))
+        (when session-id
+          (swap! streams update session-id
+                 (fn [state]
+                   (update (assoc state :request-id request-id) field (fnil str "") value))))
+        true))))
+
+(defn streaming-subscriber [system session-id on-delta]
+  (fn [{:keys [request-id] :as event}]
+    (let [{:keys [delta thinking-delta final? tool-turn?]} (chat-util/event-payload event)]
+      (case (chat-util/canonical-event-type event)
+        :message-update
+        (let [service (service/require-service system)]
           (cond
-            (and (chat-util/same-event-type? event :message-update)
-                 (string? (:delta payload))
-                 (not= "" (:delta payload)))
-            (do
-              (when session-id
-                (swap! (:streaming-state (service/require-service system))
-                       update session-id
-                       (fn [state]
-                         (update (assoc (or state {}) :request-id request-id)
-                                 :content (fnil str "") (:delta payload)))))
-              (when on-delta
-                (on-delta (:delta payload))))
+            (and (string? delta) (seq delta))
+            ;; The per-turn flusher orders callbacks. Never hold the global
+            ;; admission lock while calling a potentially slow transport.
+            (when (and (append-delta! service session-id request-id :content delta) on-delta)
+              (on-delta delta))
 
-            (and (chat-util/same-event-type? event :message-update)
-                 (string? (:thinking-delta payload))
-                 (not= "" (:thinking-delta payload)))
-            (when session-id
-              (swap! (:streaming-state (service/require-service system))
-                     update session-id
-                     (fn [state]
-                       (update (assoc (or state {}) :request-id request-id)
-                               :thinking (fnil str "") (:thinking-delta payload)))))
+            (and (string? thinking-delta) (seq thinking-delta))
+            (append-delta! service session-id request-id :thinking thinking-delta)))
 
-            (and (chat-util/same-event-type? event :message-end)
-                 (or (:final? payload) (:tool-turn? payload)))
-            (service/clear-streaming! system session-id request-id)))))))
+        :message-end
+        (when (or final? tool-turn?)
+          (service/clear-streaming! system session-id request-id))
+        nil))))
 
 (defn tool-call-subscriber
   [on-tool-call]

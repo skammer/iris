@@ -462,7 +462,7 @@
         (is (true? (:stream? result)))
         (is (some? (get-in (first (invoke-requests @requests))
                            [:request :on-content-delta])))
-        (is (= ["Hello world"] @deltas))
+        (is (= ["Hello" " world"] @deltas))
         (is (nil? (chat-service/streaming-state system (:id session)))))
       (finally
         (io/delete-file path true)))))

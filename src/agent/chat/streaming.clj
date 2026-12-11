@@ -40,51 +40,40 @@
     (fallback-schedule! flush!)))
 
 (defn stream-delta-flusher
-  "Returns {:flush! fn :emit! fn}. :emit! coalesces consecutive content or
-   thinking deltas and flushes when delta kind changes, preserving ordering."
+  "Publish the first content delta of each message immediately. Batch the rest
+   by kind. Drain and publish under one per-turn lock so completion cannot pass
+   a delta already in flight."
   ([emit-event!] (stream-delta-flusher emit-event! nil))
   ([emit-event! scheduler]
    (let [lock (Object.)
-         state (atom {:field nil
-                      :text ""
-                      :event nil
-                      :scheduled? false
-                      :timer-id 0})
-         flush! (fn [expected-timer-id]
-                  (locking lock
-                    (let [{:keys [field text event timer-id]} @state]
-                      (when (or (nil? expected-timer-id)
-                                (= expected-timer-id timer-id))
-                        (swap! state assoc
-                               :field nil
-                               :text ""
-                               :event nil
-                               :scheduled? false)
-                        ;; Publication belongs to the same critical section as
-                        ;; draining: completion must not overtake this delta.
-                        (when (and event (not= "" text))
-                          (emit-event! (buffered-delta-event event field text)))))))]
-     {:flush! #(flush! nil)
+         started? (volatile! false)
+         pending (volatile! nil)
+         flush! (fn []
+                  (when-let [{:keys [event field text]} @pending]
+                    (vreset! pending nil)
+                    (emit-event! (buffered-delta-event event field text))))]
+     {:flush! #(locking lock (flush!))
       :emit! (fn [event]
                (locking lock
-                 (if-let [field (delta-field event)]
-                   (let [payload (chat-util/event-payload event)
-                         value (get payload field)
-                         flush-now? (and (:field @state)
-                                         (not= field (:field @state)))
-                         schedule? (or flush-now? (not (:scheduled? @state)))]
-                     (when flush-now? (flush! nil))
-                     (swap! state
-                            (fn [s]
-                              (cond-> (-> s
-                                          (assoc :field field
-                                                 :event event
-                                                 :scheduled? true)
-                                          (update :text str value))
-                                schedule? (update :timer-id inc))))
-                     (when schedule?
-                       (let [timer-id (:timer-id @state)]
-                         (schedule-flush! scheduler #(flush! timer-id)))))
-                   (do
-                     (flush! nil)
-                     (emit-event! event)))))})))
+                 (let [field (delta-field event)]
+                   (when (not= field (:field @pending)) (flush!))
+                   (cond
+                     (nil? field)
+                     (do
+                       (when (chat-util/same-event-type? event :message-start)
+                         (vreset! started? false))
+                       (emit-event! event))
+
+                     (and (= :delta field) (not @started?))
+                     (do (vreset! started? true) (emit-event! event))
+
+                     :else
+                     (let [value (get (chat-util/event-payload event) field)]
+                       (if @pending
+                         (vswap! pending #(assoc % :event event :text (str (:text %) value)))
+                         (let [timer (Object.)]
+                           (vreset! pending {:event event :field field :text value :timer timer})
+                           (schedule-flush! scheduler
+                                            #(locking lock
+                                               (when (identical? timer (:timer @pending))
+                                                 (flush!)))))))))))})))
