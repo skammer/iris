@@ -399,7 +399,7 @@
                     {:id (str "cron-run-result-" (:id run))
                      "data-preserve-attr" "open"}
                     [:summary
-                     {"data-on:click" (str "@get('/ui/cron/runs/" (:id run) "/detail')")}
+                     {"data-on:click" (render/detail-request (str "/ui/cron/runs/" (:id run) "/detail"))}
                      "Result"]
                     [:div.cron-run-result__content
                      {:id (str "cron-run-detail-" (:id run))}
@@ -410,7 +410,7 @@
 (defn run-detail-fragment [run]
   (render/render
    (if run
-     [:div.cron-run-result__content {:id (str "cron-run-detail-" (:id run))}
+     [:div.cron-run-result__content {:id (str "cron-run-detail-" (:id run)) :data-loaded "true"}
       (if-let [text (or (:error run) (:output run))]
         [:pre (subs text 0 (min 12000 (count text)))]
         [:span "No output."])]

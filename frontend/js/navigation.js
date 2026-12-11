@@ -29,11 +29,27 @@ const routerStatePath = () =>
 
 let routerInitialized = false;
 
+const closeSessions = () => {
+  const workspace = document.querySelector(".chat-workspace--sessions-open");
+  if (!workspace) return;
+  workspace.classList.remove("chat-workspace--sessions-open");
+  workspace.querySelector(".chat-sessions-toggle").setAttribute("aria-expanded", "false");
+};
+
+const revealTab = () => {
+  const tab = document.querySelector("#shell-nav [aria-selected=true]");
+  if (!tab) return;
+  const list = tab.parentElement;
+  list.scrollLeft = tab.offsetLeft - (list.clientWidth - tab.offsetWidth) / 2;
+};
+window.addEventListener("resize", revealTab);
+
 const syncRouterState = () => {
   const path = routerStatePath();
   if (!path) return;
   syncRoute(path, !routerInitialized);
   routerInitialized = true;
+  requestAnimationFrame(revealTab);
   const links = [...document.querySelectorAll("#sessions-panel .session-link")];
   const selected = links.find(link => link.dataset.route === path);
   if (!selected) return;
@@ -83,6 +99,14 @@ document.addEventListener("click", (event) => {
   const target = event.target;
   if (!(target instanceof Element)) return;
 
+  const toggle = target.closest(".chat-sessions-toggle");
+  if (toggle) {
+    const workspace = toggle.closest(".chat-workspace");
+    const open = workspace.classList.toggle("chat-workspace--sessions-open");
+    toggle.setAttribute("aria-expanded", String(open));
+    if (open) workspace.querySelector("#sessions-panel").dispatchEvent(new Event("iris-open"));
+    return;
+  }
   const close = target.closest("[data-tool-detail-close]");
   if (close) {
     closeToolDetail();
@@ -96,27 +120,39 @@ document.addEventListener("click", (event) => {
   }
 
   const route = target.closest("[data-route]");
-  if (route instanceof HTMLElement) {
-    const path = route.dataset.route;
-    if (path) {
-      window.irisRouteController.abort();
-      window.irisRouteController = new AbortController();
-      syncRoute(path);
-      if (route.matches(".session-link")) {
-        const workspace = route.closest(".chat-workspace");
-        workspace?.classList.remove("chat-workspace--sessions-open");
-        workspace?.querySelector(".chat-sessions-toggle")?.setAttribute("aria-expanded", "false");
-      }
-    }
-  }
+  if (!route?.dataset.route) return;
+  window.irisRouteController.abort();
+  window.irisRouteController = new AbortController();
+  // Only the server's router-state fragment commits the URL.
+  if (route.matches(".session-link[aria-current=page]")) closeSessions();
 }, true);
+
+document.addEventListener("datastar-fetch", ({detail: {el, type}}) => {
+  if (!el?.matches?.("[data-route], #create-session-form")) return;
+  if (type === "started") {
+    el.setAttribute("aria-busy", "true");
+    document.getElementById("connection-notice").hidden = true;
+  }
+  if (type === "finished") el.removeAttribute("aria-busy");
+  if (type === "datastar-patch-elements") {
+    if (el.matches(".session-link, #create-session-form")) closeSessions();
+    requestAnimationFrame(revealTab);
+  }
+  if (type === "error" || type === "retries-failed") {
+    const notice = document.getElementById("connection-notice");
+    notice.hidden = false;
+    notice.textContent = el.matches("#create-session-form")
+      ? "Could not create session. Check the project and try again."
+      : "Could not open this page. Please try again.";
+  }
+});
 
 window.addEventListener("popstate", () => {
   window.location.reload();
 });
 
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") closeToolDetail();
+  if (event.key === "Escape") { closeToolDetail(); closeSessions(); }
   const target = event.target;
   if (!(target instanceof Element)) return;
   const current = target.closest("#shell-nav .ui-card-tab[role=tab]");

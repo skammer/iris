@@ -37,11 +37,18 @@ const repl=code=>execFileSync(process.execPath,[require.resolve('./nrepl-eval.cj
   await p.evaluate(()=>document.activeElement?.blur());
   await p.waitForResponse(r=>r.url().includes('/ui/sessions?')&&r.url().includes('offset=50')&&r.url().includes(`session_id=${nextRoute.split('/').pop()}`),{timeout:20000});
   assert.match(await p.locator('.session-pagination').textContent(),/51–100/);
+  await p.screenshot({path:'target/ui-review/session-pages-390.png'});
+  await p.setViewportSize({width:320,height:568});
+  assert.ok(await p.locator('.session-list').evaluate(e=>e.clientHeight>=2*e.firstElementChild.offsetHeight+6));
+  await p.screenshot({path:'target/ui-review/session-pages-320.png'});
+  await p.setViewportSize({width:390,height:844});
+  await p.locator('.new-session-project summary').click();
   const project=p.locator('#create-session-form input[name=project_id]');
   await project.fill('review-project-119');
   await p.waitForFunction(()=>document.querySelector('#session-project-ids option')?.value==='review-project-119');
   assert.equal(await p.locator('#session-project-ids option').count(),1);
   assert.equal(await project.inputValue(),'review-project-119');
+  await p.locator('.chat-sessions-toggle').click();
   await p.locator('#chat-form textarea').fill('Draft survives title change');
   const sid=await p.locator('#session-detail-panel').getAttribute('data-session-id');
   repl(`(agent.persistence.sqlite.common/with-connection review-store #(agent.persistence.sqlite.common/execute! % ["update sessions set title = ? where id = ?" "Renamed while browsing" "${sid}"]))
@@ -49,7 +56,6 @@ const repl=code=>execFileSync(process.execPath,[require.resolve('./nrepl-eval.cj
   await p.waitForFunction(()=>document.querySelector('#chat-session-title')?.textContent==='Renamed while browsing');
   assert.equal(await p.locator('#chat-form textarea').inputValue(),'Draft survives title change');
   assert.match(await p.locator('.session-pagination').textContent(),/51–100/);
-  await p.screenshot({path:'target/ui-review/session-pages-390.png'});
   assert.deepEqual(errors,[]);
   console.log('50-row pages; in-page switch without sidebar replacement; selected row; 15s refresh; project autocomplete; title update preserves draft and page: passed.');
  } finally {

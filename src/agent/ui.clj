@@ -102,9 +102,8 @@
       :chat (ui-render/render-many
              [:section.workspace-grid.chat-workspace
               [:button.chat-sessions-toggle
-               {:type "button" :aria-expanded "false" :aria-controls "sessions-panel"
-                "data-on:click" "el.setAttribute('aria-expanded', String(el.parentElement.classList.toggle('chat-workspace--sessions-open')))"}
-               "Sessions"]
+               {:type "button" :aria-expanded "false" :aria-controls "sessions-panel"}
+               [:span "Sessions"] [:span {:aria-hidden "true"} "⌄"]]
               (ui-render/trusted-fragment (sessions-fragment system session-id))
               (ui-render/trusted-fragment (session-detail-fragment system session-id))])
       :cron (ui-render/render-many

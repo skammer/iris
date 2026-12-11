@@ -51,8 +51,8 @@ document.addEventListener("datastar-fetch", ({ detail }) => {
     if (type === "retrying" || type === "error") el.setConnection("retrying");
     if (type === "retries-failed") el.setConnection("failed");
     if (type === "datastar-patch-elements") el.setConnection("connected");
-  } else if (type === "retries-failed" && el?.isConnected) {
+  } else if (type === "retries-failed" && el?.isConnected && !el.closest("#chat-form, #cron-workspace, [data-route], #create-session-form")) {
     const notice = document.getElementById("connection-notice");
-    if (notice) { notice.hidden = false; notice.textContent = "Request failed. Please retry the action. Your draft is kept."; }
+    if (notice) { notice.hidden = false; notice.textContent = "Request failed. Please retry the action."; }
   }
 });

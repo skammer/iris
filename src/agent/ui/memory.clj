@@ -20,16 +20,16 @@
 (defn- memory-surface-row [{surface-name :name surface-type :type
                             :keys [writable enabled paths default-limit max-limit]}]
   [:tr
-   [:td.code (name surface-name)]
-   [:td.code (name surface-type)]
-   [:td (compact-bool writable)]
-   [:td (cond
+   [:td.code {:data-label "Surface"} (name surface-name)]
+   [:td.code {:data-label "Type"} (name surface-type)]
+   [:td {:data-label "Write"} (compact-bool writable)]
+   [:td {:data-label "On"} (cond
           (nil? enabled) "-"
           (seq? enabled) (compact-bool (seq enabled))
           :else (compact-bool enabled))]
-   [:td.code (str (or default-limit "-")
+   [:td.code {:data-label "Limit"} (str (or default-limit "-")
                   (when max-limit (str "/" max-limit)))]
-   [:td.code (when (seq paths) (str/join "\n" paths))]])
+   [:td.code {:data-label "Paths"} (when (seq paths) (str/join "\n" paths))]])
 
 (defn- error-result [title {:keys [input query opts args error details]}]
   [:div
@@ -302,7 +302,7 @@
           [:details {:id (str "memory-update-" (:id proposal))
                      "data-preserve-attr" "open"}
            [:summary
-            {"data-on:click" (str "@get('/ui/memory/updates/" (:id proposal) "/detail')")}
+            {"data-on:click" (ui-render/detail-request (str "/ui/memory/updates/" (:id proposal) "/detail"))}
             "View diff"]
            [:div {:id (str "memory-update-detail-" (:id proposal))} "Loading diff…"]]
           [:footer.memory-note-actions

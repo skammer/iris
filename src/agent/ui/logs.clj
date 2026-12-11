@@ -32,7 +32,7 @@
      [:div.empty-line "none"])])
 
 (defn- event-log-detail [{:keys [id event-type entity-type entity-id created-at payload]}]
-  [:div.log-record__detail {:id (str "log-detail-event-" id)}
+  [:div.log-record__detail {:id (str "log-detail-event-" id) :data-loaded "true"}
    [:dl.log-record__metadata
     [:div [:dt "Event"] [:dd event-type]]
     [:div [:dt "Entity"] [:dd (or entity-type "system")]]
@@ -49,7 +49,7 @@
    {:id (str "log-record-event-" id)
     "data-preserve-attr" "open"}
    [:summary.log-record__summary
-    {"data-on:click" (str "@get('/ui/logs/event/" id "/detail')")}
+    {"data-on:click" (ui-render/detail-request (str "/ui/logs/event/" id "/detail"))}
     (log-state "event" "log-state--neutral")
     [:span.log-record__event event-type]
     [:span.log-record__source (or entity-type "system")]
@@ -63,7 +63,7 @@
     [:div.empty-line "Loading details…"]]])
 
 (defn- trace-log-detail [{:keys [id event-type timestamp turn-id channel model error-message payload]}]
-  [:div.log-record__detail {:id (str "log-detail-trace-" id)}
+  [:div.log-record__detail {:id (str "log-detail-trace-" id) :data-loaded "true"}
    [:dl.log-record__metadata
     [:div [:dt "Event"] [:dd event-type]]
     [:div [:dt "Turn ID"]
@@ -86,7 +86,7 @@
      {:id (str "log-record-trace-" id)
       "data-preserve-attr" "open"}
      [:summary.log-record__summary
-      {"data-on:click" (str "@get('/ui/logs/trace/" id "/detail')")}
+      {"data-on:click" (ui-render/detail-request (str "/ui/logs/trace/" id "/detail"))}
       (log-state state-label state-class)
       [:span.log-record__event event-type]
       [:span.log-record__source (or channel "runtime")]

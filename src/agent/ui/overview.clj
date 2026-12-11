@@ -16,7 +16,7 @@
   (let [values (mapv metric days)
         peak (apply max 1 values)
         total (reduce + 0 values)]
-    [:span.overview-activity
+    [:span.overview-activity {:data-empty (str (zero? total))}
      [:svg.overview-activity__chart
       {:viewBox "0 0 140 44" :preserveAspectRatio "none"
        :role "img" :aria-label (str label ": " total " over 7 UTC days, including today")}

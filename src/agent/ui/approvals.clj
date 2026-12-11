@@ -112,7 +112,7 @@
       :data-status status
       "data-preserve-attr" "open"}
      [:summary.approval-record__summary
-      {"data-on:click" (str "@get('/ui/tool-approvals/" id "/detail')")}
+      {"data-on:click" (ui-render/detail-request (str "/ui/tool-approvals/" id "/detail"))}
       (approval-status status)
       [:span.approval-record__tool tool-name]
       [:span.approval-record__requester

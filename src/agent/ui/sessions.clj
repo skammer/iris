@@ -63,19 +63,23 @@
                                "&client_id=' + window.irisUiClientId, {requestCancellation: window.irisRouteController})"))]
      (ui-render/render
       [:aside#sessions-panel.panel.sessions-sidebar
-       {"data-on-interval__duration.15s"
-        (str "document.hidden || el.contains(document.activeElement) || "
+       {"data-on:iris-open" (page-request offset)
+        "data-on-interval__duration.15s"
+        (str "document.hidden || !el.getClientRects().length || el.contains(document.activeElement) || "
              "window.location.pathname !== document.getElementById('router-state')?.dataset.routePath || "
              (page-request offset))}
        ;; datastar-fetch events are dispatched on document for EVERY fetch on
        ;; the page; evt.detail.el identifies the initiator. Guarding on it is
        ;; the only way a reset doesn't fire for unrelated polls and patches.
        [:form#create-session-form.create-session-form
-        {"data-on:submit" "@post('/ui/sessions', {contentType: 'form', selector: '#create-session-form'})"
-         "data-on:datastar-fetch" "evt.detail.el === el && evt.detail.type === 'finished' && el.reset()"
+        {"data-on:submit" "@post('/ui/sessions', {contentType: 'form', selector: '#create-session-form', retry: 'never'})"
+         "data-on:datastar-fetch" "evt.detail.el === el && evt.detail.type === 'datastar-patch-elements' && el.reset()"
          "data-indicator" "createSessionLoading"}
         [:div.compact-form-row
-         [:input {:type "text"
+         [:button {:type "submit" "data-attr:disabled" "$createSessionLoading"} "New chat"]
+         [:details.new-session-project
+          [:summary "Project"]
+          [:input {:type "text"
                   :name "project_id"
                   :list "session-project-ids"
                   "data-on:input__debounce.200ms" "@get('/ui/sessions/projects?prefix=' + encodeURIComponent(el.value))"
@@ -84,10 +88,7 @@
                   :aria-label "Project for new session"
                   :maxlength "64"
                   :pattern "[a-z0-9][a-z0-9._-]{0,63}"
-                  :autocomplete "off"}]
-         [:button {:type "submit"
-                   "data-attr:disabled" "$createSessionLoading"}
-          "New"]]
+                  :autocomplete "off"}]]]
         (ui-render/trusted-fragment (session-projects-fragment system ""))]
        [:div.session-sidebar-heading
         [:h2 "Sessions"]
@@ -170,6 +171,7 @@
 
 (defn- session-live-request [session-id initial?]
   (str "@get('/ui/session/live?session_id=" (ui-render/url-encode session-id)
+       "&stream_format=delta"
        (if initial? "&snapshot_id=' + el.dataset.snapshotId + '" "&resync=true")
        "&client_id=' + window.irisUiClientId, "
        "{requestCancellation: window.irisChatStreamController, openWhenHidden: true, "
@@ -239,15 +241,12 @@
              "Close"]]
            [:div#tool-detail-sidebar-body.tool-detail-sidebar__body
             [:div.empty "Select tool row."]]]
-          ;; @post serializes the FormData synchronously, so el.reset() right
-          ;; after it deterministically clears the prompt (and any attached
-          ;; image) without depending on submit-listener ordering.
-          [:iris-chat-composer {:data-session-id (:id session)}
+          [:iris-chat-composer {:data-session-id (:id session) :id (str "composer-" (:id session))}
           [:div.connection-status {:hidden true :role "status" :data-connection-status true}
            [:span "Connection lost."]
            [:button {:type "button" :data-chat-reconnect true} "Reconnect"]]
           [:form#chat-form
-           {"data-on:submit" "@post('/ui/chat', {contentType: 'form'}); el.reset()"
+           {"data-on:submit" "@post('/ui/chat', {contentType: 'form', retry: 'never'})"
             "data-indicator" "chatLoading"
             "data-class:is-loading" "$chatLoading"
             "data-skill-autocomplete" "true"
@@ -258,6 +257,9 @@
                     :type "hidden"
                     :name "session_id"
                     :value (:id session)}]
+           [:input {:type "hidden" :name "stream_format" :value "delta"}]
+           [:div.chat-error {:hidden true :role "alert"}]
+           [:div.chat-files {:aria-live "polite"}]
            [:textarea.chat-input {:name "prompt"
                                   :data-skill-input "true"
                                   :data-submit-on-enter "true"

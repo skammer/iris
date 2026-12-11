@@ -405,8 +405,8 @@ chat-stream {
   --workspace-ink: var(--card-yellow-ink);
 }
 .workspace-content--red {
-  --workspace-bg: var(--card-red);
-  --workspace-ink: var(--card-red-ink);
+  --workspace-bg: #291f25;
+  --workspace-ink: #fff1f4;
 }
 .workspace-content--sky,
 .workspace-content--violet,
@@ -420,7 +420,7 @@ chat-stream {
 .workspace-content--red {
   --success: #dff5e6;
   --warning: #fff0b8;
-  --danger: var(--workspace-ink);
+  --danger: #ff8296;
   --info: var(--workspace-ink);
 }
 .workspace-content > .workspace-grid,
@@ -1560,6 +1560,54 @@ iris-markdown {
   background: var(--surface-raised);
   color: var(--warning);
 }
+.new-session-project summary {
+  cursor: pointer;
+  font-size: 12px;
+  padding: 9px 0;
+}
+.compact-form-row:has(.new-session-project[open]) {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+}
+.new-session-project input {
+  width: 100%;
+}
+.chat-files,
+.chat-error {
+  grid-column: 1 / -1;
+  font-size: 12px;
+}
+.chat-error {
+  color: var(--warning);
+}
+.chat-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 100px;
+  overflow-y: auto;
+}
+.chat-files:empty,
+.chat-error[hidden] {
+  display: none;
+}
+.chat-files button {
+  text-transform: none;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.live-text {
+  white-space: pre-wrap;
+}
+#connection-notice {
+  max-width: calc(100vw - 16px);
+  border: 1px solid var(--border-visible);
+  border-radius: var(--radius-md);
+}
+[data-route][aria-busy=true] {
+  cursor: progress;
+  opacity: .7;
+}
 
 /* frontend/styles/workspaces.css */
 #chat-form.is-loading button[type=submit] {
@@ -2601,7 +2649,7 @@ button.row--link:focus-visible {
 .overview-action-tile {
   position: relative;
   min-width: 0;
-  min-height: 126px;
+  min-height: 100px;
   display: grid;
   grid-template: auto 1fr / auto minmax(0, 1fr);
   gap: var(--space-3);
@@ -2648,11 +2696,10 @@ button.row--link:focus-visible {
 }
 .overview-action-tile__copy small {
   margin-top: 4px;
-  overflow: hidden;
   color: var(--text-secondary);
-  font-size: 9px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 .overview-action-tile__arrow {
   position: absolute;
@@ -2789,6 +2836,9 @@ button.row--link:focus-visible {
 .overview-operations .board-section {
   min-height: 148px;
   align-content: start;
+}
+.overview-activity[data-empty=true] .overview-activity__chart {
+  display: none;
 }
 
 /* frontend/styles/approvals.css */
@@ -5132,9 +5182,6 @@ button.row--link:focus-visible {
   .session-kind-tabs {
     display: flex;
   }
-  .compact-form-row {
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
   .compact-form-row button,
   #chat-form > button,
   #chat-form > .chat-file-input {
@@ -5143,9 +5190,6 @@ button.row--link:focus-visible {
   .session-link {
     padding: 8px;
   }
-  .session-link strong {
-    font-size: 11px;
-  }
   .session-meta {
     display: block;
   }
@@ -5153,7 +5197,7 @@ button.row--link:focus-visible {
     padding: 12px;
   }
   #chat-form {
-    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-columns: auto auto minmax(0, 1fr);
     padding: 8px;
     gap: 6px;
   }
@@ -5186,7 +5230,26 @@ button.row--link:focus-visible {
     overflow: visible;
   }
   .overview-action-tile {
-    min-height: 108px;
+    min-height: 90px;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 10px;
+  }
+  .overview-action-tile__mark {
+    display: none;
+  }
+  .overview-action-tile__copy {
+    padding-right: 0;
+  }
+  .overview-action-tile__copy strong {
+    padding-right: 12px;
+  }
+  .overview-action-tile__arrow {
+    top: 8px;
+    right: 7px;
+  }
+  .overview-action-grid .overview-action-tile:last-child {
+    grid-column: 1 / -1;
   }
   .runtime-card__header {
     align-items: flex-start;
@@ -5232,15 +5295,29 @@ button.row--link:focus-visible {
     display: none;
   }
   .chat-sessions-toggle {
-    display: block;
-    text-align: left;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 38px;
     text-transform: none;
+    font-size: 13px;
+  }
+  .chat-sessions-toggle[aria-expanded=true] span:last-child {
+    transform: rotate(180deg);
   }
   .chat-workspace #sessions-panel {
     display: none;
   }
-  .workspace-grid.chat-workspace--sessions-open {
-    grid-template-rows: auto minmax(150px, 35%) minmax(0, 1fr);
+  .chat-workspace--sessions-open #session-detail-panel {
+    display: none;
+  }
+  .session-kind-tab,
+  .session-pagination button {
+    min-height: 38px;
+    min-width: 40px;
+  }
+  .session-link strong {
+    font-size: 13px;
   }
   .chat-workspace--sessions-open #sessions-panel {
     display: grid;
@@ -5272,12 +5349,30 @@ button.row--link:focus-visible {
   .tool-row__id {
     display: none;
   }
-  .shell-nav.ui-card-tabs {
-    overflow-x: auto;
-    overflow-y: hidden;
+  #chat-form > button[type=submit] {
+    grid-column: 3;
+    min-width: 0;
+    background: var(--text-primary);
+    color: var(--surface);
+  }
+  #chat-form > button[type=submit]:disabled {
+    opacity: .5;
+  }
+  #chat-form > button,
+  #chat-form > .chat-file-input {
+    min-height: 42px;
   }
   .shell-nav.ui-card-tabs .ui-card-tab-list {
-    min-width: 490px;
+    padding-inline: 5px;
+  }
+  .shell-nav.ui-card-tabs .ui-card-tab-list {
+    mask-image:
+      linear-gradient(
+        90deg,
+        transparent,
+        black 5px,
+        black calc(100% - 5px),
+        transparent);
   }
   .shell-nav.ui-card-tabs .ui-card-tab {
     min-width: 70px;
@@ -5285,6 +5380,40 @@ button.row--link:focus-visible {
   .shell-nav .ui-card-tab__label {
     font-size: 10px;
     max-width: none;
+  }
+}
+@media (max-width: 480px) {
+  .shell-header .status-block:nth-child(n+2) {
+    display: none;
+  }
+  .memory-table tbody {
+    display: grid;
+    gap: 12px;
+  }
+  .memory-table thead {
+    display: none;
+  }
+  .memory-table tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .memory-table td {
+    min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .memory-table td::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--text-secondary);
+    font-size: 10px;
+    text-transform: uppercase;
+  }
+  .memory-table td:last-child {
+    grid-column: 1 / -1;
+  }
+  .memory-table td:last-child:empty {
+    display: none;
   }
 }
 

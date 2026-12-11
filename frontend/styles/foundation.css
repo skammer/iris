@@ -379,7 +379,7 @@ chat-stream {
 .workspace-content--mint { --workspace-bg: var(--card-mint); --workspace-ink: var(--card-mint-ink); }
 .workspace-content--black { --workspace-bg: var(--card-black); --workspace-ink: var(--card-black-ink); }
 .workspace-content--yellow { --workspace-bg: var(--card-yellow); --workspace-ink: var(--card-yellow-ink); }
-.workspace-content--red { --workspace-bg: var(--card-red); --workspace-ink: var(--card-red-ink); }
+.workspace-content--red { --workspace-bg: #291f25; --workspace-ink: #fff1f4; }
 
 .workspace-content--sky,
 .workspace-content--violet,
@@ -394,7 +394,7 @@ chat-stream {
 .workspace-content--red {
   --success: #dff5e6;
   --warning: #fff0b8;
-  --danger: var(--workspace-ink);
+  --danger: #ff8296;
   --info: var(--workspace-ink);
 }
 

@@ -73,7 +73,7 @@
 .overview-action-tile {
   position: relative;
   min-width: 0;
-  min-height: 126px;
+  min-height: 100px;
   display: grid;
   grid-template: auto 1fr / auto minmax(0, 1fr);
   gap: var(--space-3);
@@ -125,11 +125,10 @@
 
 .overview-action-tile__copy small {
   margin-top: 4px;
-  overflow: hidden;
   color: var(--text-secondary);
-  font-size: 9px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .overview-action-tile__arrow {
@@ -287,3 +286,4 @@
   min-height: 148px;
   align-content: start;
 }
+.overview-activity[data-empty=true] .overview-activity__chart { display: none; }
