@@ -18,6 +18,15 @@ class RetryTests(unittest.TestCase):
         self.enterContext(patch.object(hn.time, "monotonic", return_value=0))
         return hn.listing(hn.HN, deadline)
 
+    def test_five_second_spacing(self):
+        hn = self.hn
+        with patch.object(hn, "_next_hn_request", 0), patch.object(hn.time, "sleep") as sleep:
+            with patch.object(hn.time, "monotonic", side_effect=[100, 100, 101, 105]):
+                hn.pace_hn()
+                hn.pace_hn()
+            sleep.assert_called_once_with(4)
+            self.assertEqual(hn._next_hn_request, 110)
+
     def test_temporary_limits(self):
         err = self.hn.HTTPStatusError
         self.assertEqual(self.simulate([err(429, "best", "3"), err(503, "best", None), "ok"]), "ok")

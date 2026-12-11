@@ -37,7 +37,7 @@ def pace_hn():
         delay = _next_hn_request - time.monotonic()
         if delay > 0:
             time.sleep(delay)
-        _next_hn_request = time.monotonic() + 0.5
+        _next_hn_request = time.monotonic() + 5.0
 
 
 def fetch(url):
@@ -125,7 +125,7 @@ def listing(url, deadline):
 
 def stories():
     # Share a retry window across both mandatory pages within the cron shell timeout.
-    deadline = time.monotonic() + 12
+    deadline = time.monotonic() + 60
     page, _ = listing(HN, deadline)
     rows = parse(page).xpath("//tr[@class='athing submission']")
     if not rows:
