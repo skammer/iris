@@ -137,3 +137,13 @@
       (is (= [["a" false]] @calls))
       (is (nil? (service/streaming-state system "a")))
       (finally (service/stop! svc)))))
+
+(deftest turn-timing-excludes-thinking-and-synthetic-status
+  (let [start (System/nanoTime)
+        sink (subscribers/with-turn-timing identity nil start)]
+    (sink {:event-type :message-update :payload {:thinking-delta "thinking"}})
+    (sink {:event-type :message-update :payload {:synthetic? true :delta "status"}})
+    (let [timing (get-in (sink {:event-type :agent-end :payload {}}) [:payload :timing-ms])]
+      (is (zero? (:turn-start timing)))
+      (is (not (contains? timing :first-content)))
+      (is (<= 0 (:agent-end timing))))))

@@ -30,6 +30,8 @@
         (is (some #{"message-update"} (map :event-type events)))
         (is (some #{"turn-end"} (map :event-type events)))
         (is (some #{"message-end"} (map :event-type events)))
+        (let [timing (some #(when (= "agent-end" (:event-type %)) (get-in % [:payload :timing-ms])) events)]
+          (is (<= 0 (:turn-start timing) (:agent-start timing) (:first-content timing) (:agent-end timing))))
         (is (= :invoke (:mode (first @requests)))))
       (finally
         (io/delete-file path true)))))

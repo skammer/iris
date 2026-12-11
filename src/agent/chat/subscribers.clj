@@ -8,7 +8,8 @@
    [agent.chat.util :as chat-util]
    [agent.logging :as logging]
    [agent.runtime.cancel :as cancel]
-   [agent.runtime.compaction :as compaction]))
+   [agent.runtime.compaction :as compaction]
+   [agent.util :as util]))
 
 (defn- publish-observation! [event f]
   (try
@@ -35,6 +36,25 @@
                                                     e
                                                     {:trigger-event-type (:event-type event)})))))
     (publish-observation! event #(chat-util/emit! system event))))
+
+(defn with-turn-timing
+  "Record cumulative milestones on the existing terminal event. The flusher
+   serializes calls. Content is measured before transport and excludes thinking."
+  [sink queued-at-ns turn-start-ns]
+  (let [origin (or queued-at-ns turn-start-ns)
+        timing (volatile! {:turn-start (/ (double (- turn-start-ns origin)) 1e6)})]
+    (fn [{:keys [event-type payload] :as event}]
+      (case event-type
+        :agent-start (vswap! timing assoc :agent-start (util/duration-ms origin))
+        :message-update (when (and (nil? (:first-content @timing))
+                                   (not (:synthetic? payload))
+                                   (string? (:delta payload)) (seq (:delta payload)))
+                          (vswap! timing assoc :first-content (util/duration-ms origin)))
+        nil)
+      (sink (if (= :agent-end event-type)
+              (assoc-in event [:payload :timing-ms]
+                        (assoc @timing :agent-end (util/duration-ms origin)))
+              event)))))
 
 (defn- content-block-thinking [content-blocks]
   (not-empty

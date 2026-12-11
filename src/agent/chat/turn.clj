@@ -531,7 +531,8 @@
    prepare inputs -> subscribe -> run loop -> finalize."
   [system {:keys [session-id on-delta on-thinking-delta on-tool-call stream? context skip-title?
                   submission-scope user-answer-channel] :as opts}]
-  (let [{:keys [request-id prompt chat-profile tool-bundle allowed-tools] :as env} (prepare-turn-env system opts)
+  (let [turn-start-ns (System/nanoTime)
+        {:keys [request-id prompt chat-profile tool-bundle allowed-tools] :as env} (prepare-turn-env system opts)
         workspace-root (or (:workspace-root context) (:workspace-root chat-profile))
         answer-channel (when (and session-id (:request-attempt-id context) (= :chat (:permission-profile env)))
                          (case submission-scope
@@ -564,7 +565,8 @@
                      {:operation :tool-call-callback
                       :f (subscribers/tool-call-subscriber on-tool-call)}]
         flusher (chat-streaming/stream-delta-flusher
-                 (subscribers/loop-event-sink system subscribers)
+                 (subscribers/with-turn-timing (subscribers/loop-event-sink system subscribers)
+                                               (::queued-at-ns opts) turn-start-ns)
                  (get-in system [:chat-service :stream-flush-scheduler]))
         event-sink (:emit! flusher)
         telegram-route (:telegram-handoff-route opts)
