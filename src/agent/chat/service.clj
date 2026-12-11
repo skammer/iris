@@ -51,6 +51,7 @@
                                (daemon-thread-factory "iris-chat-stream-flush"))
       :turn-executor (bounded-executor (:max-concurrent-turns limits) (:max-pending-turns limits)
                                       "iris-chat-turn" manager-lock pending-workers)
+      :title-executor (bounded-executor 1 32 "iris-chat-title" manager-lock pending-workers)
       :loop-executor (bounded-executor 4 16 "iris-chat-loop" manager-lock pending-workers)
       :limits limits
       :loop-state (loop-support/create-service)
@@ -139,20 +140,31 @@
 (defn deliver-stopped! [{:keys [request-id] :as item}]
   (settle-item! item {:result (stopped-result request-id)}))
 
-(defn submit! [service f]
+(defn- submit-worker! [service executor f]
   (locking (:manager-lock service)
     (ensure-running! service)
     (let [task (bound-fn [] (f))]
       (swap! (:pending-workers service) inc)
       (try
-        (.submit (:turn-executor service)
+        (.submit ^ThreadPoolExecutor executor
                  ^Callable (reify Callable (call [_] (task))))
         (catch RejectedExecutionException e
           (swap! (:pending-workers service) dec)
           (throw (ex-info "Chat executor is full or stopped" {:type :chat-overloaded} e)))))))
 
+(defn submit! [service f]
+  (submit-worker! service (:turn-executor service) f))
+
 (defn submit-loop! [service f]
-  (with-admission! service #(submit! (assoc service :turn-executor (:loop-executor service)) f)))
+  (with-admission! service #(submit-worker! service (:loop-executor service) f)))
+
+(defn submit-title! [service f]
+  ;; Title generation is optional. A later turn retries if the title is still blank.
+  (try
+    (with-admission! service #(submit-worker! service (:title-executor service) f))
+    (catch clojure.lang.ExceptionInfo error
+      (when-not (#{:chat-overloaded :chat-service-stopped :chat-draining} (:type (ex-data error)))
+        (throw error)))))
 
 (defn- interrupt-pending! [executor]
   (let [pending (.shutdownNow executor)]
@@ -160,8 +172,11 @@
       (.cancel task true))
     pending))
 
+(defn- executors [service]
+  ((juxt :turn-executor :loop-executor :title-executor :stream-flush-scheduler) service))
+
 (defn await-termination! [service]
-  (doseq [executor [(:turn-executor service) (:loop-executor service) (:stream-flush-scheduler service)]]
+  (doseq [executor (executors service)]
     (while (not (.awaitTermination executor 1 TimeUnit/SECONDS)))))
 
 (defn stop!
@@ -187,6 +202,7 @@
       (doseq [worker workers]
         (.cancel worker true))
       (interrupt-pending! (:loop-executor service))
+      (interrupt-pending! (:title-executor service))
       (when-let [scheduler (:stream-flush-scheduler service)]
         (.shutdown scheduler)
         (when-not (.awaitTermination scheduler 1 TimeUnit/SECONDS)
@@ -199,9 +215,9 @@
               (deliver-stopped! item)))
           (.awaitTermination executor 1 TimeUnit/SECONDS)))
       (.awaitTermination (:loop-executor service) 1 TimeUnit/SECONDS)
+      (.awaitTermination (:title-executor service) 1 TimeUnit/SECONDS)
       (cond-> {:stopped true}
-        (not-every? #(.isTerminated %) [(:turn-executor service) (:loop-executor service)
-                                      (:stream-flush-scheduler service)])
+        (not-every? #(.isTerminated %) (executors service))
         (assoc :settled? false)))
     {:stopped false}))
 

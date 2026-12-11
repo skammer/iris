@@ -342,10 +342,12 @@
                                     (owns-chat-stream? system client-id session-id))
                               pending (or pending (async/timeout 50))))
 
-                     (and (or (title-updated-event? event session-id)
-                              (and (not= session-id (history-session system client-id)) (transcript-changed-event? event session-id))
-                              (status-changed-event? event session-id))
-                          (not (owns-chat-stream? system client-id session-id)))
+                     ;; A background title can arrive while the POST stream is closing.
+                     (or (title-updated-event? event session-id)
+                         (and (not (owns-chat-stream? system client-id session-id))
+                              (or (and (not= session-id (history-session system client-id))
+                                       (transcript-changed-event? event session-id))
+                                  (status-changed-event? event session-id))))
                      (when (streaming/send-datastar-patch!
                             ctx
                             (cond

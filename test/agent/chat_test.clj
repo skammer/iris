@@ -2,6 +2,7 @@
   (:require
    [agent.chat.test-support :refer [->FailingProvider ->PlannerProvider message-text temp-db-path temp-dir test-system]]
    [agent.chat :as chat]
+   [agent.chat.service :as service]
    [agent.persistence.sqlite :as sqlite]
    [agent.sessions.service :as sessions]
    [agent.system.components :as components]
@@ -246,3 +247,41 @@
                   events)))
       (finally
         (io/delete-file path true)))))
+
+(deftest slow-title-does-not-delay-answer-or-next-turn
+  (let [started (promise)
+        release (promise)
+        title-calls (atom [])
+        titles (->PlannerProvider (atom [(delay (deliver started true) @release)]) title-calls)
+        system (assoc (test-system ":memory:" (->PlannerProvider (atom ["one" "two"]) (atom [])) identity)
+                      :note-llm-provider titles)
+        {:keys [store chat-service]} system
+        id (:id (sessions/create-session! system nil))
+        submit #(chat/submit-turn! system {:session-id id :messages [{:role "user" :content %}]})]
+    (try
+      (let [answer (submit "first")]
+        (is (deref started 3000 false))
+        (is (= "one" (get-in (deref answer 2000 nil) [:result :content])))
+        (is (= "two" (get-in (deref (submit "second") 2000 nil) [:result :content])))
+        (is (not (service/await-drained! chat-service 10)))
+        (deliver release "Background title")
+        (is (service/await-drained! chat-service 3000))
+        (is (= "Background title" (:title (sqlite/get-session store id))))
+        (is (= 1 (count @title-calls))))
+      (finally
+        (deliver release "released")
+        (chat/stop! chat-service)
+        (sqlite/close-store! store)))))
+
+(deftest unavailable-title-worker-does-not-fail-completed-chat
+  (let [system (test-system ":memory:" (->PlannerProvider (atom ["done"]) (atom [])) identity)
+        {:keys [store chat-service]} system
+        id (:id (sessions/create-session! system nil))]
+    (try
+      (.shutdown (:title-executor chat-service))
+      (is (= "done" (:content (chat/run! system {:session-id id :messages [{:role "user" :content "hi"}]}))))
+      (is (service/await-drained! chat-service 3000))
+      (is (nil? (:title (sqlite/get-session store id))))
+      (finally
+        (chat/stop! chat-service)
+        (sqlite/close-store! store)))))

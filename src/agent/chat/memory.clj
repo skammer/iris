@@ -3,7 +3,6 @@
   (:require
    [agent.chat.util :as util]
    [agent.memory.recall :as recall]
-   [agent.persistence.sqlite :as sqlite]
    [agent.prompts :as prompts]
    [agent.runtime.cancel :as cancel]
    [cheshire.core :as json]
@@ -30,23 +29,20 @@
         (seq (:results value*)) (recur (update value* :results pop))
         :else (json/generate-string (assoc value* :truncated true :results []))))))
 
-(defn recall-memory [system session-id query request-id user-message-id cancellation-token]
+(defn recall-memory [system session-id project-id query request-id user-message-id cancellation-token]
   (try
     (cancel/throw-if-cancelled! cancellation-token)
     (if-let [memory-service (:memory-service system)]
       (if-not (str/blank? (or query ""))
-        (let [metadata (:metadata (sqlite/get-session (:store system) session-id))
-              project-id (:project-id metadata)]
-          (recall/recall memory-service
-                         query
-                         (cond-> {:limit memory-result-limit
-                                  :session-id session-id
-                                  :entity-type :session
-                                  :entity-id session-id
-                                  :exclude-message-id user-message-id
-                                  :cancellation-token cancellation-token
-                                  :scope {:type :session :id session-id}}
-                           project-id (assoc :project-id (str project-id)))))
+        (recall/recall memory-service query
+                       (cond-> {:limit memory-result-limit
+                                :session-id session-id
+                                :entity-type :session
+                                :entity-id session-id
+                                :exclude-message-id user-message-id
+                                :cancellation-token cancellation-token
+                                :scope {:type :session :id session-id}}
+                         project-id (assoc :project-id (str project-id))))
         empty-recall)
       empty-recall)
     (catch Exception e

@@ -255,9 +255,8 @@
               (assoc packed :max-output-tokens (min output-limit remaining))))
           packed)))))
 
-(defn- context-injectors [system session-id prompt recall workspace-root template submission-scope]
+(defn- context-injectors [system session prompt recall workspace-root template submission-scope]
   (let [iris-context (iris-context-messages system)
-        session (when session-id (sqlite/get-session (:store system) session-id))
         mode-messages (prompts/apply-mode [] (:active-mode session))
         telegram-history (when (= :telegram submission-scope)
                            (telegram-sessions/previous-dialogue-context (:store system) session))
@@ -305,9 +304,11 @@
         history (if session-id
                   (history/session-messages system session-id)
                   (llm-messages/messages->internal messages))
+        session (when session-id (sqlite/get-session (:store system) session-id))
         recall (if skip-memory?
                  {}
-                 (chat-memory/recall-memory system session-id prompt request-id
+                 (chat-memory/recall-memory system session-id (get-in session [:metadata :project-id])
+                                            prompt request-id
                                             (:id user-message) cancellation-token))
         _ (cancel/throw-if-cancelled! cancellation-token)
         chat-profile* (or chat-profile (config/chat-profile config))
@@ -336,7 +337,8 @@
      :user-message user-message
      :history history
      :recall recall
-     :context-injectors (context-injectors system session-id prompt recall
+     :default-title? (chat-title/default-title? session)
+     :context-injectors (context-injectors system session prompt recall
                                            (or (get-in opts [:context :workspace-root])
                                                (:workspace-root chat-profile*))
                                            template (:submission-scope opts))
@@ -598,8 +600,10 @@
                                                             {:event-sink event-sink
                                                              :ops ops
                                                              :on-thinking-delta on-thinking-delta}))]
-        (when-not (or skip-title? (= :user-answer-required (:stop-reason result)))
-          (chat-title/maybe-generate-title! system session-id request-id))
+        (when (and (:default-title? env) (not skip-title?) (not (:cancelled? result))
+                   (not (:error? result)) (not= :user-answer-required (:stop-reason result)))
+          (service/submit-title! (:chat-service system)
+                                 #(chat-title/maybe-generate-title! system session-id request-id)))
         (assoc result :stream? (boolean (or stream? on-delta))))
       (finally
         (try
