@@ -22,6 +22,7 @@
 (def list-messages messages/list-messages)
 (def tool-detail-messages messages/tool-detail-messages)
 (def count-messages messages/count-messages)
+(def recent-transcript messages/recent-transcript)
 (def list-recent-messages messages/list-recent-messages)
 (def message-page messages/message-page)
 (def active-message-page messages/active-message-page)

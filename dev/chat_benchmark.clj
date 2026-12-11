@@ -62,8 +62,13 @@
           (assert (= "Auto" (:title (sqlite/get-session store id))))))
       (let [id (:id (sqlite/create-session! store "History"))
             text (apply str (repeat 4096 "a"))]
-        (dotimes [i 1000]
-          (sqlite/append-message! store id (if (even? i) "user" "assistant") text))
+        (let [first-id (:id (sqlite/append-message! store id "user" text))]
+          (doseq [i (range 1 1000)]
+            (sqlite/append-message! store id (if (even? i) "user" "assistant") text))
+          (measure "idle-80" 3 20 #(sqlite/list-messages-after store id {:after-id (+ first-id 919) :limit 80})))
+        (measure "count-via-full-history" 3 20 #(count (sqlite/list-messages store id)))
+        (measure "count-sql" 3 20 #(sqlite/count-messages store id))
+        (measure "transcript-80" 3 20 #(sqlite/recent-transcript store id {:limit 80}))
         (measure "history-1000" 3 20 #(sqlite/current-llm-context store id))
         (measure "ui-page-60-of-1000" 3 20 #(messages/active-message-page store id {:include-usage? true})))
       (finally

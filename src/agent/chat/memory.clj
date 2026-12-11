@@ -19,15 +19,19 @@
                     :vault-chunks 0}})
 
 (defn- compact-memory-json
-  "Serializes recalled memory to JSON, capped at memory-max-chars to keep
-   recall payloads bounded."
-  [value]
-  (loop [value* value]
-    (let [text (json/generate-string value*)]
+  "Keep a ranked prefix within the serialized character budget. The user's
+   original query is already in history, so omit its copy if it crowds out recall."
+  [{:keys [results] :as value}]
+  (loop [candidate (assoc (if (> (count (:query value)) memory-max-chars)
+                            (assoc (dissoc value :query) :truncated true)
+                            value)
+                          :results (vec (take memory-result-limit results)))]
+    (let [text (json/generate-string candidate)]
       (cond
         (<= (count text) memory-max-chars) text
-        (seq (:results value*)) (recur (update value* :results pop))
-        :else (json/generate-string (assoc value* :truncated true :results []))))))
+        (> (count (:results candidate)) 1) (recur (update candidate :results pop))
+        (:query candidate) (recur (assoc (dissoc candidate :query) :truncated true))
+        :else (json/generate-string {:truncated true :results []})))))
 
 (defn recall-memory [system session-id project-id query request-id user-message-id cancellation-token]
   (try

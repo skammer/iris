@@ -235,9 +235,7 @@
 (defn learn-session!
   [service session-id limit]
   (let [limit* (min 200 (max 1 (long (or limit 80))))
-        messages (->> (sqlite/list-messages (:store service) session-id)
-                      (filter #(contains? #{"user" "assistant"} (:role %)))
-                      (take-last limit*))
+        messages (sqlite/recent-transcript (:store service) session-id {:limit limit* :dialogue-only? true})
         transcript (str/join "\n\n"
                              (map #(str "[" (:id %) "] " (:role %) ": " (:content %))
                                   messages))]

@@ -42,7 +42,7 @@
 (defn- memory-status [system session-id]
   (let [notes (sqlite/count-vault-notes (:store system))
         chunks (sqlite/count-vault-chunks (:store system))
-        messages (count (sqlite/list-messages (:store system) session-id))]
+        messages (sqlite/count-messages (:store system) session-id)]
     (str "Memory: " notes " vault notes, " chunks " chunks, "
          messages " session messages.")))
 

@@ -67,20 +67,19 @@
     metadata_json (assoc :metadata (common/parse-json-string metadata_json))
     (pos? (int (or excluded_from_context 0))) (assoc :excluded-from-context? true)))
 
-(defn- message-entry-overrides [conn session-id]
+(defn- message-overrides [rows]
   (into {}
         (keep (fn [row]
                 (let [{:keys [type payload]} (entries/row->entry row)]
                   (when (and (= :message type) (:message-id payload))
                     [(:message-id payload)
-                     (select-keys payload [:content-blocks
-                                           :tool-calls
-                                           :tool-call-id
-                                           :metadata
-                                           :excluded-from-context?])]))))
-        (common/select-many conn
-                            (queries/list-session-entries-sqlvec {:session_id session-id})
-                            identity)))
+                     (select-keys payload [:content-blocks :tool-calls :tool-call-id
+                                           :metadata :excluded-from-context?])]))))
+        rows))
+
+(defn- message-entry-overrides [conn session-id]
+  (message-overrides
+   (common/select-many conn (queries/list-session-entries-sqlvec {:session_id session-id}) identity)))
 
 (defn- message-entry-overrides-for-ids [conn session-id message-ids]
   (if-not (seq message-ids)
@@ -90,19 +89,7 @@
                    "from session_entries where session_id = ? and type = 'message' "
                    "and cast(json_extract(payload_json, '$.\"message-id\"') as integer) "
                    "in (" placeholders ")")]
-      (into {}
-            (keep (fn [row]
-                    (let [{:keys [type payload]} (entries/row->entry row)]
-                      (when (and (= :message type) (:message-id payload))
-                        [(:message-id payload)
-                         (select-keys payload [:content-blocks
-                                               :tool-calls
-                                               :tool-call-id
-                                               :metadata
-                                               :excluded-from-context?])]))))
-            (common/select-many conn
-                                (into [sql session-id] message-ids)
-                                identity)))))
+      (message-overrides (common/select-many conn (into [sql session-id] message-ids) identity)))))
 
 (defn- merge-entry-overrides [message overrides]
   (if-let [entry (get overrides (:id message))]
@@ -151,6 +138,18 @@
                                        (queries/count-messages-sqlvec {:session_id session-id})
                                        identity))
                 0)))))
+
+(defn recent-transcript
+  "Same timeline as list-messages, with role filtering before LIMIT. No entry
+   overlays are needed for id, role or plain text."
+  [store session-id {:keys [dialogue-only? limit]}]
+  (common/with-connection
+   store
+   (fn [conn]
+     (let [query (queries/recent-transcript-sqlvec
+                  {:session_id session-id :dialogue_only (if dialogue-only? 1 0)
+                   :limit (common/bounded-limit limit 80 200)})]
+       (into [] (rseq (common/select-many conn query identity)))))))
 
 (defn list-recent-messages [store session-id limit]
   (common/with-connection
@@ -339,16 +338,12 @@
   (common/with-connection
     store
     (fn [conn]
-      (let [overrides (message-entry-overrides conn session-id)]
-        (mapv #(assoc (merge-entry-overrides (row->message %) overrides)
-                      :session-id session-id)
-              (common/select-many conn
-                                  (queries/list-messages-after-sqlvec
-                                   {:session_id session-id
-                                    :after_id (long (or after-id 0))
-                                    :through_id through-id
-                                    :limit (common/bounded-limit limit 80 200)})
-                                  identity))))))
+      (let [query (queries/list-messages-after-sqlvec
+                   {:session_id session-id :after_id (long (or after-id 0)) :through_id through-id
+                    :limit (common/bounded-limit limit 80 200)})
+            rows (common/select-many conn query row->message)
+            overrides (message-entry-overrides-for-ids conn session-id (mapv :id rows))]
+        (mapv #(assoc (merge-entry-overrides % overrides) :session-id session-id) rows)))))
 
 (defn update-message-runtime-flags-on-connection!
   [conn message-id {:keys [metadata excluded-from-context? session-id reparent-to-current-leaf? select-leaf?]}]

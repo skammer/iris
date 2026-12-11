@@ -87,6 +87,14 @@ select count(*) as n
 from messages
 where session_id = :session_id
 
+-- :name recent-transcript :? :*
+select id, role, content
+from messages
+where session_id = :session_id
+  and (:dialogue_only = 0 or role in ('user', 'assistant'))
+order by coalesce(json_extract(metadata_json, '$.activated-at'), created_at) desc, id desc
+limit :limit
+
 -- :name list-recent-messages :? :*
 select id, role, content, tool_calls, tool_call_id, metadata_json, excluded_from_context, created_at
 from (

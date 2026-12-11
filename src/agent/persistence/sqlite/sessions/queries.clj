@@ -17,6 +17,7 @@
          get-message-sqlvec
          get-tool-result-sqlvec
          count-messages-sqlvec
+         recent-transcript-sqlvec
          list-recent-messages-sqlvec
          message-usage-stats-sqlvec
          latest-message-usage-sqlvec
