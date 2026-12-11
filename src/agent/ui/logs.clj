@@ -21,8 +21,23 @@
           [:div.meta created-at]])]
       [:div.empty "No events yet."])]))
 
-(defn- log-state [label class-name]
-  [:span.log-state {:class class-name} label])
+(defn- failed-record? [{:keys [success event-type payload]}]
+  ;; Traces carry a boolean. Durable events encode the outcome in the
+  ;; event name or, for example on tool-execution-end, in the payload.
+  (if (boolean? success)
+    (false? success)
+    (or (false? (:success payload))
+        (#{"failed" "error"} (:status payload))
+        (re-find #"(?:^|[._-])(?:failed|error)$" (str event-type)))))
+
+(defn- log-state [record neutral-label]
+  (cond
+    (failed-record? record) [:span.log-state.log-state--failed "failed"]
+    (or (true? (:success record))
+        (= "succeeded" (get-in record [:payload :status]))
+        (re-find #"(?:^|[._-])succeeded$" (str (:event-type record))))
+    [:span.log-state.log-state--ok "ok"]
+    :else [:span.log-state.log-state--neutral neutral-label]))
 
 (defn- log-payload [payload]
   [:section.log-record__payload
@@ -44,13 +59,13 @@
     [:div [:dt "Created"] [:dd (or created-at "-")]]]
    (log-payload payload)])
 
-(defn- event-log-record [{:keys [id event-type entity-type entity-id created-at]}]
+(defn- event-log-record [{:keys [id event-type entity-type entity-id created-at] :as record}]
   [:details.log-record
    {:id (str "log-record-event-" id)
     "data-preserve-attr" "open"}
    [:summary.log-record__summary
     {"data-on:click" (ui-render/detail-request (str "/ui/logs/event/" id "/detail"))}
-    (log-state "event" "log-state--neutral")
+    (log-state record "event")
     [:span.log-record__event event-type]
     [:span.log-record__source (or entity-type "system")]
     [:span.log-record__context
@@ -77,25 +92,21 @@
     [:div [:dt "Error"] [:dd (or error-message "-")]]]
    (log-payload payload)])
 
-(defn- trace-log-record [{:keys [id event-type timestamp turn-id channel model success]}]
-  (let [[state-label state-class] (cond
-                                    (false? success) ["failed" "log-state--failed"]
-                                    (true? success) ["ok" "log-state--ok"]
-                                    :else ["trace" "log-state--neutral"])]
-    [:details.log-record
-     {:id (str "log-record-trace-" id)
-      "data-preserve-attr" "open"}
-     [:summary.log-record__summary
-      {"data-on:click" (ui-render/detail-request (str "/ui/logs/trace/" id "/detail"))}
-      (log-state state-label state-class)
-      [:span.log-record__event event-type]
-      [:span.log-record__source (or channel "runtime")]
-      [:span.log-record__context {:title (or model turn-id "-")}
-       (or model (some-> turn-id ui-render/short-id) "-")]
-      [:time {:datetime timestamp} (ui-render/short-timestamp timestamp)]
-      [:span.log-record__chevron {:aria-hidden "true"} "⌄"]]
-     [:div.log-record__detail {:id (str "log-detail-trace-" id)}
-      [:div.empty-line "Loading details…"]]]))
+(defn- trace-log-record [{:keys [id event-type timestamp turn-id channel model] :as record}]
+  [:details.log-record
+   {:id (str "log-record-trace-" id)
+    "data-preserve-attr" "open"}
+   [:summary.log-record__summary
+    {"data-on:click" (ui-render/detail-request (str "/ui/logs/trace/" id "/detail"))}
+    (log-state record "trace")
+    [:span.log-record__event event-type]
+    [:span.log-record__source (or channel "runtime")]
+    [:span.log-record__context {:title (or model turn-id "-")}
+     (or model (some-> turn-id ui-render/short-id) "-")]
+    [:time {:datetime timestamp} (ui-render/short-timestamp timestamp)]
+    [:span.log-record__chevron {:aria-hidden "true"} "⌄"]]
+   [:div.log-record__detail {:id (str "log-detail-trace-" id)}
+    [:div.empty-line "Loading details…"]]])
 
 (defn log-detail-fragment [source record]
   (ui-render/render
@@ -126,13 +137,13 @@
    (let [events (sqlite/list-events (:store system) {:limit limit})
         trace (:trace system)
         trace-health (runtime-trace/health-check trace)
-        trace-events (runtime-trace/load-events trace {:limit limit})
-        trace-failures (count (filter #(false? (:success %)) trace-events))]
+        trace-events (when (:enabled trace-health)
+                       (runtime-trace/load-events trace {:limit limit}))
+        failures (count (filter failed-record? (concat events trace-events)))]
      (ui-render/render
       [:section#logs-panel.panel.logs-page
       [:header.logs-page__header
-       [:div
-        [:h1 "Logs"]]
+       [:h1 "Logs"]
        [:div.panel-head__form
         [:span.badge (str "Latest " limit " per source")]
         [:button {:type "button"
@@ -142,8 +153,9 @@
        (for [[label value] [["Events" (count events)]
                             ["Trace entries" (count trace-events)]
                             ["Trace mode" (or (some-> (:mode trace-health) name) "none")]
-                            ["Failures" trace-failures]]]
-         [:div.log-metric
+                            ["Failures" failures]]]
+         [:div.log-metric {:class (when (and (= label "Failures") (pos? failures))
+                                    "log-metric--failed")}
           [:span.label label]
           [:strong (str value)]])]
       [:section.log-source
@@ -166,7 +178,7 @@
          [:div.log-trace-disabled
           [:strong "Trace disabled"]
           [:span "Enable rolling trace in local/dev configuration when diagnostic events are needed."]])]
-      (when (or (= (count events) limit) (= (count trace-events) limit))
+      (when (and (< limit 200) (or (= (count events) limit) (= (count trace-events) limit)))
         [:button.chat-history-more
          {:type "button"
           "data-on:click" (str "@get('/ui/logs?limit=" (min 200 (+ limit 20)) "')")}
