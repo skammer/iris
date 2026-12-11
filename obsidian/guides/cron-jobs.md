@@ -18,34 +18,12 @@ run gets a fresh persisted session with its own transcript.
 - Editing a job affects future runs only. An already claimed run uses its saved
   snapshot.
 
-## Hacker News digest
+## Operator workflows
 
-Operators can bind an existing job to a fixed collector in `:cron :hn-digests`.
-Use the job UUID as a string key and an argv vector beginning with the absolute
-executable path. The bundled collector selects stories present on both the current front page and the
-first HN Best page, sorted by score. The editor can omit thinly sourced stories. Article excerpts and leading top-level
-comments inform two brief Russian editorial paragraphs per story. Iris renders
-the original titles, links, scores and comment counts. An empty selection
-produces a short notice without calling the model.
-The job keeps its existing schedule, provider, and delivery policy. Use
-`always` for report delivery or `never` for local output.
-
-## Fixed workloads
-
-Operators can bind existing job UUIDs to `:cron :fixed-jobs`. These jobs keep
-their saved schedules and notification settings. The scheduler uses the
-configured workload instead of running the stored prompt as an agent turn.
-
-| Kind | Configuration | Behavior |
-|---|---|---|
-| `:codex-reset` | None | Reads the reset tracker once, calculates Moscow time, and compares with the last result. |
-| `:office-climate` | Absolute `:log-dir` | Reads eight Home Assistant sensors in one batch, adds one JSONL sample per run, and renders the report. |
-| `:daily-note` | Absolute `:vault-dir`, fixed `:sync-command`, optional `:hn-job-id` | Summarizes the last 24 hours without tools, writes or appends to the dated note, and synchronizes the vault. A scheduled midnight run covers the day that just ended. |
-| `:vault-sync` | Fixed `:sync-command` | Runs the vault sync once, including retries of unpushed commits after a clean working tree. |
-
-`:sync-command` is an argv vector beginning with an absolute executable.
-`scripts/cron-vault-sync.sh` takes the absolute vault directory and only
-pushes the vault's `master` branch to `origin/master`.
+Store editorial and operational instructions in the editable job prompt. A job
+can invoke installed skills and use the shell tool to run external scripts under
+its tool profile. Scripts, paths and shell allow rules belong to the operator.
+Job IDs identify records and do not select an execution strategy.
 
 ## Final result
 
