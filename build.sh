@@ -46,7 +46,7 @@ compile() {
 
 test() {
     log_info "Running tests..."
-    if clojure -M:test -e "(require 'agent.test-runner) (agent.test-runner/run-all-tests)"; then
+    if clojure -M:test -m agent.test-runner; then
         log_success "All tests passed"
     else
         log_error "Tests failed"
