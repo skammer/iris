@@ -602,4 +602,7 @@
           (chat-title/maybe-generate-title! system session-id request-id))
         (assoc result :stream? (boolean (or stream? on-delta))))
       (finally
-        ((:flush! flusher))))))
+        (try
+          ((:flush! flusher))
+          (finally
+            (service/clear-streaming! system session-id request-id)))))))

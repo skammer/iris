@@ -1,6 +1,8 @@
 (ns agent.chat.streaming-test
   (:require
+   [agent.chat.service :as service]
    [agent.chat.streaming :as streaming]
+   [agent.chat.subscribers :as subscribers]
    [clojure.test :refer [deftest is]])
   (:import
    (java.util.concurrent Executors)))
@@ -21,10 +23,12 @@
         event {:event-type :message-update
                :payload {:delta "a"}}]
     (try
+      ((:emit! flusher) (assoc-in event [:payload :delta] "first"))
+      (is (= ["first"] (mapv #(get-in % [:payload :delta]) @events)))
       ((:emit! flusher) event)
       ((:emit! flusher) (assoc-in event [:payload :delta] "b"))
-      (is (eventually #(= 1 (count @events))))
-      (is (= "ab" (get-in @events [0 :payload :delta])))
+      (is (eventually #(= 2 (count @events))))
+      (is (= "ab" (get-in @events [1 :payload :delta])))
       (finally
         (.shutdownNow scheduler)))))
 
@@ -35,10 +39,12 @@
         event {:event-type :message-update
                :payload {:delta "a"}}]
     (.shutdownNow scheduler)
+    ((:emit! flusher) (assoc-in event [:payload :delta] "first"))
+    (is (= ["first"] (mapv #(get-in % [:payload :delta]) @events)))
     ((:emit! flusher) event)
     ((:emit! flusher) (assoc-in event [:payload :delta] "b"))
-    (is (eventually #(= 1 (count @events))))
-    (is (= "ab" (get-in @events [0 :payload :delta])))))
+    (is (eventually #(= 2 (count @events))))
+    (is (= "ab" (get-in @events [1 :payload :delta])))))
 
 (deftest stream-delta-flusher-coalesces-thinking-separately-test
   (let [events (atom [])
@@ -104,3 +110,30 @@
         (deliver release-tail true)
         (when-let [task @terminal] (deref task 2000 nil))
         (.shutdownNow scheduler)))))
+
+(deftest first-content-follows-thinking-and-resets-for-each-message
+  (let [events (atom [])
+        emit! (:emit! (streaming/stream-delta-flusher #(swap! events conj %)))
+        thinking {:event-type :message-update :payload {:thinking-delta "why"}}
+        start {:event-type :message-start}
+        content {:event-type :message-update :payload {:delta "answer"}}]
+    (doseq [event [start thinking content start content]] (emit! event))
+    (is (= [start thinking content start content] (mapv #(dissoc % :timestamp) @events)))))
+
+(deftest callback-does-not-lock-other-chats-or-revive-cancelled-streams
+  (let [svc (service/create-service)
+        system {:chat-service svc :event-sink identity}
+        token (atom false)
+        calls (atom [])
+        accept (subscribers/streaming-subscriber
+                system "a" #(swap! calls conj [% (Thread/holdsLock (:manager-lock svc))]))
+        event {:event-type :message-update :request-id "r" :payload {:delta "a"}}]
+    (try
+      (reset! (:session-runtimes svc) {"a" {:active {:request-id "r" :cancelled? token}}})
+      (accept event)
+      (is (= {:content "a"} (service/streaming-state system "a")))
+      (service/cancel-session! system "a")
+      (accept event)
+      (is (= [["a" false]] @calls))
+      (is (nil? (service/streaming-state system "a")))
+      (finally (service/stop! svc)))))
