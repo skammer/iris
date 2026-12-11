@@ -58,7 +58,7 @@ async function ready(url,child,log){
    });
    console.log(`Browser host: ${host}`);
   }
-  for(const script of (env.IRIS_UI_TESTS?.split(',') || ['ui_review.cjs','ui_session_review.cjs','ui_stream_review.cjs','ui_history_review.cjs','ui_frontend_review.cjs'])){
+  for(const script of (env.IRIS_UI_TESTS?.split(',') || ['ui_review.cjs','ui_session_review.cjs','ui_stream_review.cjs','ui_history_review.cjs','ui_frontend_review.cjs','ui_cron_review.cjs'])){
    const child=run(process.execPath,[path.join('dev',script)],env);children.push(child);
    console.log(`Running ${script}`);
    const code=await new Promise((resolve,reject)=>{child.on('exit',resolve);child.on('error',reject);});
