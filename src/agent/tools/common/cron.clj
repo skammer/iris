@@ -90,6 +90,7 @@
           "{\"policy\":\"always\",\"target\":{\"kind\":\"origin\"}}; policy=never keeps the report local.")
      :category :system
      :required-permissions #{:cron-read}
+     :act-permissions #{:cron-manage}
      :input-schema [:map {:closed true}
                     [:action [:or [:enum :list :get :history :create :update :pause :resume :run :delete :preview]
                               [:enum "list" "get" "history" "create" "update" "pause" "resume" "run" "delete" "preview"]]]

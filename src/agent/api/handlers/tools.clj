@@ -47,10 +47,9 @@
                     tool-name
                     input
                     approval-context))
-        granted (cond
-                  (and approval mcp?) (set/intersection configured (:permissions approval))
-                  approval (:permissions approval)
-                  :else configured)]
+        granted (if approval
+                  (set/intersection configured (:permissions approval))
+                  configured)]
     (cond-> {:permissions granted
              :approval-id approval-id
              :yolo? (true? (get-in system [:config :tools :yolo?]))

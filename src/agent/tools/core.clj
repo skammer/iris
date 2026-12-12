@@ -246,7 +246,7 @@
 (defn create-tool-description
   [name description & {:keys [version category input-schema wire-input-schema required-permissions timeout-ms source source-details sensitive execution-mode
                               operation routing-categories parallel-safe? approval-sensitive? activates-tools?
-                              action-key read-only-actions parallel-safe-actions]
+                              action-key read-only-actions parallel-safe-actions act-permissions]
                        :or {version "1.0.0"
                             required-permissions #{}
                             timeout-ms 30000
@@ -270,6 +270,7 @@
      :input-schema (or wire-input-schema (json-input-schema input-schema*))
      :malli-schema input-schema*
      :required-permissions required-permissions*
+     :act-permissions (set act-permissions)
      :timeout-ms timeout-ms
      :source source
      :source-details source-details
@@ -488,6 +489,10 @@
          (throw (permission-error required actual)))
        (let [validated-input (if preflighted? input ((:validate-fn tool) input))
              start-ns (System/nanoTime)]
+         (when (and (seq (:act-permissions tool-description))
+                    (= :act (call-operation tool-description validated-input))
+                    (not (set/subset? (:act-permissions tool-description) actual)))
+           (throw (permission-error (into required (:act-permissions tool-description)) actual)))
          (emit* {:event-type :tool-execution-start
                  :entity-type :tool
                  :entity-id (name tool-name)

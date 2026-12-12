@@ -45,17 +45,11 @@
                              (ui/tool-approvals-fragment
                               (tool-approvals/list-review-records (:store system) {:limit 20})))))
 
-(defn- direct-approval-context [system approval tool-name input permissions]
-  (let [context {:permissions permissions
-                 :approval-id (:id approval)
-                 :approval-reason (:decision-reason approval)
-                 :user (or (not-empty (:requested-by approval)) "ui")
-                 :activity (:activity input)}
-        source (some-> (tools/get-tool (:tool-registry system) tool-name) tools/describe :source)]
-    (if (or (= :mcp source) (contains? permissions :mcp-call))
-      (merge context (select-keys (api-tools/execution-context system :api tool-name input context)
-                                  [:permissions :preflight-tool]))
-      context)))
+(defn- direct-approval-context [system approval tool-name input]
+  (api-tools/execution-context system :ui tool-name input
+                               {:approval-id (:id approval)
+                                :user (or (not-empty (:requested-by approval)) "ui")
+                                :activity (:activity input)}))
 
 (defn tool-approval-run [system _request approval-id]
   (let [approval (tool-approvals/get-request (:store system) approval-id)
@@ -63,12 +57,12 @@
     (try
       (let [result (if (:wait approval)
                      (select-keys (approval-wait/resume! system approval-id) [:result :execution])
-                     (let [{:keys [input permissions]} (tool-approvals/resolve-approved-request (:store system) approval-id)]
+                     (let [{:keys [input]} (tool-approvals/resolve-approved-request (:store system) approval-id)]
                        {:result (tools/execute-tool (:tool-registry system)
                                                     tool-name
                                                     input
                                                     (direct-approval-context system approval tool-name
-                                                                             input permissions))}))]
+                                                                             input))}))]
         (responses/html-response
          200
          (str (ui/tool-approvals-fragment

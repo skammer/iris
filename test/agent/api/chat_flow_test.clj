@@ -92,7 +92,9 @@
                          #(-> %
                               (assoc-in [:memory :notes :extractor :enabled] false)
                               (assoc-in [:chat :compaction :max-context-tokens] 100000)
-                              (assoc-in [:tools :http :allow-private?] true))
+                              (assoc-in [:tools :http :allow-private?] true)
+                              (assoc-in [:tools :shell :rules] [])
+                              (update-in [:tools :permissions :api] conj :shell-exec))
                          (->TestProvider messages*))]
     (try
       (let [bad-session (http-post (str base-url "/v1/sessions") {:title 42})

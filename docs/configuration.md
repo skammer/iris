@@ -118,10 +118,19 @@ Do not add a tool name to `:tools :permissions`. To manage cron from chat, the
 chat permission set needs both `:cron-read` and `:cron-manage`. A cron run's
 profile independently controls tools available inside that run.
 
-Sensitive mutations still pass normal approval policy. MAGI auto-approval
-executes immediately. Conditional/manual decisions remain pending and appear
-in Web UI **Tools → Tool Approvals** and, for Telegram-originated work, as an
-inline approval card.
+Approval authorizes one specific call within the active permission profile.
+For direct API and UI calls Iris intersects the approved permissions with
+`:tools :permissions :api` or `:ui` respectively. Grant `:shell-exec` explicitly
+to the entrypoint if it needs to run approved shell commands. Parked chat calls
+use the intersection of the original and current chat permissions. MAGI advises
+the operator. A positive review still requires a human decision in Web UI
+**Tools → Tool Approvals** or on the Telegram card. YOLO skips the prompt
+while retaining permission checks, explicit denials and cron restrictions.
+
+Telegram message lookup requires `:memory-read` and is limited to the current
+session and its immediate predecessor after automatic rotation. Add
+`:message-read-all` to the chat profile only for trusted cross-session access.
+Local document uploads require `:filesystem-read` and an allowed document root.
 
 Telegram file tools return a delivery ID and the current delivery state after
 committing the send to SQLite. The sender preserves order within each chat or
