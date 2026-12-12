@@ -50,18 +50,14 @@
       (get-in update [:message_reaction :user :id])
       (some-> update :stopped_message_generation :chat :id)))
 
+(defn- allowed-ids? [{:keys [allowlist]} user-id chat-id]
+  (or (true? (:allow-all? allowlist))
+      (contains? (id-set (:user-ids allowlist)) (some-> user-id str))
+      (contains? (id-set (:chat-ids allowlist)) (some-> chat-id str))))
+
 (defn allowed?
   [config update]
-  (let [allowlist (:allowlist config)
-        allow-all? (true? (:allow-all? allowlist))
-        user-ids (id-set (:user-ids allowlist))
-        chat-ids (id-set (:chat-ids allowlist))
-        message (update-message update)
-        user-id (some-> (update-user-id update) str)
-        chat-id (some-> message :chat :id str)]
-    (or allow-all?
-        (contains? user-ids user-id)
-        (contains? chat-ids chat-id))))
+  (allowed-ids? config (update-user-id update) (get-in (update-message update) [:chat :id])))
 
 (defn- reaction-allowed? [config update]
   (and (allowed? config update)
@@ -156,18 +152,24 @@
       (Long/parseLong value*)
       value*)))
 
-(defn- lifecycle-chats [system]
+(defn- lifecycle-chats [system config]
   (when-let [store (:store system)]
     (->> (sqlite/list-channel-session-mappings store :telegram)
          (map (fn [{:keys [metadata external-chat-id]}]
                 (or (:chat metadata) {:id (parse-chat-id external-chat-id)})))
+         ;; A historical mapping is not permission. Only private chats share
+         ;; their ID with a user. Groups need an explicit chat grant.
+         (filter (fn [{:keys [id type]}]
+                   (let [private? (or (= "private" type)
+                                      (and (nil? type) (pos-int? id)))]
+                     (allowed-ids? config (when private? id) id))))
          (map #(select-keys % [:id :thread-id]))
          distinct
          vec)))
 
 (defn- notify-lifecycle!
   [system config opts operation content]
-  (doseq [{:keys [id thread-id]} (lifecycle-chats system)]
+  (doseq [{:keys [id thread-id]} (lifecycle-chats system config)]
     (binding [tg-api/*destination* (tg-api/destination (:store system) id thread-id)]
       (send-lifecycle-message! system config opts id operation content))))
 
