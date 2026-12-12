@@ -146,7 +146,7 @@
             (is (some? (deref started 3000 nil)))
             (is (:working? (chat/session-state system (session))))
             (send (update-for 2 100 7 "/stop"))
-            (is (true? (some-> @started deref)))
+            (is (true? (some-> (deref started 3000 nil) deref)))
             (deliver release true)
             (is (= :processed (deref work 3000 nil)))
             (is (= 1 (count @model)))
@@ -171,6 +171,40 @@
                                         ((:send-message-fn opts) id text))))
        (callback cards 1 7 0))
       (is (= "finished" (last @messages))))))
+
+(deftest direct-answer-can-retry-a-rejected-send-without-repeating-the-turn
+  (with-workflow
+    [(support/tool-call-response :ask_user {:question "Proceed?" :choices ["Yes" "No"]}) "confirmed"]
+    (constantly nil)
+    (fn [{:keys [system send config opts model cards messages]}]
+      (send (update-for 1 100 7 "ask"))
+      (let [answer (callback cards 0 7 0)
+            fail! (fn [& _] (throw (ex-info "rate limited" {:type :telegram-api-error :status 429})))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"rate limited"
+                              (telegram/process-update! system config (assoc opts :send-message-fn fail!) answer)))
+        (dotimes [_ 2] (send answer))
+        (is (= ["confirmed"] @messages))
+        (is (= 2 (count @model)))))))
+
+(deftest recovered-request-recovers-the-missing-approval-card
+  (with-workflow
+    [(call "one")] (constantly nil)
+    (fn [{:keys [system store config opts model]}]
+      (let [request (update-for 1 100 7 "run")
+            fail! (fn [& _] (throw (ex-info "card lost" {:type :telegram-api-error :status 429})))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"card lost"
+                              (telegram/process-update! system config
+                                                        (assoc opts :send-html-message-with-reply-markup-fn fail!)
+                                                        request)))
+        ;; Recovery after a crash can reconstruct only the terminal text and reason.
+        (db/with-connection store
+          #(db/execute! % ["UPDATE chat_requests SET result_json=json_remove(result_json, '$.approvals')
+                            WHERE request_id='telegram:401:1'"]))
+        (telegram/process-update! system config (assoc opts :durable-delivery? true) request)
+        (let [job (outbox/claim! store "401")]
+          (is (= "approval" (:kind job)))
+          (is (get-in (db/parse-json-string (:payload_json job)) [:markup :inline_keyboard])))
+        (is (= 1 (count @model)))))))
 
 (deftest durable-approval-card-survives-replay
   (with-workflow
@@ -200,19 +234,23 @@
       (is (= "resumed" (last @messages))))))
 
 (deftest mixed-decisions-complete-a-single-step
-  (doseq [decision [:deny :expire]]
+  (doseq [decision [:deny :expire :timeout]]
     (let [calls (atom [])]
       (with-workflow
         [(two-calls) "one executed"]
         (fn [input _] (swap! calls conj (:value input)) {:exit 0})
-        (fn [{:keys [store send model cards messages]}]
+        (fn [{:keys [store send model cards messages system config opts]}]
           (send (update-for 1 100 7 "two"))
           (send (callback cards 0 7 0))
           (let [id (approval-id cards 1)]
-            (when (= :expire decision)
+            (when (not= :deny decision)
               (db/with-connection store
                 #(db/execute! % ["UPDATE tool_approvals SET expires_at=? WHERE id=?" "2000-01-01T00:00:00Z" id])))
-            (send (callback cards 1 7 (if (= :expire decision) 0 1)))
+            (if (= :timeout decision)
+              (do
+                (is (empty? (waits/expire-telegram! store "402")))
+                (dotimes [_ 2] (#'telegram/expire-approvals! system config opts)))
+              (send (callback cards 1 7 (if (= :expire decision) 0 1))))
             (is (= :failed (:phase (waits/get-wait store id))))
             (is (= ["a"] @calls))
             (is (= 2 (count @model)))

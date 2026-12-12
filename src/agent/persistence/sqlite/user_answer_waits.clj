@@ -121,3 +121,10 @@
                           ["UPDATE user_answer_waits SET delivery_started_at=? WHERE id=?
                             AND phase='waiting' AND delivery_started_at IS NULL
                             AND julianday(expires_at)>julianday('now')" (db/now-str) id])))))
+
+(defn release-delivery! [store id continuation?]
+  (db/with-connection
+   store
+   #(db/execute! % (if continuation?
+                     ["UPDATE user_answer_waits SET continuation_delivery_started_at=NULL WHERE id=? AND phase='answered'" id]
+                     ["UPDATE user_answer_waits SET delivery_started_at=NULL WHERE id=? AND phase='waiting'" id]))))
