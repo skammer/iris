@@ -456,7 +456,7 @@
         options (#'chat-turn/runtime-loop-options
                  {:tool-registry registry}
                  {:history [] :context-injectors [] :model "test" :provider-config ::provider
-                  :permission-profile :cron
+                  :permission-profile :cron :tool-context {:permissions #{:http-request}}
                   :allowed-tools #{:http} :allowed-actions {:http #{:get :head}}
                   :chat-profile {} :max-steps 1 :stream-content? false
                   :max-parallelism 1 :yolo? false :cancelled? (atom false)}

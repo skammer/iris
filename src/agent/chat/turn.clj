@@ -427,22 +427,26 @@
         record! (when (:attempt-id invocation-scope)
                   #(invocations/record! (:store system) (merge invocation-scope %)))
         pack! (context-pack-fn system (assoc env :record-invocation! record!))
+        permissions (set (:permissions authority))
         restrict-description
         (fn [description]
-          (if-let [allowed (get allowed-actions (:name description))]
-            (if-let [field (case (:name description) :http :method :homeassistant :action nil)]
-              (assoc-in description [:input-schema :properties field]
-                        {:type "string" :enum (mapv name allowed)})
-              description)
-            description))]
+          (let [read-only? (not (set/subset? (set (:act-permissions description)) permissions))
+                configured (get allowed-actions (:name description))
+                allowed (if read-only?
+                          (cond-> (:read-only-actions description)
+                            configured (set/intersection (set configured)))
+                          configured)
+                field (or (:action-key description)
+                          (case (:name description) :http :method :homeassistant :action nil))]
+            (if (and field allowed)
+              (assoc-in description [:input-schema :properties field] {:type "string" :enum (mapv name allowed)})
+              description)))]
   {:messages history
    :context-injectors context-injectors
    :system-prompt-fn planner/planner-system-prompt
    :tools (or tool-descriptions
               (let [allowed (some-> allowed-tools set)
                     registry (:tool-registry system)
-                    permissions (set (or (:permissions tool-context)
-                                         (get-in system [:config :tools :permissions (:permission-profile env)])))
                     policy (:before-execute registry)
                     discovery? (:tool-discovery? chat-profile)]
                 (->> (tools/list-tools registry)
