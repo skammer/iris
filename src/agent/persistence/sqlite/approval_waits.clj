@@ -77,6 +77,19 @@
                              WHERE session_id=? AND request_id=? AND phase='waiting' AND leaf_entry_id IS NULL"
                             leaf session-id request-id]))))))
 
+(defn pending-for-request [store session-id request-id]
+  (db/with-connection
+   store
+   (fn [conn]
+     (mapv #(approvals/get-tool-approval* conn %)
+           (db/select-many conn ["SELECT w.approval_id FROM approval_waits w
+                                  JOIN tool_approvals a ON w.approval_id=a.id
+                                  WHERE w.session_id=? AND w.request_id=? AND w.phase='waiting'
+                                    AND a.status='pending'
+                                    AND (a.expires_at IS NULL OR julianday(a.expires_at)>julianday('now'))
+                                  ORDER BY w.rowid"
+                                 session-id request-id] :approval_id)))))
+
 (defn remember-card! [store approval-id message-id]
   (when (pos-int? message-id)
     (db/with-connection
@@ -105,20 +118,28 @@
                      WHERE approval_id=? AND phase='waiting'"
                     (name reason) (db/now-str) id])))
 
-(defn step-ready? [store {:keys [session-id request-id step]}]
+(defn expire-telegram! [store bot-id]
   (db/with-transaction
    store
+   #(db/select-many % ["UPDATE approval_waits SET phase='failed', error_type='approval-expired', settled_at=?
+                         WHERE phase='waiting' AND json_extract(scope_json,'$.telegram-handoff-route.bot-id')=?
+                           AND approval_id IN (SELECT id FROM tool_approvals WHERE expires_at IS NOT NULL
+                                               AND julianday(expires_at)<=julianday('now'))
+                         RETURNING *" (db/now-str) bot-id] row->wait)))
+
+(defn step-ready? [store {:keys [session-id request-id step]}]
+  (db/with-connection
+   store
    (fn [conn]
-     (db/execute! conn ["UPDATE approval_waits SET phase='failed', error_type='approval-expired', settled_at=?
-                        WHERE session_id=? AND request_id=? AND step=? AND phase='waiting' AND approval_id IN
-                          (SELECT id FROM tool_approvals WHERE expires_at IS NOT NULL AND julianday(expires_at)<=julianday('now'))"
-                        (db/now-str) session-id request-id step])
-     (let [rows (db/select-many conn ["SELECT phase, error_type, result_json IS NOT NULL AS executed FROM approval_waits
-                                       WHERE session_id=? AND request_id=? AND step=?"
+     (let [rows (db/select-many conn ["SELECT phase, error_type,
+                                              result_json IS NOT NULL AND
+                                                json_extract(result_json,'$.telegram-completion') IS NOT 1 AS executed,
+                                              json_extract(result_json,'$.cancelled') AS cancelled
+                                       FROM approval_waits WHERE session_id=? AND request_id=? AND step=?"
                                       session-id request-id step] identity)]
-       (and (seq rows)
-            (every? #(contains? #{"succeeded" "failed"} (:phase %)) rows)
-            (not-any? #(contains? #{"session-reset" "chat-cancelled"} (:error_type %)) rows)
+       (and (every? #(contains? #{"succeeded" "failed"} (:phase %)) rows)
+            (not-any? #(or (= 1 (:cancelled %))
+                           (contains? #{"session-reset" "chat-cancelled"} (:error_type %))) rows)
             (some #(pos? (:executed %)) rows))))))
 
 (defn admit-continuation! [conn {:keys [approval-id]}]

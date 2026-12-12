@@ -45,10 +45,24 @@
       (enqueue! :question id {:question-id id :text text :markup {:inline_keyboard rows}})
       (send! config opts chat-id text {:inline_keyboard rows}))))
 
+(defn- deliver-once! [store id continuation? queued? send!]
+  ;; The outbox deduplicates by request. A direct sender can give up its
+  ;; claim only when Telegram explicitly declined to accept the message.
+  (if queued?
+    (send!)
+    (when (waits/claim-delivery! store id continuation?)
+      (try
+        (send!)
+        (catch clojure.lang.ExceptionInfo e
+          (let [{:keys [type status]} (ex-data e)]
+            (when (and (= :telegram-api-error type) (= 429 status))
+              (waits/release-delivery! store id continuation?)))
+          (throw e))))))
+
 (defn deliver-question! [system config opts chat-id wait]
-  (when (and wait (or (:enqueue-interaction! opts)
-                      (waits/claim-delivery! (:store system) (:id wait) false)))
-    (send-question! config opts chat-id wait)))
+  (when wait
+    (deliver-once! (:store system) (:id wait) false (:enqueue-interaction! opts)
+                   #(send-question! config opts chat-id wait))))
 
 (defn respond! [finish! system config opts chat-id user-id {:keys [show? cancel? wait-id] :as response} ack!]
   (let [store (:store system)
@@ -80,6 +94,6 @@
         (ack! "Answer received.")
         (let [{:keys [result error]} @request]
           (when error (throw error))
-          (when (and (not @(:stopped? opts))
-                     (or (:durable-delivery? opts) (waits/claim-delivery! store wait-id true)))
-            (finish! session-id (:request-id options) scope result)))))))
+          (when-not @(:stopped? opts)
+            (deliver-once! store wait-id true (:durable-delivery? opts)
+                           #(finish! session-id (:request-id options) scope result))))))))

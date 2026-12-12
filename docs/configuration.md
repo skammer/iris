@@ -142,6 +142,11 @@ active session. Manual reset and automatic rotation close outstanding cards.
 After upgrading, old cards without a verified owner and message ID cannot
 execute. Reissue those requests in the active conversation.
 
+When a step needs several approvals, each button applies to one call. Iris
+waits for the other calls to finish, be denied or expire before continuing.
+It checks for expired cards every minute. A step with no executed tools, a
+cancellation or an unknown outcome does not start another automatic turn.
+
 A loop ends its automatic iterations when a step needs an answer or approval.
 Responding to the card continues that step. Start a new loop to run further
 iterations. Stopping a running command is cooperative. Already completed

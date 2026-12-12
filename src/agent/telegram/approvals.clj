@@ -113,13 +113,13 @@
 (defn- actor [callback-query]
   (str "telegram:" (get-in callback-query [:from :id])))
 
-(defn- callback-wait [store config callback id]
+(defn callback-wait [store config callback id]
   (let [wait (waits/get-wait store id)
         route (get-in wait [:scope :telegram-handoff-route])
         message (:message callback)
         chat-id (get-in message [:chat :id])
         user (get-in callback [:from :id])]
-    (when-not (and route (access/authorized-route? config route)
+    (when-not (and route (:user-id route) (access/authorized-route? config route)
                    (access/approver? config route user)
                    (pos-int? (:card-message-id wait))
                    (= (:card-message-id wait) (:message_id message))
@@ -208,10 +208,9 @@
                                 alert? (assoc :show_alert true))))))
 
 (defn process-callback!
-  [safe-telegram! continue! system config opts callback-query {:keys [action approval-id]}]
+  [safe-telegram! continue! system config opts callback-query {:keys [action approval-id]} wait]
   (let [store (:store system)
         chat-id (get-in callback-query [:message :chat :id])
-        wait (callback-wait store config callback-query approval-id)
         actor* (actor callback-query)
         stopped? (:stopped? opts)
         ack! #(answer-callback! safe-telegram! system config opts callback-query %)
@@ -239,33 +238,33 @@
             (try
               (ensure-approved-for-run! store approval-id actor*)
               (approval-wait/resume! system approval-id
-                                       {:cancellation-token stopped? :telegram-config config
-                                        :on-claimed! #(do (settle! :running) (ack! "Running."))})
-                (catch Exception e
-                  (let [type (:type (ex-data e))
-                        state (waits/get-wait store approval-id)]
-                    (cond
-                      (= :claim-conflict type) (ack! "Already handled.")
-                      (contains? #{:permission-denied :tool-blocked :approval-expired :approval-invalid
-                                   :tool-not-found :chat-cancelled} type)
-                      (do (waits/close! store approval-id type)
-                          (settle! :failed)
-                          (ack! (.getMessage e))
-                          (when-not @stopped? (next!)))
-                      (contains? #{:failed :unknown} (:phase state))
-                      (do (settle! :failed)
-                          (when-not @stopped?
-                            (notify! (str "Tool status: " (name (:phase state))))
-                            (next!)))
-                      :else (throw e)))
-                  nil))]
-          (when outcome
-            (let [{:keys [tool-name result execution]} outcome
-                  success? (= :succeeded (:phase execution))]
-              (settle! (if success? :completed :failed))
-              (when-not @stopped?
-                (if (and success? (= :cronjob tool-name) (= :telegram (:completion result)))
-                  (notify! (:content result))
-                  (do (notify! (status-text tool-name execution result))
-                      (next!))))))))
+                                     {:cancellation-token stopped? :telegram-config config
+                                      :on-claimed! #(do (settle! :running) (ack! "Running."))})
+              (catch Exception e
+                (let [type (:type (ex-data e))
+                      state (waits/get-wait store approval-id)]
+                  (cond
+                    (= :claim-conflict type) (ack! "Already handled.")
+                    (contains? #{:permission-denied :tool-blocked :approval-expired :approval-invalid
+                                 :tool-not-found :chat-cancelled} type)
+                    (do (waits/close! store approval-id type)
+                        (settle! :failed)
+                        (ack! (.getMessage e))
+                        (next!))
+                    (contains? #{:failed :unknown} (:phase state))
+                    (do (settle! :failed)
+                        (when-not @stopped?
+                          (notify! (str "Tool status: " (name (:phase state))))
+                          (next!)))
+                    :else (throw e)))
+                nil))]
+        (when outcome
+          (let [{:keys [tool-name result execution]} outcome
+                success? (= :succeeded (:phase execution))]
+            (settle! (if success? :completed :failed))
+            (when-not @stopped?
+              (notify! (if (and success? (= :cronjob tool-name) (= :telegram (:completion result)))
+                         (:content result)
+                         (status-text tool-name execution result)))
+              (next!))))))
     :processed))

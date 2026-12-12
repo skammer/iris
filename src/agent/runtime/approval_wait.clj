@@ -157,6 +157,31 @@
         (throw (tools/tool-error :approval-invalid "Approval does not match the requested input"
                                  {:approval-id (:id approval)}))))))
 
+(defn- settle-receipt!
+  [system description {:keys [session-id approval-id tool-name] :as context} token intent? receipt]
+  (let [store (:store system)
+        data-dir (get-in system [:config :iris :data-dir])
+        settlement
+        (try
+          (let [receipt (if data-dir
+                          (tool-results/preserve! data-dir session-id (tool-results/storage-policy system) context receipt)
+                          receipt)
+                {:keys [status output-ref error-type result]} receipt]
+            (when intent? (effects/settle! store context description receipt))
+            {:phase (if (= :ok status) :succeeded (error-phase description receipt))
+             :result (cond-> {:status status :content (messages/tool-output-content (assoc receipt :tool-name tool-name))}
+                       (cancel/cancelled? context) (assoc :cancelled true)
+                       (and (= :ok status) (= :cronjob tool-name) (= :telegram (:completion result)))
+                       (assoc :telegram-completion true)
+                       output-ref (assoc :output-ref output-ref)
+                       (some? (:exit result)) (assoc :exit (:exit result)))
+             :output-ref output-ref :error-type error-type})
+          (catch Exception e
+            (waits/settle! store approval-id token {:phase :unknown :error-type :settlement-failed})
+            (throw (ex-info "Approval effect outcome could not be committed"
+                            {:type :chat-persistence-failed :approval-id approval-id} e))))]
+    (waits/settle! store approval-id token settlement)))
+
 (defn resume!
   "Execute only the recorded call. The registry revalidates before the durable claim."
   ([system approval-id] (resume! system approval-id {}))
@@ -212,28 +237,14 @@
                           {:error e
                            :receipt (cond-> {:status :error :error-type (:type (ex-data e))
                                              :error-data (select-keys (ex-data e) [:status :effect-outcome])}
-                                      (:result (ex-data e)) (assoc :result (:result (ex-data e))))})))
-           {:keys [error receipt]} (chat-service/with-approved-tool!
-                                    system (:session-id wait) approval-id (:cancellation-token context) execute!)
-           error-type (:error-type receipt)]
-       (when @token
-         (let [settlement (try
-                            (let [receipt (if data-dir
-                                            (tool-results/preserve! data-dir (:session-id wait) storage-policy artifact-context receipt)
-                                            receipt)]
-                              (when @intent? (effects/settle! store context description receipt))
-                              {:phase (if (= :ok (:status receipt)) :succeeded (error-phase description receipt))
-                               :result (cond-> {:status (:status receipt)
-                                                :content (messages/tool-output-content (assoc receipt :tool-name tool-name))}
-                                         (:output-ref receipt) (assoc :output-ref (:output-ref receipt))
-                                         (some? (get-in receipt [:result :exit])) (assoc :exit (get-in receipt [:result :exit])))
-                               :output-ref (:output-ref receipt) :error-type error-type})
-                            (catch Exception e
-                              (waits/settle! store approval-id @token {:phase :unknown :error-type :settlement-failed})
-                              (throw (ex-info "Approval effect outcome could not be committed"
-                                              {:type :chat-persistence-failed :approval-id approval-id} e))))]
-           (waits/settle! store approval-id @token settlement)))
-       (if error
-         (throw error)
-         {:tool-name tool-name :input (:input approval) :approval approval
-          :result (:result receipt) :execution (public-state store approval-id)})))))
+                                      (:result (ex-data e)) (assoc :result (:result (ex-data e))))})))]
+       (chat-service/with-approved-tool!
+        system (:session-id wait) approval-id (:cancellation-token context)
+        (fn []
+          (let [{:keys [error receipt]} (execute!)]
+            (when @token
+              (settle-receipt! system description artifact-context @token @intent? receipt))
+            (if error
+              (throw error)
+              {:tool-name tool-name :input (:input approval) :approval approval
+               :result (:result receipt) :execution (public-state store approval-id)}))))))))

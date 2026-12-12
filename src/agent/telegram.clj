@@ -394,7 +394,8 @@
 (defn- deliver-result! [system config opts chat-id session-id result send!]
   (case (:stop-reason result)
     :approval-required
-    (doseq [approval (:approvals result)]
+    (doseq [approval (or (seq (:approvals result))
+                         (approval-waits/pending-for-request (:store system) session-id (:request-id result)))]
       (when (and approval (or (nil? (:status approval)) (= "pending" (name (:status approval)))))
         (tg-approvals/send-card! system config opts chat-id approval)))
     :user-answer-required
@@ -486,10 +487,11 @@
 (defn- run-approved-continuation!
   [system config opts {:keys [session-id request-id step scope] :as wait}]
   (let [route (:telegram-handoff-route scope)
-        chat (:chat route)
+        chat (assoc (:chat route) :bot-id (:bot-id route))
         permissions (set (map keyword (:permissions scope)))
         profile (keyword (:permission-profile scope))
-        current (set (get-in system [:config :tools :permissions profile]))
+        current (set (map keyword (or (get-in system [:config :tools :profiles profile :permissions])
+                                      (get-in system [:config :tools :permissions profile]))))
         context (assoc (select-keys scope [:workspace-root :working-dir])
                        :permissions (set (filter current permissions)))]
     (run-turn! system config
@@ -576,22 +578,22 @@
           :processed)
         :blocked)
 
-	      stopped-generation
-	      (if-not (allowed? config update)
-	        :blocked
-	        (let [chat-id (get-in stopped-generation [:chat :id])
-	              draft-id (:draft_id stopped-generation)]
-	          (if-let [[key active] (active-generation opts chat-id draft-id)]
-	            (do
-	              (stop-chat! system opts key (:session-id active) active true)
-	              (when-let [event-sink (:event-sink system)]
-	                (event-sink {:event-type :telegram.generation-stopped
-	                             :entity-type :telegram_chat
-	                             :entity-id (str chat-id)
-	                             :payload {:chat-id chat-id
-	                                       :draft-id draft-id}}))
-	              :processed)
-	            :ignored)))
+      stopped-generation
+      (if-not (allowed? config update)
+        :blocked
+        (let [chat-id (get-in stopped-generation [:chat :id])
+              draft-id (:draft_id stopped-generation)]
+          (if-let [[key active] (active-generation opts chat-id draft-id)]
+            (do
+              (stop-chat! system opts key (:session-id active) active true)
+              (when-let [event-sink (:event-sink system)]
+                (event-sink {:event-type :telegram.generation-stopped
+                             :entity-type :telegram_chat
+                             :entity-id (str chat-id)
+                             :payload {:chat-id chat-id
+                                       :draft-id draft-id}}))
+              :processed)
+            :ignored)))
 
       (and callback-query question-callback)
       (if (allowed? config update)
@@ -605,34 +607,32 @@
           (tg-approvals/answer-callback! safe-telegram! system config opts callback-query "Not allowed." {:alert? true})
           :blocked))
 
-	      callback-query
-	      (if-not (allowed? config update)
-	        (do
-	          (tg-approvals/answer-callback! safe-telegram! system config opts callback-query "Not allowed." {:alert? true})
-	          :blocked)
-	        (if-let [callback (tg-approvals/parse-callback (:data callback-query))]
-	          (try
-                (let [wait (approval-waits/get-wait (:store system) (:approval-id callback))
-                      owner (get-in wait [:scope :telegram-handoff-route :user-id])]
-                  (when-not (and owner (access/allowed? config owner chat-id))
-                    (throw (ex-info "Approval owner is no longer authorized" {:type :approval-forbidden})))
-                  (with-task! opts (:session-id wait)
-                    (fn [opts]
-                      (tg-approvals/process-callback!
-                       safe-telegram! (partial run-approved-continuation! system config opts)
-                       system config opts callback-query callback))))
-	            (catch Exception e
-	              (tg-approvals/answer-callback! safe-telegram! system config opts callback-query (.getMessage e) {:alert? true})
-                  (if (= :approval-forbidden (:type (ex-data e))) :blocked (throw e))))
-	          (do
-	            (tg-approvals/answer-callback! safe-telegram! system config opts callback-query "Unknown action." {:alert? true})
-	            :ignored)))
+      callback-query
+      (if-not (allowed? config update)
+        (do
+          (tg-approvals/answer-callback! safe-telegram! system config opts callback-query "Not allowed." {:alert? true})
+          :blocked)
+        (if-let [callback (tg-approvals/parse-callback (:data callback-query))]
+          (try
+            (let [wait (tg-approvals/callback-wait (:store system) config callback-query (:approval-id callback))]
+              (with-task! opts (:session-id wait)
+                (fn [opts]
+                  (tg-approvals/process-callback!
+                   safe-telegram! (partial run-approved-continuation! system config opts)
+                   system config opts callback-query callback wait))))
+            (catch Exception e
+              (tg-approvals/answer-callback! safe-telegram! system config opts callback-query (.getMessage e) {:alert? true})
+              (if (= :approval-forbidden (:type (ex-data e))) :blocked (throw e))))
+          (do
+            (tg-approvals/answer-callback! safe-telegram! system config opts callback-query "Unknown action." {:alert? true})
+            :ignored)))
 
       (and chat-id question-command (allowed? config update))
       (do
         (let [send! (or send-message-fn #(tg-api/send-message! (:bot-token config) %1 %2))]
           (respond-to-question! system config (assoc opts :message-context (message-context message))
-                                chat-id (get-in message [:from :id]) question-command #(send! chat-id %)))
+                                chat-id (get-in message [:from :id]) question-command
+                                (fn [text] (safe-telegram! system chat-id :question-ack #(send! chat-id text)))))
         :processed)
 
       (and chat-id (tg-media/processable-message? message))
@@ -873,15 +873,34 @@
       (catch Exception e
         (logging/log-error! :telegram/poll-telemetry-failed e {:operation operation})))))
 
-(defn- maintenance! [store system running?]
-  (let [directory (some-> (get-in system [:config :iris :data-dir]) (io/file "telegram-media"))]
-    (while @running?
+(defn- expire-approvals! [system config opts]
+  (let [store (:store system)
+        expired (approval-waits/expire-telegram! store (tg-api/bot-id (:bot-token config)))]
+    (doseq [[_ [wait]] (group-by (juxt :session-id :request-id :step) expired)
+            :let [{:keys [chat] :as route} (get-in wait [:scope :telegram-handoff-route])]
+            :when (and (access/authorized-route? config route)
+                       (tg-sessions/current? store route (:session-id wait))
+                       (approval-waits/step-ready? store wait))]
       (try
-        (tg-maintenance/sweep! store directory (Instant/now))
+        (binding [tg-api/*destination* (tg-api/destination store (:id chat) (:thread-id chat) (:is_forum chat))]
+          (run-approved-continuation! system config opts wait))
         (catch InterruptedException e (throw e))
         (catch Exception e
-          (logging/log-error! :telegram/maintenance-failed e {})))
-      (Thread/sleep (* 24 60 60 1000)))))
+          (logging/log-error! :telegram/expired-step-failed e {:request-id (:request-id wait)}))))))
+
+(defn- maintenance! [store system config opts running?]
+  (let [directory (some-> (get-in system [:config :iris :data-dir]) (io/file "telegram-media"))]
+    (loop [minute 0]
+      (when @running?
+        (try
+          (expire-approvals! (current-system system) config opts)
+          (when (zero? minute)
+            (tg-maintenance/sweep! store directory (Instant/now)))
+          (catch InterruptedException e (throw e))
+          (catch Exception e
+            (logging/log-error! :telegram/maintenance-failed e {})))
+        (Thread/sleep 60000)
+        (recur (mod (inc minute) (* 24 60)))))))
 
 (defn- delivery-allowed? [store config chat-id thread-id {:keys [user-id session-id approval-id question-id]}]
   (and (access/allowed? config (or user-id (when (pos-int? chat-id) chat-id)) chat-id)
@@ -935,7 +954,7 @@
                                     :outbound (when (:durable-delivery? opts)
                                                 (tg-outbound/start! store (:bot-token config) (:event-sink system)
                                                                     (partial delivery-allowed? store config)))
-                                    :maintenance (future (maintenance! store system gate))
+                                    :maintenance (future (maintenance! store system config opts gate))
                                     :menu-sync (when menu-request!
                                                  (future
                                                    (try

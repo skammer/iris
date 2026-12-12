@@ -486,7 +486,7 @@
                                 (mapv (fn [block]
                                         (if (= "approval-required" (:status block))
                                           (let [{:keys [exit content] :as result} (get results [request-id tool-call-id])]
-                                            (cond-> (merge block (dissoc result :exit))
+                                            (cond-> (merge block (dissoc result :exit :cancelled :telegram-completion))
                                               (some? exit) (assoc :content (str "Exit code " exit "\n" content))))
                                           block))
                                       blocks)))
