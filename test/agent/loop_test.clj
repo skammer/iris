@@ -67,3 +67,18 @@
       (is (str/includes? (:content result) "disabled"))
       (is (nil? (:run-cmd (loop/active-state service session-id)))))
     (loop/stop! service session-id)))
+
+(deftest changing-to-a-complete-plan-stops-the-active-session
+  (let [plan (java.io.File/createTempFile "iris-loop-done-" ".md")
+        service (loop/create-service)]
+    (try
+      (spit plan "- [x] done")
+      (loop/start! service "a" {} "fix")
+      (loop/start! service "b" {} "other")
+      (loop/update-plan! service "a" (str plan))
+      (is (= (str plan) (:plan-file (loop/active-state service "a"))))
+      (is (nil? (loop/prepare-iteration! service "a")))
+      (is (not (loop/active? service "a")))
+      (is (loop/active? service "b"))
+      (is (= #{"a" "b"} (set (keys @(:states service)))))
+      (finally (io/delete-file plan true)))))

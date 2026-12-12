@@ -204,7 +204,9 @@
                  (not-empty (value-preview ru? value 2)))]
     {:action action
      :title (clip (or (purpose receipt) action) max-title-chars)
-     :status (status-text ru? (or (get-in receipt [:result :delivery-status]) status))
+     :status (status-text ru? (if (= :approval-required (some-> error-type keyword))
+                                :approval-required
+                                (or (get-in receipt [:result :delivery-status]) status)))
      :fields (cond-> details reason (conj [(phrase ru? ["Reason" "Причина"]) (clip reason 240) false]))}))
 
 (defn- rich-text [text] (str/escape text rich-literals))

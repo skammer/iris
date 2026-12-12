@@ -236,7 +236,7 @@
   (locking (:lock service)
     (if (and (active-state service session-id) (not (str/blank? path)))
       (do
-        (swap! (:states service) assoc-in [service session-id :plan-file] path)
+        (swap! (:states service) assoc-in [session-id :plan-file] path)
         {:content (str "Loop plan: " path ".")})
       {:content "Usage: /loop plan <path>."})))
 
@@ -256,7 +256,7 @@
     (when-let [state (active-state service session-id)]
       (if (should-stop? state)
         (do
-          (swap! (:states service) assoc-in [service session-id :active?] false)
+          (swap! (:states service) assoc-in [session-id :active?] false)
           nil)
         (let [state* (update state :iteration inc)]
           (swap! (:states service) assoc session-id state*)

@@ -459,11 +459,48 @@
          (when leaf (upsert-leaf! conn id leaf now))
          {:id id :title title* :active-mode nil :kind :chat :metadata metadata :created-at now})))))
 
+(defn- resolved-approvals [store session-id]
+  (common/with-connection
+   store
+   #(into {}
+          (common/select-many
+           % ["SELECT request_id, call_id, result_json, error_type FROM approval_waits
+               WHERE session_id=? AND phase IN ('succeeded','failed','unknown')" session-id]
+           (fn [{:keys [request_id call_id result_json error_type]}]
+             [[request_id call_id]
+              (or (common/parse-json-string result_json)
+                  {:status "error" :content (or error_type "Result unavailable")})])))))
+
+(defn- apply-approval-results [messages results]
+  ;; Keep the original branch for audit. The provider needs one result per
+  ;; original call, including calls whose approval arrived in a later update.
+  (let [resolved (into #{} (map (comp first key)) results)]
+    (into []
+          (keep (fn [{:keys [metadata tool-call-id] :as message}]
+                  (let [request-id (:request-id metadata)]
+                    (cond
+                      (and (= "approval-required" (:request-terminal metadata)) (resolved request-id)) nil
+                      (and tool-call-id (get results [request-id tool-call-id]))
+                      (update message :content
+                              (fn [blocks]
+                                (mapv (fn [block]
+                                        (if (= "approval-required" (:status block))
+                                          (let [{:keys [exit content] :as result} (get results [request-id tool-call-id])]
+                                            (cond-> (merge block (dissoc result :exit))
+                                              (some? exit) (assoc :content (str "Exit code " exit "\n" content))))
+                                          block))
+                                      blocks)))
+                      :else message))))
+          messages)))
+
 (defn current-llm-context
   ([store session-id] (current-llm-context store session-id nil))
   ([store session-id {:keys [include-entry-id?]}]
    (let [path (branch-path store session-id)
-         {:keys [entry cut-index]} (active-compaction path)]
-     (into (cond-> [] entry (conj (compaction-plan/summary-message (:payload entry))))
-           (keep #(entry->llm-message % include-entry-id?))
-           (subvec path cut-index)))))
+         {:keys [entry cut-index]} (active-compaction path)
+         messages (into (cond-> [] entry (conj (compaction-plan/summary-message (:payload entry))))
+                        (keep #(entry->llm-message % include-entry-id?))
+                        (subvec path cut-index))]
+     (if (some #(= "approval-required" (get-in % [:metadata :request-terminal])) messages)
+       (apply-approval-results messages (resolved-approvals store session-id))
+       messages))))

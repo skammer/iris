@@ -132,6 +132,21 @@ session and its immediate predecessor after automatic rotation. Add
 `:message-read-all` to the chat profile only for trusted cross-session access.
 Local document uploads require `:filesystem-read` and an allowed document root.
 
+An allowlisted Telegram chat grants access to its members. Use only
+`:allowlist :user-ids` if membership alone should grant no access.
+By default only the initiating user can decide an approval. A non-empty
+`:allowlist :approver-user-ids` replaces that default with an explicit reviewer
+list. Reviewers still need access to the chat. The original sender must retain
+access. Buttons apply only to their original bot, chat, topic, message and
+active session. Manual reset and automatic rotation close outstanding cards.
+After upgrading, old cards without a verified owner and message ID cannot
+execute. Reissue those requests in the active conversation.
+
+A loop ends its automatic iterations when a step needs an answer or approval.
+Responding to the card continues that step. Start a new loop to run further
+iterations. Stopping a running command is cooperative. Already completed
+external effects cannot be undone by `/stop`.
+
 Telegram session keys include the bot ID, chat and topic. SQLite migration 29
 keeps conversations whose recorded Telegram requests identify a single bot.
 For older or mixed mappings, first verify ownership. Setting

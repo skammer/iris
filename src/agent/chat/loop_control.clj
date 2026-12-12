@@ -23,17 +23,20 @@
                                           :content (loop-support/build-prompt state)}]
                               :session-id session-id
                               :loop-turn? true})
-              loop-opts (loop-support/options (:config system) {})
-              validation (loop-support/run-validation (:run-cmd state) loop-opts)
-              record (loop-support/record-result! (get-in system [:chat-service :loop-state]) session-id
-                                                  (:content result)
-                                                  validation
-                                                  (:config system))]
-          (when (:stopped? record)
-            (history/append-message! system session-id "assistant" (loop-complete-message record)
-                                     {:metadata {:loop-control true}}))
-          (when (loop-support/active? (get-in system [:chat-service :loop-state]) session-id)
-            (recur)))))
+              service (get-in system [:chat-service :loop-state])]
+          (if (or (:error? result) (:cancelled? result)
+                  (contains? #{:approval-required :user-answer-required} (:stop-reason result)))
+            ;; The pending card owns the current leaf. Even a control message
+            ;; here would invalidate its checkpoint.
+            (loop-support/stop! service session-id)
+            (let [validation (loop-support/run-validation (:run-cmd state)
+                                                          (loop-support/options (:config system) {}))
+                  record (loop-support/record-result! service session-id (:content result) validation (:config system))]
+              (when (:stopped? record)
+                (history/append-message! system session-id "assistant" (loop-complete-message record)
+                                         {:metadata {:loop-control true}}))
+              (when (loop-support/active? service session-id)
+                (recur)))))))
     (catch Throwable t
       (when (loop-support/active? (get-in system [:chat-service :loop-state]) session-id)
         (loop-support/stop! (get-in system [:chat-service :loop-state]) session-id)
@@ -47,9 +50,11 @@
 (defn start-loop-worker! [system session-id run-fn]
   (when-not (loop-worker-running? system session-id)
     (try
-      (let [worker (service/submit-loop! (service/require-service system)
-                                       #(run-loop-worker! system session-id run-fn))]
-        (swap! (:loop-workers (service/require-service system)) assoc session-id worker))
+      (let [registered (promise)
+            worker (service/submit-loop! (service/require-service system)
+                                         #(do @registered (run-loop-worker! system session-id run-fn)))]
+        (swap! (:loop-workers (service/require-service system)) assoc session-id worker)
+        (deliver registered true))
       (catch Exception e
         (loop-support/stop! (get-in system [:chat-service :loop-state]) session-id)
         (service/emit-session-state! system session-id :error)

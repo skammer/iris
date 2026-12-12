@@ -1,6 +1,7 @@
 (ns agent.telegram.outbound
   "Durable Telegram sends with ordering per chat and topic."
-  (:require [agent.persistence.sqlite.common :as db]
+  (:require [agent.persistence.sqlite.approval-waits :as waits]
+            [agent.persistence.sqlite.common :as db]
             [agent.persistence.sqlite.telegram-outbox :as outbox]
             [agent.security :as security]
             [agent.telegram.api :as api])
@@ -51,6 +52,19 @@
     (binding [api/*destination* (api/destination store chat-id (when (pos? thread_id) thread_id) (:forum? payload))]
       (case kind
         "reply" (api/send-reply! token chat-id payload)
+        "question" (api/request! token "sendMessage" {:chat_id chat-id :text (:text payload)
+                                                      :reply_markup (:markup payload)
+                                                      :link_preview_options {:is_disabled true}})
+        "approval" (let [legacy! #(api/send-html-message-with-reply-markup!
+                                   token chat-id (:text payload) (:markup payload))
+                         sent (if-let [rich (:rich payload)]
+                                (api/deliver-rich-chunks! [rich]
+                                                          (fn [_ chunk] (api/send-rich-message! token chat-id chunk))
+                                                          (fn [_ _ _] (legacy!)))
+                                (legacy!))
+                         messages (flatten [sent])]
+                     (waits/remember-card! store (:approval-id payload) (:message_id (first messages)))
+                     messages)
         "summary" (send-summary! token chat-id payload)
         "photo" (api/send-photo! token chat-id (:photo payload) (:caption payload))
         "document" (if attachment

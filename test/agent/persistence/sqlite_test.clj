@@ -614,3 +614,31 @@
                                              {:since "2026-12-12T01:02:03.123Z"
                                               :until "2026-12-12T01:02:03.123001Z"})))))
       (finally (sqlite/close-store! store)))))
+
+(deftest telegram-upgrade-keeps-only-unambiguous-history-with-the-original-bot
+  (let [path (temp-db-path)
+        old (filterv #(<= (:version %) 28) migrations/migration-descriptors)]
+    (try
+      (let [sessions (with-redefs [migrations/migration-descriptors old
+                                   migrations/latest-schema-version 28]
+                       (let [store (sqlite/create-store {:path path})]
+                         (try
+                           (mapv (fn [[key requests]]
+                                   (let [id (:session-id (sqlite/ensure-channel-session!
+                                                          store {:source :telegram :external-chat-id key
+                                                                 :title "Legacy Telegram"}))]
+                                     (doseq [request requests]
+                                       (requests/admit! store (requests/new-owner) id request "input"))
+                                     id))
+                                 [["100:4" ["telegram:321:1" "telegram:321:2"]]
+                                  ["200" ["telegram:321:3" "telegram:789:4"]]
+                                  ["300" []]])
+                           (finally (sqlite/close-store! store)))))
+            upgraded (sqlite/create-store {:path path})]
+        (try
+          (is (= sessions (mapv #(:session-id (sqlite/get-channel-session-mapping upgraded :telegram %))
+                                ["bot:321:100:4" "200" "300"])))
+          (is (nil? (sqlite/get-channel-session-mapping upgraded :telegram "100:4")))
+          (is (nil? (sqlite/get-channel-session-mapping upgraded :telegram "bot:789:200")))
+          (finally (sqlite/close-store! upgraded))))
+      (finally (io/delete-file path true)))))
