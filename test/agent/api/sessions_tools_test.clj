@@ -230,8 +230,8 @@
                                             :approval_id shell-approval-id})
             shell-approved-body (json/parse-string (:body shell-approved-exec) true)]
         (is (= 404 (:status fake-approval-read)))
-        (is (= 200 (:status shell-approved-exec)))
-        (is (= "approved-api" (get-in shell-approved-body [:data :stdout]))))
+        (is (= 403 (:status shell-approved-exec)))
+        (is (= "permission_denied" (:error shell-approved-body))))
       (finally
         (api/stop-server! server)
         (io/delete-file path true)))))

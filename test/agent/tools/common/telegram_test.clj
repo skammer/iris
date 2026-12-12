@@ -118,11 +118,13 @@
             config {:bot-token "t" :store store :document-roots [(str tmp)]}
             tool (t-tool/create-send-document-tool config)
             status-tool (t-tool/create-delivery-status-tool config)
-            context {:telegram-chat-id 200 :telegram-thread-id 8
+            context {:telegram-chat-id 200 :telegram-thread-id 8 :permissions #{:filesystem-read}
                      :request-id "request" :tool-step 2 :tool-call-id "tool"}
             input {:document (str file) :caption "local"}]
         (try
           (spit file "hello")
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Insufficient permissions"
+                                (tools/execute tool input (dissoc context :permissions))))
           (let [{:keys [delivery-id] :as result} (tools/execute tool input context)
                 _ (io/delete-file file)
                 replay (tools/execute tool input context)

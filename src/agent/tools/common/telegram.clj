@@ -123,11 +123,13 @@
                (str/starts-with? target (str % java.io.File/separator)))
           roots)))
 
-(defn- local-file [roots document]
+(defn- local-file [roots document context]
   (when (and (string? document)
              (or (str/starts-with? document "/")
                  (str/starts-with? document ".")
                  (str/starts-with? document "~")))
+    (when-not (contains? (:permissions context) :filesystem-read)
+      (throw (tools/permission-error #{:filesystem-read} (:permissions context))))
     (let [path (canonical-path document)
           file (io/file path)]
       (when-not (within-root? roots path)
@@ -194,7 +196,7 @@
                          (:document input))
               route (destination store context chat-id)]
           (or (outbox/status store (telegram-api/bot-id bot-token) chat-id (:thread-id route) id)
-              (let [file (local-file roots document)
+              (let [file (local-file roots document context)
                     payload (cond-> {:document document :caption (:caption input)}
                               file (assoc :filename (.getName file)))
                     bytes (when file (snapshot-document! file max-document-bytes))]

@@ -5,6 +5,7 @@
    [agent.magi.core :as magi]
    [agent.persistence.sqlite :as sqlite]
    [agent.tools.approvals :as approvals]
+   [agent.tools.common.cron :as cron]
    [agent.tools.common.shell :as shell]
    [agent.tools.core :as tools]
    [cheshire.core :as json]
@@ -68,19 +69,6 @@
        (shell/create-bash-tool {:default-decision :ask
                                  :rules []})))))
 
-(defn- approval-sensitive-tool [tool-name result]
-  (tools/create-tool
-   {:description (tools/create-tool-description
-                  tool-name
-                  "Approval-sensitive test tool"
-                  :category :system
-                  :required-permissions #{:cron-read}
-                  :input-schema [:map [:action :string]]
-                  :operation :act
-                  :approval-sensitive? true
-                  :sensitive (constantly true))
-    :execute-fn (fn [_ _] result)}))
-
 (deftest magi-yes-is-advisory-until-human-approves-test
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path})
@@ -113,11 +101,15 @@
         store (sqlite/create-store {:path path})
         events (atom [])
         reg (-> (registry store (magi-service :yes "safe cron mutation") events)
-                (tools/register-tool (approval-sensitive-tool :cronjob {:created true})))]
+                (tools/register-tool (cron/create-cronjob-tool nil)))]
     (try
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"human approval"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Insufficient permissions"
                             (tools/execute-tool reg :cronjob {:action "create"}
                                                 {:permissions #{:cron-read} :user "tester"})))
+      (is (empty? (sqlite/list-tool-approvals store {:limit 10})))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"human approval"
+                            (tools/execute-tool reg :cronjob {:action "create"}
+                                                {:permissions #{:cron-read :cron-manage} :user "tester"})))
       (let [approval (first (sqlite/list-tool-approvals store {:limit 10}))]
         (is (= "cronjob" (:tool-name approval)))
         (is (= "pending" (:status approval)))

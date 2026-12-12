@@ -331,6 +331,7 @@
                    offered offered
                    :else allowed-tools)]
     {:session-id session-id
+     :telegram-previous-session-id (get-in session [:metadata :telegram-previous-session-id])
      :request-id request-id
      :cancelled? (or cancellation-token (atom false))
      :prompt prompt
@@ -450,16 +451,12 @@
                                 (and (not= :cron_notify (:name %))
                                      (or discovery?
                                          (not (contains? bundles/exploration-tools (:name %)))))))
-                     (filter #(or (and (not discovery?)
-                                        (= :builtin (:source %))
-                                        (not (contains? bundles/coding-tools (:name %)))
-                                        (not (contains? bundles/exploration-tools (:name %))))
-                                  (and (set/subset? (set (:required-permissions %)) permissions)
-                                       (or (not tool-bundle)
-                                           (not= :mcp (:source %))
-                                           (bundles/mcp-permitted? % tool-bundle))
-                                       (not (when policy
-                                              (:block (policy {:tool % :context tool-context})))))))
+                     (filter #(and (set/subset? (set (:required-permissions %)) permissions)
+                                   (or (not tool-bundle)
+                                       (not= :mcp (:source %))
+                                       (bundles/mcp-permitted? % tool-bundle))
+                                   (not (when policy
+                                          (:block (policy {:tool % :context authority}))))))
                      (mapv restrict-description))))
    :model model
    :provider-config provider-config
@@ -573,6 +570,7 @@
         telegram-chat (:chat telegram-route)
         tool-context (merge (when telegram-route
                               {:telegram-handoff-route telegram-route
+                               :telegram-previous-session-id (:telegram-previous-session-id env)
                                :telegram-chat-id (:id telegram-chat)
                                :telegram-thread-id (:thread-id telegram-chat)
                                :telegram-topic-scoped? (boolean (or (:thread-id telegram-chat)

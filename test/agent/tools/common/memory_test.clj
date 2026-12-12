@@ -446,6 +446,15 @@
         (is (str/includes? search-result (str "message #" (:id target))))
         (is (str/includes? search-result "title=\"Telegram: demo-user\""))
         (is (str/includes? search-result "kind=chat role=user created-at="))
+        (let [ctx {:permissions #{:memory-read} :session-id (:id cron-session) :telegram-chat-id -9}
+              input {:id (:id target) :session-id (:id chat-session)}]
+          (is (thrown? clojure.lang.ExceptionInfo (tools/execute-tool registry* :message_get input ctx)))
+          (is (thrown? clojure.lang.ExceptionInfo
+                       (tools/execute-tool registry* :message_search {:all-sessions true} ctx)))
+          (is (= full-get (tools/execute-tool registry* :message_get input
+                                              (assoc ctx :telegram-previous-session-id (:id chat-session)))))
+          (is (= full-get (tools/execute-tool registry* :message_get input
+                                              (update ctx :permissions conj :message-read-all)))))
         (is (= "Message not found" scoped-get))
         (is (str/ends-with? full-get full-content))
         (is (not (str/includes? full-get "[truncated")))

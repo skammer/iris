@@ -71,6 +71,7 @@
                     [:description {:optional true} [:maybe :string]]
                     [:todos [:vector item-schema]]
                     [:metadata {:optional true} [:maybe :any]]]
+     :required-permissions #{:todo-write}
      :operation :act
      :approval-sensitive? false
      :source :builtin)
@@ -94,6 +95,7 @@
      :input-schema [:map {:closed true}
                     [:thread-id {:optional true} [:maybe :string]]
                     [:slug {:optional true} [:maybe :string]]]
+     :required-permissions #{:todo-read}
      :operation :read
      :parallel-safe? true
      :source :builtin)
@@ -118,6 +120,7 @@
                     [:thread-id {:optional true} [:maybe :string]]
                     [:limit {:optional true} [:maybe :int]]
                     [:all-threads? {:optional true} [:maybe :boolean]]]
+     :required-permissions #{:todo-read}
      :operation :read
      :parallel-safe? true
      :source :builtin)
@@ -144,6 +147,7 @@
                     [:thread-id {:optional true} [:maybe :string]]
                     [:limit {:optional true} [:maybe :int]]
                     [:all-threads? {:optional true} [:maybe :boolean]]]
+     :required-permissions #{:todo-read}
      :operation :read
      :parallel-safe? true
      :source :builtin)

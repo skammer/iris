@@ -87,6 +87,7 @@
                     [:query :string]
                     [:limit {:optional true} [:maybe :int]]
                     [:scope {:optional true} [:maybe scope-schema]]]
+     :required-permissions #{:memory-read}
      :operation :read
      :parallel-safe? true
      :source :builtin)
@@ -117,6 +118,7 @@
      :input-schema [:map {:closed true}
                     [:query :string]
                     [:limit {:optional true} [:maybe :int]]]
+     :required-permissions #{:memory-read}
      :operation :read
      :parallel-safe? true
      :source :builtin)
@@ -140,6 +142,7 @@
      :input-schema [:map {:closed true}
                     [:threshold {:optional true} [:maybe [:or :int :double]]]
                     [:limit {:optional true} [:maybe :int]]]
+     :required-permissions #{:memory-read}
      :operation :read
      :parallel-safe? true
      :source :builtin)
@@ -162,6 +165,7 @@
      :category :memory
      :input-schema [:map {:closed true}
                     [:scope {:optional true} [:maybe scratchpad-scope-schema]]]
+     :required-permissions #{:memory-read}
      :operation :read
      :parallel-safe? true
      :source :builtin)
@@ -184,6 +188,7 @@
      :input-schema [:map {:closed true}
                     [:query :string]
                     [:scope {:optional true} [:maybe scratchpad-scope-schema]]]
+     :required-permissions #{:memory-read}
      :operation :read
      :parallel-safe? true
      :source :builtin)
@@ -209,6 +214,7 @@
                     [:new-text :string]
                     [:expected-revision :string]
                     [:scope {:optional true} [:maybe scratchpad-scope-schema]]]
+     :required-permissions #{:memory-write}
      :operation :act
      :approval-sensitive? false
      :source :builtin)
@@ -262,6 +268,7 @@
                     [:scope {:optional true} [:enum "global" "session" "agent" "project"]]
                     [:confidence {:optional true} [:or :int :double]]
                     [:reason :string]]
+     :required-permissions #{:memory-write}
      :operation :act
      :approval-sensitive? false
      :source :builtin)
@@ -288,6 +295,7 @@
                     [:expected-revision :string]
                     [:changes memory-update-changes-schema]
                     [:reason :string]]
+     :required-permissions #{:memory-write}
      :operation :act
      :approval-sensitive? false
      :source :builtin)
@@ -315,6 +323,7 @@
                     [:folder [:enum "inbox" "preferences" "decisions" "projects" "runbooks"
                               "sessions" "references" "archive"]]
                     [:reason :string]]
+     :required-permissions #{:memory-write}
      :operation :act :approval-sensitive? false :source :builtin)
     :execute-fn
     (fn [{:keys [note-id expected-revision folder reason]} context]
@@ -334,6 +343,7 @@
                     [:note-id :string]
                     [:expected-revision :string]
                     [:reason :string]]
+     :required-permissions #{:memory-write}
      :operation :act :approval-sensitive? false :source :builtin)
     :execute-fn
     (fn [{:keys [note-id expected-revision reason]} context]
@@ -356,6 +366,7 @@
                     [:expected-source-revision :string]
                     [:changes memory-update-changes-schema]
                     [:reason :string]]
+     :required-permissions #{:memory-write}
      :operation :act :approval-sensitive? false :source :builtin)
     :execute-fn
     (fn [{:keys [target-id source-id expected-target-revision expected-source-revision changes reason]} context]
@@ -377,6 +388,7 @@
                     [:expected-revision :string]
                     [:content :string]
                     [:reason :string]]
+     :required-permissions #{:memory-write}
      :operation :act :approval-sensitive? false :source :builtin)
     :execute-fn
     (fn [{:keys [skill-name expected-revision content reason]} context]
@@ -420,6 +432,7 @@
                     [:limit {:optional true} [:maybe :int]]
                     [:request-id {:optional true} [:maybe :string]]
                     [:model {:optional true} [:maybe :string]]]
+     :required-permissions #{:memory-write}
      :operation :act
      :approval-sensitive? false
      :source :builtin)
@@ -462,6 +475,15 @@
                                                         provider
                                                         user-profile-service)))))
 
+(defn- message-scope! [context session-id all-sessions]
+  (let [global? (or all-sessions (and (:cron-run-id context) (nil? session-id)))
+        target (when-not global? (or session-id (:session-id context)))]
+    (when (and (:telegram-chat-id context)
+               (not (and target (or (= target (:session-id context))
+                                    (= target (:telegram-previous-session-id context))))))
+      (ensure-permission! context :message-read-all))
+    target))
+
 (defn create-message-search-tool [memory-service]
   (tools/create-tool
    {:description
@@ -477,6 +499,7 @@
                     [:session-kind {:optional true} [:maybe [:enum :chat :cron "chat" "cron"]]]
                     [:since {:optional true} [:maybe :string]]
                     [:until {:optional true} [:maybe :string]]]
+     :required-permissions #{:memory-read}
      :operation :read
      :parallel-safe? true
      :source :builtin)
@@ -484,10 +507,7 @@
     :execute-fn
     (fn [{:keys [query limit session-id all-sessions session-kind since until]} context]
       (ensure-permission! context :memory-read)
-      (let [cross-session? (or all-sessions
-                               (and (:cron-run-id context) (nil? session-id)))
-            session-id* (when-not cross-session?
-                          (or session-id (:session-id context)))
+      (let [session-id* (message-scope! context session-id all-sessions)
             rows (sqlite/search-messages (:store memory-service)
                                          query
                                          (cond-> {:limit (message-search-limit limit)
@@ -509,16 +529,14 @@
                     [:id :int]
                     [:session-id {:optional true} [:maybe :string]]
                     [:all-sessions {:optional true} [:maybe :boolean]]]
+     :required-permissions #{:memory-read}
      :operation :read
      :parallel-safe? true
      :source :builtin)
     :execute-fn
     (fn [{:keys [id session-id all-sessions]} context]
       (ensure-permission! context :memory-read)
-      (let [cross-session? (or all-sessions
-                               (and (:cron-run-id context) (nil? session-id)))
-            session-id* (when-not cross-session?
-                          (or session-id (:session-id context)))]
+      (let [session-id* (message-scope! context session-id all-sessions)]
         (format/message-get-text
          (sqlite/get-search-message (:store memory-service) id
                                     (cond-> {}
