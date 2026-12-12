@@ -33,7 +33,9 @@
                            :requested-by (or (:requested_by body) "api")
                            :reason (:reason body)
                            :expires-at (tool-approvals/default-expires-at system)}
-                    mcp? (assoc :requested-permissions required))
+                    description (assoc :requested-permissions
+                                       (or required (into (tool-approvals/granted-permissions tool-name input)
+                                                          (:required-permissions description)))))
                   description
                   {:user (or (:requested_by body) "api")})]
     (responses/json-response 201 {:data (ser/approval->response approval)})))
