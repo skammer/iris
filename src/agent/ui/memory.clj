@@ -636,6 +636,9 @@
          active-tab (normalize-memory-tab tab)]
      (ui-render/render
       [:section#memory-workspace.memory-workspace
+       (ui-render/refresh-on-return
+        (str "/ui/memory?tab=" (name active-tab) "&limit=" limit
+             (when note-id (str "&note_id=" (ui-render/url-encode note-id)))))
        (memory-tab-bar active-tab limit)
        (case active-tab
          :approvals (approvals-tab system limit reset-result)

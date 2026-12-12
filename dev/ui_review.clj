@@ -8,7 +8,10 @@
         sid (:id session)]
     (doseq [n (range 12)]
       (sqlite/create-session! review-store (str "Daily-research-very-long-ephemeral-session-title-" n) {:kind :cron}))
-    (sqlite/append-message! review-store sid "user" "Проверь интерфейс на маленьком экране. Что изменилось?")
+    (sqlite/append-message! review-store sid "user" "Проверь интерфейс на маленьком экране. Что изменилось?"
+      {:content-blocks [{:type :text :text "Проверь интерфейс на маленьком экране. Что изменилось?"}
+                        {:type :image :source {:type :base64 :media-type "image/png"
+                                               :value "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}}]})
     (sqlite/append-message! review-store sid "assistant" "Проверяю историю и инструменты."
       {:tool-calls [{:id "call-review-1234567890" :type "function" :function {:name "bash" :arguments "{\"command\":\"git status --short\"}"}}]})
     (sqlite/append-message! review-store sid "tool" "Working tree clean.\nElapsed: 12 ms." {:tool-call-id "call-review-1234567890"})

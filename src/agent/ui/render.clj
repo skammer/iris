@@ -20,6 +20,10 @@
 (def format-tokens ui-format/format-tokens)
 (def format-tps ui-format/format-tps)
 
+(defn refresh-on-return [url]
+  {:data-refresh-url url
+   "data-on:iris-refresh" "@get(el.dataset.refreshUrl, {requestCancellation: window.irisRefreshController, retry: 'never'})"})
+
 (def ^:private max-trusted-fragments 4096)
 
 (defonce ^:private trusted-fragments (IdentityHashMap.))
