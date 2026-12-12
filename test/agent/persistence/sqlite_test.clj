@@ -41,6 +41,23 @@
         (sqlite/close-store! store)
         (io/delete-file path true)))))
 
+(deftest recent-events-use-type-index-and-bound-the-magi-window
+  (let [store (sqlite/create-store {:path ":memory:"})]
+    (try
+      (doseq [[tool id] [["magi" "1"] ["magi" "2"] ["bash" "3"]]]
+        (sqlite/log-event! store {:event-type :tool-execution-end :entity-id id
+                                  :payload {:tool-name tool}}))
+      (is (= ["3" "2"] (mapv :entity-id (sqlite/list-events store {:event-type :tool-execution-end :limit 2}))))
+      (is (= ["1"] (mapv :entity-id (sqlite/list-events store {:event-type :tool-execution-end :entity-id "1"}))))
+      (is (= ["2"] (mapv :entity-id (sqlite/recent-magi-tools store 2))))
+      (doseq [query [(sqlite-events/recent-events-by-type-sqlvec {:event_type "missing" :limit 25})
+                     (sqlite-events/recent-magi-tools-sqlvec {:limit 125})]]
+        (let [plan (sqlite-common/with-connection
+                    store
+                    #(sqlite-common/select-many % (update query 0 (partial str "EXPLAIN QUERY PLAN ")) :detail))]
+          (is (some #(re-find #"SEARCH agent_events USING INDEX idx_agent_events_type_id" %) plan))))
+      (finally (sqlite/close-store! store)))))
+
 (deftest sqlite-session-flow-test
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path})

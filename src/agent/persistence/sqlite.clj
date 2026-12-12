@@ -259,6 +259,8 @@
 (defn log-event! [store event]
   (events/log-event! store event))
 
+(def recent-magi-tools events/recent-magi-tools)
+
 (defn list-events
   ([store] (events/list-events store))
   ([store opts] (events/list-events store opts)))

@@ -15,16 +15,9 @@
                        {:event-type :memory.vault.magi_evaluated
                         :limit limit})))
 
-(defn- magi-tool-event? [{:keys [event-type payload]}]
-  (and (= "tool-execution-end" event-type)
-       (= "magi" (:tool-name payload))))
-
 (defn- magi-invocation-events [system limit]
   (let [approval-events (magi-decision-events system limit)
-        tool-events (->> (sqlite/list-events (:store system)
-                                             {:event-type :tool-execution-end
-                                              :limit (min 1000 (* 5 limit))})
-                         (filter magi-tool-event?))]
+        tool-events (sqlite/recent-magi-tools (:store system) (min 1000 (* 5 limit)))]
     (->> (concat approval-events tool-events)
          (sort-by #(long (or (:id %) 0)) >)
          (take limit)

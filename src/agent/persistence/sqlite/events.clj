@@ -6,6 +6,8 @@
 
 (declare insert-event-sqlvec
          list-events-sqlvec
+         recent-events-by-type-sqlvec
+         recent-magi-tools-sqlvec
          get-event-sqlvec
          list-memory-events-window-sqlvec
          search-events-like-sqlvec
@@ -56,13 +58,25 @@
      (fn [conn]
        (mapv row->event
              (common/select-many conn
-                                 (list-events-sqlvec {:entity_type (common/normalize-name entity-type)
-                                                      :entity_id entity-id
-                                                      :event_type (common/normalize-name event-type)
-                                                      :request_id request-id
-                                                      :after_id after-id
-                                                      :limit (common/bounded-limit limit)})
+                                 ;; SQLite cannot seek by type through the optional OR predicate.
+                                 ((if (and (common/normalize-name event-type)
+                                           (not (or entity-type entity-id request-id after-id)))
+                                    recent-events-by-type-sqlvec
+                                    list-events-sqlvec)
+                                  {:entity_type (common/normalize-name entity-type)
+                                   :entity_id entity-id
+                                   :event_type (common/normalize-name event-type)
+                                   :request_id request-id
+                                   :after_id after-id
+                                   :limit (common/bounded-limit limit)})
                                  identity))))))
+
+(defn recent-magi-tools [store limit]
+  (common/with-connection
+   store
+   (fn [conn]
+     (common/select-many conn (recent-magi-tools-sqlvec {:limit (common/bounded-limit limit)})
+                         row->event))))
 
 (defn get-event [store id]
   (common/with-connection
