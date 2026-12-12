@@ -51,7 +51,7 @@
         (sqlite/close-store! store)
         (io/delete-file path true)))))
 
-(deftest telegram-service-start-stop-sends-lifecycle-to-known-chats
+(deftest telegram-service-start-stop-skips-revoked-chats
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path :evict-on-close? true})
         sent (atom [])
@@ -62,7 +62,7 @@
                                                        :bot-token "token"
                                                        :poll-timeout-seconds 1
                                                        :poll-limit 1
-                                                       :allowlist {:allow-all? true}}}}
+                                                       :allowlist {:user-ids ["100"]}}}}
                 :event-sink (fn [_] nil)}
         service (telegram/create-service
                  system
@@ -85,6 +85,10 @@
         :external-chat-id 100
         :title "Telegram: Test"
         :metadata {:chat {:id 100 :type "private"}}})
+      (doseq [[id kind] [[101 "private"] [-102 "group"]]]
+        (sqlite/ensure-channel-session!
+         store {:source :telegram :external-chat-id id :title "Revoked"
+                :metadata {:chat {:id id :type kind}}}))
       (telegram/start! service)
       (is (eventually #(= 3 (count @menu-calls))))
       (is (= ["default" "all_private_chats" "all_group_chats"]
@@ -165,7 +169,8 @@
         polling (promise)
         service (telegram/create-service
                  {:store store
-                  :config {:channel-adapters {:telegram {:enabled true :bot-token "token"}}}
+                  :config {:channel-adapters {:telegram {:enabled true :bot-token "token"
+                                                         :allowlist {:chat-ids [100]}}}}
                   :event-sink (constantly nil)}
                  {:get-updates-fn (fn [_] (deliver polling true) (Thread/sleep 10) [])
                   :send-message-fn (fn [_ _] (deliver notifying true) @release-notification)})]
@@ -195,7 +200,8 @@
         active-tasks (atom {})
         service (telegram/create-service
                  {:store store
-                  :config {:channel-adapters {:telegram {:enabled true :bot-token "token"}}}
+                  :config {:channel-adapters {:telegram {:enabled true :bot-token "token"
+                                                         :allowlist {:chat-ids [100]}}}}
                   :event-sink (constantly nil)}
                  {:active-tasks active-tasks
                   :get-updates-fn (fn [_]
