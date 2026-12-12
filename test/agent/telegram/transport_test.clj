@@ -54,6 +54,27 @@
     (is (= [markup nil nil nil] (mapv #(get-in % [1 :reply_markup]) @calls)))
     (is (= ["second" "third"] (mapv #(get-in % [1 :text]) (drop 2 @calls))))))
 
+(deftest rate-limited-fallback-preserves-the-rendering-path
+  (let [calls (atom [])
+        completed (volatile! [])
+        send! (fn [previous]
+                (binding [telegram-api/*send-progress* {:previous previous :completed completed}]
+                  (telegram-api/send-reply! "123:fixture" 10
+                                            {:rich? true :text "answer" :legacy-thinking-html "preview"})))]
+    (with-redefs [telegram-api/request!
+                  (fn [_ method body]
+                    (let [n (count (swap! calls conj [method (:text body)]))]
+                      (case n
+                        1 (throw (ex-info "Method unavailable" {:type :telegram-api-error :status 404}))
+                        3 (throw (ex-info "Rate limited" {:type :telegram-api-error :status 429}))
+                        {:message_id n})))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Rate limited" (send! [])))
+      (let [progress @completed]
+        (vreset! completed [])
+        (is (= [2 4] (mapv :message_id (send! progress)))))
+      (is (= [["sendRichMessage" nil] ["sendMessage" "preview"]
+              ["sendMessage" "answer"] ["sendMessage" "answer"]] @calls)))))
+
 (deftest telegram-send-chat-action-calls-api
   (let [calls (atom [])]
     (with-redefs [telegram-api/request! (fn [token method body]
