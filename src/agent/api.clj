@@ -87,6 +87,7 @@
    :ui-chat (fn [r] (ui/chat-action (sys) r))
    :ui-chat-cancel-question (fn [r] (ui/cancel-question (sys) r))
    :ui-chat-tool-detail (fn [r] (ui/chat-tool-detail (sys) r))
+   :ui-chat-image (fn [r] (ui/chat-image (sys) r))
    :ui-chat-stop (fn [r] (ui/chat-stop (sys) r))
    :ui-events (fn [r] (ui/events (sys) r))
    :ui-logs (fn [r] (ui/logs (sys) r))

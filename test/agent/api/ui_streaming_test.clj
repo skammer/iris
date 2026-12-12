@@ -1,6 +1,6 @@
 (ns agent.api.ui-streaming-test
   (:require
-   [agent.api.test-support :refer [free-port http-get http-post http-post-form http-post-multipart started-test-system temp-db-path]]
+   [agent.api.test-support :refer [free-port http-get http-get-headers http-post http-post-form http-post-multipart started-test-system temp-db-path]]
    [agent.api :as api]
    [agent.persistence.sqlite :as sqlite]
    [agent.ui :as ui]
@@ -64,6 +64,32 @@
                  :filename "photo.png"
                  :alt "photo.png"}]
                (:content user-message))))
+      (finally
+        (api/stop-server! server)
+        (io/delete-file path true)))))
+
+(deftest chat-image-is-private-and-scoped-to-its-message
+  (let [path (temp-db-path)
+        port (free-port)
+        {:keys [system server]} (started-test-system path port #(assoc-in % [:api :key] "test-images"))
+        store (:store system)
+        headers {"X-API-Key" "test-images"}]
+    (try
+      (let [sid (:id (sqlite/create-session! store "image"))
+            other (:id (sqlite/create-session! store "other"))
+            data "aW1hZ2UtYnl0ZXM="
+            _ (sqlite/append-message! store sid "user" "image"
+                                       {:content-blocks [{:type :text :text "caption"}
+                                                         {:type :image :source {:type :base64
+                                                                                :media-type "image/png"
+                                                                                :value data}}]})
+            html (ui/session-messages-fragment system sid)
+            url (str "http://127.0.0.1:" port (.attr (.selectFirst (org.jsoup.Jsoup/parse html) "img") "src"))]
+        (is (not (str/includes? html data)))
+        (is (= 401 (:status (http-get url))))
+        (is (= {:status 200 :body "image-bytes"} (http-get-headers url headers)))
+        (doseq [wrong [(str/replace url sid other) (str/replace url "block=1" "block=0") (str url "f")]]
+          (is (= 404 (:status (http-get-headers wrong headers))))))
       (finally
         (api/stop-server! server)
         (io/delete-file path true)))))

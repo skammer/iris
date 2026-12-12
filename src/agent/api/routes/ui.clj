@@ -140,6 +140,10 @@
    ["/ui/session/live" {:get {:handler/id :ui-session-live
                               :parameters {:query session-live-query}}}]
    ["/ui/chat" {:post {:handler/id :ui-chat}}]
+   ["/ui/chat/image" {:get {:handler/id :ui-chat-image
+                            :parameters {:query [:map [:session_id schemas/NonBlankString]
+                                                 [:message_id :int] [:block :int]
+                                                 [:v schemas/NonBlankString]]}}}]
    ["/ui/chat/cancel-question" {:post {:handler/id :ui-chat-cancel-question}}]
    ["/ui/chat/tool-detail" {:get {:handler/id :ui-chat-tool-detail
                                    :parameters {:query tool-detail-query}}}]

@@ -235,7 +235,9 @@
         (let [html (ui/session-messages-fragment {:store store} (:id session))]
           (is (str/includes? html "<img"))
           (is (str/includes? html "message-media__image"))
-          (is (str/includes? html (str "data:image/png;base64," data)))
+          (is (str/starts-with? (.attr (.selectFirst (Jsoup/parse html) "img") "src")
+                                (str "/ui/chat/image?session_id=" (:id session))))
+          (is (not (str/includes? html data)))
           (is (str/includes? html "photo.png"))))
       (finally
         (sqlite/close-store! store)
