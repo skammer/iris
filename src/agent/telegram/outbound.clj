@@ -31,7 +31,9 @@
   (let [bot-id (api/bot-id token)
         result (outbox/enqueue! store {:id id :bot-id bot-id :chat-id chat-id
                                        :thread-id thread-id :kind kind
-                                       :payload (assoc payload :forum? (:forum? route))
+                                       :payload (cond-> (assoc payload :forum? (:forum? route))
+                                                  (:user-id route) (assoc :user-id (:user-id route))
+                                                  (:session-id route) (assoc :session-id (:session-id route)))
                                        :attachment attachment})]
     (when (= :queued (:delivery-status result))
       (when-let [signal (:signal (.get bot-locks bot-id))]
@@ -55,16 +57,25 @@
                      (api/send-document-bytes! token chat-id attachment (:filename payload) (:caption payload))
                      (api/send-document! token chat-id (:document payload) (:caption payload)))))))
 
-(defn- delivery-outcome [store token job]
-  (try
-    (let [sent (send! store token job)]
-      {:state :sent :message-ids (into [] (keep :message_id) (if (map? sent) [sent] sent))})
-    (catch Exception error
-      (let [{:keys [type status]} (ex-data error)]
-        {:state (if (and (= :telegram-api-error type) (integer? status) (<= 400 status 499))
-                  :failed
-                  :unknown)
-         :error-type (or type :telegram-delivery-error)}))))
+(defn- delivery-outcome [store token {:keys [progress_json allowed? chat_id payload_json] :as job}]
+  (let [completed (volatile! [])
+        payload (db/parse-json-string payload_json)]
+    (try
+      (if (and allowed? (not (allowed? (parse-long chat_id) (:thread_id job) payload)))
+        {:state :failed :error-type :telegram-access-revoked}
+        (binding [api/*send-progress* {:previous (vec (db/parse-json-string progress_json)) :completed completed}]
+          (let [sent (send! store token job)]
+            {:state :sent :message-ids (into [] (keep :message_id) (if (map? sent) [sent] sent))})))
+      (catch Exception error
+        (let [{:keys [type status body]} (ex-data error)
+              delay (get-in body [:parameters :retry_after])]
+          (if (and (= :telegram-api-error type) (= 429 status))
+            {:state :queued :progress @completed
+             :retry-at (+ (System/currentTimeMillis) (* 1000 (if (pos-int? delay) delay 1)))}
+            {:state (if (and (= :telegram-api-error type) (integer? status) (<= 400 status 499))
+                      :failed
+                      :unknown)
+             :error-type (or type :telegram-delivery-error)}))))))
 
 (defn- report! [event-sink event-type entity-id payload]
   (when event-sink
@@ -77,14 +88,17 @@
 (defn- settle! [store db-lock lifecycle id {:keys [state] :as outcome}]
   (loop []
     (let [settled? (try
-                     (locking db-lock (outbox/settle! store id state outcome))
+                     (locking db-lock
+                       (if (= :queued state)
+                         (outbox/retry! store id outcome)
+                         (outbox/settle! store id state outcome)))
                      true
                      (catch java.sql.SQLException _ false))]
       (if (or settled? (= :stopped @lifecycle))
         settled?
         (do (Thread/sleep 1000) (recur))))))
 
-(defn- work! [store token bot-id db-lock lifecycle event-sink signal]
+(defn- work! [store token bot-id db-lock lifecycle event-sink signal allowed?]
   (loop []
     (when (not= :stopped @lifecycle)
       (let [observed @signal
@@ -92,9 +106,12 @@
                         (if-let [{:keys [id] :as job} (locking db-lock
                                                         (when (not= :stopped @lifecycle)
                                                           (outbox/claim! store bot-id)))]
-                          (let [outcome (delivery-outcome store token job)]
+                          (let [outcome (delivery-outcome store token (assoc job :allowed? allowed?))]
                             (when (settle! store db-lock lifecycle id outcome)
-                              (report! event-sink :telegram.delivery.settled id outcome))
+                              (report! event-sink (if (= :queued (:state outcome))
+                                                    :telegram.delivery.deferred
+                                                    :telegram.delivery.settled)
+                                       id (dissoc outcome :progress)))
                             true)
                           (when (= :running @lifecycle)
                             (await-work! signal observed lifecycle)
@@ -106,7 +123,7 @@
                           true))]
         (when continue? (recur))))))
 
-(defn start! [store token event-sink]
+(defn start! [store token event-sink & [allowed?]]
   (let [lifecycle (atom :running)
         bot-id (api/bot-id token)
         ;; Share one SQLite connection slot across the delivery workers.
@@ -118,7 +135,7 @@
                  (locking owner
                    (when (not= :stopped @lifecycle)
                      (outbox/mark-interrupted-unknown! store bot-id)
-                     (let [workers (mapv (fn [_] (future (work! store token bot-id db-lock lifecycle event-sink signal)))
+                     (let [workers (mapv (fn [_] (future (work! store token bot-id db-lock lifecycle event-sink signal allowed?)))
                                          (range workers-per-bot))]
                        (doseq [worker workers] @worker)))))]
     {:worker worker

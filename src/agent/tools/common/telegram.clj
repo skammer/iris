@@ -25,7 +25,10 @@
                                    {:tool-name tool-name :field field}))))
 
 (defn- destination [store context chat-id]
-  (telegram-api/destination store chat-id (:telegram-thread-id context)))
+  (cond-> (telegram-api/destination store chat-id (:telegram-thread-id context))
+    (:telegram-handoff-route context)
+    (assoc :user-id (get-in context [:telegram-handoff-route :user-id])
+           :session-id (:session-id context))))
 
 (defn- reaction-message-id
   [tool-name {:keys [target message-id]} context]

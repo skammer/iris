@@ -217,9 +217,29 @@
     (some? skip-entity-detection?)
     (assoc :skip_entity_detection (boolean skip-entity-detection?))))
 
+;; During a queued send retain only the outcomes of completed parts. On a
+;; definite rate limit the worker can replay formatting without resending them.
+(def ^:dynamic *send-progress* nil)
+
+(defn- send-part! [token method body]
+  (if-let [{:keys [previous completed]} *send-progress*]
+    (let [part (get previous (count @completed))
+          outcome (or part
+                      (try
+                        (select-keys (request! token method body) [:message_id])
+                        (catch Exception e
+                          (if (and (= method "sendRichMessage") (= 400 (:status (ex-data e))))
+                            {:unsupported true}
+                            (throw e)))))]
+      (vswap! completed conj outcome)
+      (if (:unsupported outcome)
+        (throw (ex-info "Telegram rejected rich formatting" {:type :telegram-api-error :status 400}))
+        outcome))
+    (request! token method body)))
+
 (defn- send-rich-chunk!
   [token chat-id chunk opts]
-  (request! token "sendRichMessage"
+  (send-part! token "sendRichMessage"
             (without-link-preview
              (cond-> {:chat_id chat-id
                       :rich_message (input-rich-message chunk opts)}
@@ -245,7 +265,7 @@
 (defn- send-legacy-chunks!
   [token chat-id text reply-markup]
   (mapv (fn [idx chunk]
-          (request! token "sendMessage"
+          (send-part! token "sendMessage"
                     (without-link-preview
                      (cond-> (assoc (text-payload chunk) :chat_id chat-id)
                        (and (zero? idx) reply-markup) (assoc :reply_markup reply-markup)))))
@@ -268,13 +288,13 @@
 
 (defn send-plain-text! [token chat-id text]
   (mapv (fn [chunk]
-          (request! token "sendMessage" (without-link-preview {:chat_id chat-id :text chunk})))
+          (send-part! token "sendMessage" (without-link-preview {:chat_id chat-id :text chunk})))
         (fmt/chunk-markdown text max-source-chars)))
 
 (defn send-reply! [token chat-id {:keys [text thinking legacy-text legacy-thinking-html legacy-plain? rich? reply-markup]}]
   (let [plain (or legacy-text text)
         legacy! (fn [] (into (if (seq legacy-thinking-html)
-                              [(request! token "sendMessage"
+                              [(send-part! token "sendMessage"
                                          {:chat_id chat-id :text legacy-thinking-html :parse_mode "HTML"})]
                               [])
                             (when-not (str/blank? plain)

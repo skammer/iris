@@ -126,6 +126,12 @@
                           {:id id :message_id (:id persisted) :updated_at now}))))
     persisted))
 
+(defn defer! [store id reason]
+  (common/with-connection
+   store
+   #(common/execute! % ["UPDATE restart_handoffs SET status='pending', last_error=?, updated_at=?
+                         WHERE id=? AND status='running'" reason (common/now-str) id])))
+
 (defn finish!
   [store handoff-id status error]
   (when-not (contains? terminal-statuses status)

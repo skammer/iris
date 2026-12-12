@@ -13,7 +13,7 @@
 
 (defn- with-store [f]
   (let [path (temp-db-path)
-        store (sqlite/create-store {:path path :evict-on-close? true})]
+        store (sqlite/create-store {:path path})]
     (try
       (f store)
       (finally
@@ -141,3 +141,49 @@
             (deliver release true)
             (stop!)
             (is (not= ::timeout (deref worker 2000 ::timeout)))))))))
+
+(deftest rate-limit-resumes-at-the-unconfirmed-part
+  (with-store
+    (fn [store]
+      (let [token "9299:test"
+            calls (atom [])
+            route (api/destination store 100 8)
+            status #(outbox/status store "9299" 100 8 "parts")]
+        (with-redefs [api/request! (fn [_ _ body]
+                                    (let [n (count (swap! calls conj (:text body)))]
+                                      (if (= n 2)
+                                        (throw (ex-info "Limited" {:type :telegram-api-error :status 429
+                                                                   :body {:parameters {:retry_after 1}}}))
+                                        {:message_id n})))]
+          (outbound/enqueue! store token route "parts" :reply {:text (apply str (repeat 4000 "x"))} nil)
+          (let [{:keys [worker stop!]} (outbound/start! store token nil)]
+            (try
+              (is (eventually #(and (= 2 (count @calls)) (= :queued (:delivery-status (status))))))
+              (is (nil? (outbox/claim! store "9299")))
+              (is (eventually #(= :sent (:delivery-status (status)))))
+              (is (= [1 3] (:message-ids (status))))
+              (is (= 3 (count @calls)))
+              (is (= (second @calls) (last @calls)))
+              (finally (stop!) (deref worker 3000 nil)))))))))
+
+(deftest service-rechecks-recipients-on-restart
+  (with-store
+    (fn [store]
+      (let [token "9298:test"
+            calls (atom [])
+            system {:store store :event-sink identity
+                    :config {:channel-adapters {:telegram {:enabled true :bot-token token
+                                                           :allowlist {:user-ids [7]}}}}}
+            service (telegram/create-service
+                     system {:durable-delivery? true :get-updates-fn (fn [_] (Thread/sleep 20) [])
+                             :menu-request-fn (fn [& _])})]
+        (doseq [[chat user id] [[100 nil "revoked"] [-100 "7" "allowed"] [-100 "8" "removed"]]]
+          (outbound/enqueue! store token (assoc (api/destination store chat nil) :user-id user)
+                             id :reply {:text id} nil))
+        (with-redefs [api/send-reply! (fn [_ _ payload] (swap! calls conj (:text payload)) [])]
+          (try
+            (telegram/start! service)
+            (doseq [[chat id expected] [[100 "revoked" :failed] [-100 "allowed" :sent] [-100 "removed" :failed]]]
+              (is (eventually #(= expected (:delivery-status (outbox/status store "9298" chat nil id))))))
+            (is (= ["allowed"] @calls))
+            (finally (telegram/stop! service 2000))))))))

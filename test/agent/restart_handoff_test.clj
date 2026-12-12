@@ -94,7 +94,9 @@
 (deftest telegram-handoff-resumes-in-the-original-topic
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path :evict-on-close? true})
-        session-id (:id (sqlite/create-session! store "Telegram handoff"))
+        session-id (:session-id (sqlite/ensure-channel-session! store {:source :telegram
+                                                                     :external-chat-id "bot:123:-100:42"
+                                                                     :title "Telegram handoff"}))
         sent (atom [])
         typing (promise)
         turn-opts (promise)
@@ -131,6 +133,31 @@
         (is (= [-100 42 "typing"] (deref typing 1000 ::timeout)))
         (is (= [[-100 42 "export complete"]] @sent))
         (is (= 1 (sqlite/count-messages store session-id))))
+      (finally
+        (sqlite/close-store! store)
+        (io/delete-file path true)))))
+
+(deftest revoked-telegram-handoff-never-falls-back-to-chat
+  (let [path (temp-db-path)
+        store (sqlite/create-store {:path path :evict-on-close? true})
+        session-id (:session-id (sqlite/ensure-channel-session! store {:source :telegram
+                                                                     :external-chat-id "bot:123:77"
+                                                                     :title "Telegram"}))
+        calls (atom 0)
+        system {:store store :config {:channel-adapters {:telegram {:enabled true :bot-token "123:test"
+                                                                   :allowlist {:user-ids []}}}}}
+        service (telegram/create-service system)
+        handoff (restart-handoff/schedule! system {:session-id session-id :message "resume"
+                                                   :telegram-route {:bot-id "123" :user-id "77"
+                                                                    :chat {:id 77}}})]
+    (try
+      (reset! (:running? service) true)
+      (with-redefs [chat/run! (fn [& _] (swap! calls inc) {})]
+        (restart-handoff/dispatch-pending! (assoc system :telegram-service service))
+        (let [result (wait-for-status store (:id handoff) :failed)]
+          (is (= :failed (:status result)))
+          (is (nil? (:message-id result)))
+          (is (zero? @calls))))
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))

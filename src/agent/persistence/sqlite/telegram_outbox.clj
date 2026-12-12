@@ -37,19 +37,27 @@
                         conn
                         ["SELECT item.seq FROM telegram_outbox item
                           WHERE item.bot_id = ? AND item.state = 'queued'
+                          AND (item.retry_at IS NULL OR item.retry_at <= ?)
                           AND NOT EXISTS (
                             SELECT 1 FROM telegram_outbox older
                             WHERE older.bot_id = item.bot_id AND older.chat_id = item.chat_id
                               AND older.thread_id = item.thread_id AND older.seq < item.seq
                               AND older.state IN ('queued', 'sending'))
-                          ORDER BY item.seq LIMIT 1" bot-id]
+                          ORDER BY item.seq LIMIT 1" bot-id (System/currentTimeMillis)]
                         :seq)]
        (db/select-one conn
                       ["UPDATE telegram_outbox SET state = 'sending', updated_at = ?
                         WHERE seq = ? AND state = 'queued'
-                        RETURNING id, chat_id, thread_id, kind, payload_json, attachment"
+                        RETURNING id, chat_id, thread_id, kind, payload_json, attachment, progress_json"
                        (db/now-str) seq-id]
                       identity)))))
+
+(defn retry! [store id {:keys [retry-at progress]}]
+  (db/with-connection
+   store
+   #(db/execute! % ["UPDATE telegram_outbox SET state='queued', updated_at=?, retry_at=?, progress_json=?
+                     WHERE id=? AND state='sending'"
+                    (db/now-str) retry-at (db/json-string progress) id])))
 
 (defn settle! [store id state {:keys [error-type message-ids]}]
   (db/with-connection
@@ -57,7 +65,7 @@
    #(db/execute! %
                  ["UPDATE telegram_outbox
                    SET state = ?, updated_at = ?, error_type = ?, message_ids_json = ?,
-                       payload_json = NULL, attachment = NULL
+                       payload_json = NULL, attachment = NULL, progress_json = NULL, retry_at = NULL
                    WHERE id = ? AND state = 'sending'"
                   (name state) (db/now-str) (some-> error-type name)
                   (when (seq message-ids) (db/json-string message-ids)) id])))
@@ -68,6 +76,6 @@
    #(db/execute! %
                  ["UPDATE telegram_outbox
                    SET state = 'unknown', error_type = 'interrupted', updated_at = ?,
-                       payload_json = NULL, attachment = NULL
+                       payload_json = NULL, attachment = NULL, progress_json = NULL, retry_at = NULL
                    WHERE bot_id = ? AND state = 'sending'"
                   (db/now-str) bot-id])))

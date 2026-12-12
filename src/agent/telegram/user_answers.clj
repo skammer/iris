@@ -50,7 +50,7 @@
 (defn respond! [system config opts chat-id user-id {:keys [show? cancel? wait-id] :as response} ack!]
   (let [store (:store system)
         scope (scope config chat-id user-id)
-        session-key (topics/conversation-key chat-id (:thread-id api/*destination*))
+        session-key (topics/session-key (:bot-id scope) chat-id (:thread-id api/*destination*))
         session-id (:session-id (sqlite/get-channel-session-mapping store :telegram session-key))]
     (cond
       show?

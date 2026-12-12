@@ -5,7 +5,9 @@
    [agent.chat :as chat]
    [agent.logging :as logging]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.handoffs :as handoffs]
    [agent.telegram :as telegram]
+   [agent.telegram.sessions :as sessions]
    [clojure.string :as str]))
 
 (def max-message-chars 20000)
@@ -31,14 +33,22 @@
       :permission-profile (or permission-profile :chat)})))
 
 (defn- failed-result? [result]
-  (or (:error? result) (:cancelled? result)))
+  (or (:error? result) (:cancelled? result)
+      (contains? #{:approval-required :user-answer-required} (:stop-reason result))))
 
 (defn- run-handoff!
   [system {:keys [id session-id message permission-profile telegram-route] :as handoff}]
   (try
-    (let [user-message (sqlite/ensure-restart-handoff-message! (:store system) handoff)
-          run! (or (some->> telegram-route (telegram/handoff-runner system))
-                   (partial chat/run! system))
+    (let [service (:telegram-service system)
+          _ (when (and telegram-route (telegram/enabled? service) (not @(:running? service)))
+              (throw (ex-info "Telegram adapter is stopped" {:type :telegram-unavailable})))
+          run! (if telegram-route
+                 (or (when (sessions/current? (:store system) telegram-route session-id)
+                       (telegram/handoff-runner system telegram-route))
+                     (throw (ex-info "Telegram handoff lost its authorized session"
+                                     {:type :telegram-route-revoked})))
+                 (partial chat/run! system))
+          user-message (sqlite/ensure-restart-handoff-message! (:store system) handoff)
           result (run! {:session-id session-id
                         :request-id (str "handoff-" id)
                         :messages [{:role "user" :content message}]
@@ -49,11 +59,14 @@
       (if (failed-result? result)
         (sqlite/finish-restart-handoff! (:store system) id :failed
                                         (or (some-> (:error result) str)
+                                            (some-> (:stop-reason result) name)
                                             "Automatic turn failed"))
         (sqlite/finish-restart-handoff! (:store system) id :succeeded nil)))
     (catch Throwable error
       (try
-        (sqlite/finish-restart-handoff! (:store system) id :failed (.getMessage error))
+        (if (= :telegram-unavailable (:type (ex-data error)))
+          (handoffs/defer! (:store system) id (.getMessage error))
+          (sqlite/finish-restart-handoff! (:store system) id :failed (.getMessage error)))
         (catch Throwable persistence-error
           (logging/log-error! :agent.restart-handoff/finish-failed
                               persistence-error
