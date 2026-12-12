@@ -280,6 +280,15 @@
                                                   (common/bounded-limit limit 12 100))
                                   row->branch-message)))))))
 
+(defn active-message [store session-id message-id]
+  (common/with-connection
+   store
+   (fn [conn]
+     (common/select-one conn
+                        (timeline-query session-id (entries/current-leaf-id conn session-id)
+                                        "select * from active_messages where id = ?" message-id)
+                        row->branch-message))))
+
 (defn active-tool-detail-messages
   "Read only the call and result visible on the selected ancestry."
   [store session-id message-id call-id]

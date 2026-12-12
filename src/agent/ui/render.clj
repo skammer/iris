@@ -6,6 +6,7 @@
    [clojure.string :as str]
    [hiccup2.core :as h]
    [agent.ui.format :as ui-format]
+   [agent.ui.images :as images]
    [agent.ui.markdown :as ui-markdown])
   (:import
    (java.util ArrayDeque IdentityHashMap)))
@@ -72,12 +73,13 @@
 (defn- media-caption [block fallback]
   (or (:alt block) (:filename block) fallback))
 
-(defn- media-block [block]
+(defn- media-block [message index block]
   (let [type (keyword (:type block))
-        url (source-url (:source block))]
+        image (images/image-url message index block)
+        url (when-not image (source-url (:source block)))]
     (case type
       :image
-      (if-let [src (safe-media-url url "image")]
+      (if-let [src (or image (safe-media-url url "image"))]
         [:figure.message-media
          [:img.message-media__image {:src src
                                      :alt (media-caption block "image")
@@ -109,20 +111,20 @@
 
 (declare user-message-content)
 
-(defn- rich-message-content [role content content-blocks]
+(defn- rich-message-content [{:keys [role content-blocks] :as message} content]
   (let [blocks (seq content-blocks)]
     (if-not blocks
       (if (= "user" role)
         (user-message-content content)
         (message-content content))
       (into [:div.message-rich-content]
-            (keep (fn [block]
+            (keep-indexed (fn [index block]
                     (case (keyword (:type block))
                       :text (if (= "user" role)
                               (user-message-content (:text block))
                               (message-content (:text block)))
                       :thinking nil
-                      (:image :audio :video :file) (media-block block)
+                      (:image :audio :video :file) (media-block message index block)
                       nil))
                   blocks)))))
 
@@ -392,7 +394,7 @@
         [:div.message-role {:class role} role]
         (when (= "assistant" role)
           (thinking-content thinking id))
-        (rich-message-content role content* content-blocks)
+        (rich-message-content msg content*)
         [:div.meta meta-text]]))))
 
 (defn- tool-result-message? [message]

@@ -12,6 +12,7 @@
    [agent.runtime.user-answer :as user-answer]
    [agent.sessions.service :as session-service]
    [agent.ui :as ui]
+   [agent.ui.images :as images]
    [cheshire.core :as json]
    [clojure.core.async :as async]
    [clojure.string :as str]
@@ -216,6 +217,21 @@
     (let [html (ui/session-messages-fragment system session-id (select-keys query [:before :after]))]
       (set-history-session! system (:client_id query) (when (or (:before query) (:after query)) session-id))
       (responses/html-response 200 html))))
+
+(defn chat-image [system request]
+  (let [{:keys [session_id message_id block v]} (-> request :parameters :query)
+        message (session-service/active-message system session_id message_id)
+        {:keys [mime data version]} (images/embedded-image (get (:content-blocks message) block))
+        image (when (and version (= version v))
+                (try (.decode (Base64/getDecoder) ^String data)
+                     (catch IllegalArgumentException _ nil)))]
+    (if image
+      (responses/bytes-response 200 mime image
+                                {"Cache-Control" "private, max-age=3600, immutable"
+                                 "Vary" "Authorization, X-API-Key"
+                                 "X-Content-Type-Options" "nosniff"
+                                 "Content-Security-Policy" "default-src 'none'; sandbox"})
+      (responses/not-found-response))))
 
 (defn chat-tool-detail [system request]
   (let [{:keys [session_id message_id tool_call_id]} (-> request :parameters :query)]

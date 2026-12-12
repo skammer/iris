@@ -103,6 +103,9 @@
 (defn active-tool-detail-messages [system session-id message-id call-id]
   (session-store/active-tool-detail-messages (:store system) session-id message-id call-id))
 
+(defn active-message [system session-id message-id]
+  (session-store/active-message (:store system) session-id message-id))
+
 (defn- notify-session-mutation! [system session-id event-type payload]
   (when (:event-sink system)
     (try
