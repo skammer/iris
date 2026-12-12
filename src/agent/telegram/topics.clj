@@ -38,6 +38,10 @@
   ([chat] (conversation-key (:id chat) (:thread-id chat)))
   ([chat-id thread-id] (if thread-id (str chat-id ":" thread-id) chat-id)))
 
+(defn session-key [bot-id chat-id thread-id]
+  (let [key (conversation-key chat-id thread-id)]
+    (if (or (nil? bot-id) (= "default" bot-id)) key (str "bot:" bot-id ":" key))))
+
 (defn context [chat]
   (cond-> {:telegram-chat-id (:id chat)}
     (:thread-id chat) (assoc :telegram-thread-id (:thread-id chat))

@@ -132,12 +132,21 @@ session and its immediate predecessor after automatic rotation. Add
 `:message-read-all` to the chat profile only for trusted cross-session access.
 Local document uploads require `:filesystem-read` and an allowed document root.
 
+Telegram session keys include the bot ID, chat and topic. SQLite migration 29
+keeps conversations whose recorded Telegram requests identify a single bot.
+For older or mixed mappings, first verify ownership. Setting
+`:channel-adapters :telegram :legacy-bot-id` to the numeric bot ID explicitly
+assigns all remaining legacy mappings to that bot on startup. Remove this
+setting after migration. Without it, ambiguous conversations stay archived.
+
 Telegram file tools return a delivery ID and the current delivery state after
 committing the send to SQLite. The sender preserves order within each chat or
 topic and can send to other destinations while an upload is in flight.
 `telegram_delivery_status` looks up a delivery in the current topic. A timed-out
 or interrupted send is recorded as `unknown` when receipt by Telegram could not
-be confirmed. Queued sends survive a restart.
+be confirmed. Queued sends survive a restart. Before delivery, Iris rechecks
+the original sender, chat and active session. A rate limit defers the remaining
+parts of that delivery until Telegram's retry deadline.
 
 Automatic Telegram session rotation is recorded as a system message in Web UI.
 The next Telegram session receives up to 12 recent text messages from the

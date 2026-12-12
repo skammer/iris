@@ -155,8 +155,11 @@
 (defn- lifecycle-chats [system config]
   (when-let [store (:store system)]
     (->> (sqlite/list-channel-session-mappings store :telegram)
+         (filter (fn [{:keys [external-chat-id]}]
+                   (= (tg-api/bot-id (:bot-token config))
+                      (or (second (re-find #"^bot:(\d+):" external-chat-id)) "default"))))
          (map (fn [{:keys [metadata external-chat-id]}]
-                (or (:chat metadata) {:id (parse-chat-id external-chat-id)})))
+                (or (:chat metadata) {:id (parse-chat-id (str/replace external-chat-id #"^bot:\d+:" ""))})))
          ;; A historical mapping is not permission. Only private chats share
          ;; their ID with a user. Groups need an explicit chat grant.
          (filter (fn [{:keys [id type]}]
@@ -360,10 +363,11 @@
            first)
       (chat-history/latest-user-prompt messages)))
 
-(defn- queued-turn-options [system config chat request-id]
+(defn- queued-turn-options [system config chat request-id session-id user-id]
   (let [store (:store system)
         token (:bot-token config)
-        route (tg-api/destination store (:id chat) (:thread-id chat) (:is_forum chat))
+        route (assoc (tg-api/destination store (:id chat) (:thread-id chat) (:is_forum chat))
+                     :session-id session-id :user-id user-id)
         segments (atom 0)
         summaries (atom 0)
         queue! (fn [kind key payload]
@@ -397,7 +401,8 @@
                     :clear-reply-keyboard? true
                     :reply-keyboard-active? reply-keyboard-active?)
         opts (if (:durable-delivery? opts)
-               (merge opts (queued-turn-options system config chat request-id))
+               (merge opts (queued-turn-options system config chat request-id session-id
+                                                (get-in opts [:user-answer-channel :user-id])))
                opts)
         send! (if-let [queue! (:enqueue-reply-fn opts)]
                 (fn [_ text] (queue! true {:text text :rich? (tg-rich/enabled? config)}))
@@ -604,6 +609,9 @@
               reset-policy (cond-> (:session-reset config)
                              (or replay-session (stop-command? text) (get @(:active-tasks opts) key))
                              (assoc :mode :none))
+              _ (when (and replay-session
+                           (not (tg-sessions/current? (:store system) {:bot-id (:bot-id chat) :chat chat} replay-session)))
+                  (throw (ex-info "Telegram session changed" {:type :telegram-session-stale})))
               mapping (if replay-session
                         {:session-id replay-session}
                         (tg-sessions/ensure-session! (:store system) chat reset-policy))]
@@ -673,8 +681,9 @@
   [system config opts update]
   (let [store (:store system)
         message (or (:message update) (get-in update [:callback_query :message]))
-        chat (if (:message update) (topics/chat message) (routed-chat store config message))
-        bot-id (tg-api/bot-id (:bot-token config))]
+        bot-id (tg-api/bot-id (:bot-token config))
+        chat (some-> (if (:message update) (topics/chat message) (routed-chat store config message))
+                     (assoc :bot-id bot-id))]
     (when (and (:message update) (allowed? config update))
       (doseq [entry (or (:album-messages opts) [message])]
         (topics/remember! store bot-id (:id chat) (:message_id entry) (:thread-id chat)))
@@ -823,6 +832,13 @@
           (logging/log-error! :telegram/maintenance-failed e {})))
       (Thread/sleep (* 24 60 60 1000)))))
 
+(defn- delivery-allowed? [store config chat-id thread-id {:keys [user-id session-id]}]
+  (and (allowed-ids? config (or user-id (when (pos-int? chat-id) chat-id)) chat-id)
+       (or (nil? session-id)
+           (tg-sessions/current? store {:bot-id (tg-api/bot-id (:bot-token config))
+                                        :chat {:id chat-id :thread-id (when (pos? thread-id) thread-id)}}
+                                 session-id))))
+
 (defn start!
   [service]
   (when (enabled? service)
@@ -835,7 +851,9 @@
         (when-not @running?
           (if-let [release! (tg-transport/acquire-poller! bot-id)]
             (try
-              (let [offset (sqlite/get-channel-offset store source)
+              (let [_ (when (= bot-id (some-> config :legacy-bot-id str))
+                        (tg-sessions/adopt-legacy! store bot-id))
+                    offset (sqlite/get-channel-offset store source)
                     report! (partial poll-error! system)
                     fetch! (or (:get-updates-fn opts) #(tg-api/get-updates! (:bot-token config) %))
                     ;; Each start owns its own gate, so a slow request from a stopped poller
@@ -862,7 +880,8 @@
                 (reset! dispatcher {:gate gate
                                     :worker (future (tg-transport/dispatch! transport))
                                     :outbound (when (:durable-delivery? opts)
-                                                (tg-outbound/start! store (:bot-token config) (:event-sink system)))
+                                                (tg-outbound/start! store (:bot-token config) (:event-sink system)
+                                                                    (partial delivery-allowed? store config)))
                                     :maintenance (future (maintenance! store system gate))
                                     :menu-sync (when menu-request!
                                                  (future

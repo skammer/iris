@@ -10,7 +10,7 @@
    (java.nio.charset StandardCharsets)
    (java.security MessageDigest)))
 
-(def latest-schema-version 28)
+(def latest-schema-version 29)
 
 (def ^:private metadata-table "schema_migration_meta")
 
@@ -154,6 +154,11 @@
     :id "028-event-type"
     :name "event-type"
     :up-resource "agent/persistence/sqlite/migrations/028-event-type.up.sql"
+    :irreversible? true}
+   {:version 29
+    :id "029-telegram-work"
+    :name "telegram-work"
+    :up-resource "agent/persistence/sqlite/migrations/029-telegram-work.up.sql"
     :irreversible? true}])
 
 (defn descriptor-by-version [version]

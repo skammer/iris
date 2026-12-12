@@ -253,3 +253,31 @@
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))
+
+(deftest assigning-legacy-conversations-does-not-overwrite-a-current-bot
+  (let [path (temp-db-path)
+        store (sqlite/create-store {:path path})]
+    (try
+      (let [legacy (telegram-sessions/ensure-session! store {:id 72})
+            route {:bot-id "55" :chat {:id 72}}]
+        (is (not (telegram-sessions/current? store route (:session-id legacy))))
+        (telegram-sessions/adopt-legacy! store "55")
+        (is (telegram-sessions/current? store route (:session-id legacy)))
+        (telegram-sessions/adopt-legacy! store "66")
+        (is (not (telegram-sessions/current? store (assoc route :bot-id "66") (:session-id legacy)))))
+      (finally
+        (sqlite/close-store! store)
+        (io/delete-file path true)))))
+
+(deftest bot-identity-is-part-of-the-session
+  (let [path (temp-db-path)
+        store (sqlite/create-store {:path path :evict-on-close? true})
+        session #(-> (telegram-sessions/ensure-session! store {:id 55 :thread-id 11 :bot-id %}) :session-id)]
+    (try
+      (let [first-id (session "101")]
+        (is (not= first-id (session "202")))
+        (is (= first-id (session "101")))
+        (is (telegram-sessions/current? store {:bot-id "101" :chat {:id 55 :thread-id 11}} first-id)))
+      (finally
+        (sqlite/close-store! store)
+        (io/delete-file path true)))))

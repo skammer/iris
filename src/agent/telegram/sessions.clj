@@ -2,6 +2,7 @@
   "Telegram chat to Iris session mapping."
   (:require
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.common :as db]
    [agent.persistence.sqlite.sessions.messages :as messages]
    [agent.runtime.tokens :as tokens]
    [agent.telegram.topics :as topics]
@@ -99,6 +100,18 @@
                        (when trimmed? "[Earlier text omitted]\n")
                        recent-text))})))
 
+(defn adopt-legacy! [store bot-id]
+  (when (re-matches #"\d+" bot-id)
+    (db/with-connection
+     store
+     #(db/execute! % ["UPDATE OR IGNORE channel_session_mappings
+                       SET external_chat_id='bot:' || ? || ':' || external_chat_id
+                       WHERE source='telegram' AND external_chat_id NOT LIKE 'bot:%'" bot-id]))))
+
+(defn current? [store {:keys [bot-id chat]} session-id]
+  (let [key (topics/session-key bot-id (:id chat) (:thread-id chat))]
+    (= session-id (:session-id (sqlite/get-channel-session-mapping store :telegram key)))))
+
 (defn ensure-session!
   ([store chat]
    (ensure-session! store chat nil (Instant/now)))
@@ -110,7 +123,7 @@
      (sqlite/ensure-channel-session!
       store
       {:source :telegram
-       :external-chat-id (topics/conversation-key chat)
+       :external-chat-id (topics/session-key (:bot-id chat) (:id chat) (:thread-id chat))
        :title (session-title chat)
        :metadata metadata
        :now (str now)
@@ -122,7 +135,7 @@
   (sqlite/reset-channel-session!
    store
     {:source :telegram
-     :external-chat-id (topics/conversation-key chat)
+     :external-chat-id (topics/session-key (:bot-id chat) (:id chat) (:thread-id chat))
      :title (session-title chat)
      :metadata {:chat chat
                 :session-reset-tracked? true}}))
