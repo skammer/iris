@@ -189,6 +189,13 @@
 
 (declare send-message!)
 
+(defn- rich-fallback? [error]
+  (let [{:keys [type status]} (ex-data error)]
+    (not (or (instance? InterruptedException error)
+             (= :telegram-transport-error type)
+             (= 429 status)
+             (and status (<= 500 status))))))
+
 (defn deliver-rich-chunks!
   "Fall back from the first failed chunk. The fallback receives the failure,
    the number already sent, and the remaining chunks."
@@ -200,12 +207,9 @@
                       (catch InterruptedException e (throw e))
                       (catch Exception e {:error e}))]
         (if-let [error (:error outcome)]
-          (let [{:keys [type status]} (ex-data error)]
-            (if (or (= :telegram-transport-error type)
-                    (= 429 status)
-                    (and status (<= 500 status)))
-              (throw error)
-              (into sent (fallback! error idx (subvec chunks idx)))))
+          (if (rich-fallback? error)
+            (into sent (fallback! error idx (subvec chunks idx)))
+            (throw error))
           (recur (inc idx) (conj sent (:result outcome)))))
       sent)))
 
@@ -228,12 +232,15 @@
                       (try
                         (select-keys (request! token method body) [:message_id])
                         (catch Exception e
-                          (if (and (= method "sendRichMessage") (= 400 (:status (ex-data e))))
-                            {:unsupported true}
+                          ;; Replaying the same fallback keeps prior part IDs
+                          ;; aligned with the actual calls to sendMessage.
+                          (if (and (= method "sendRichMessage") (rich-fallback? e))
+                            {:unsupported true :status (:status (ex-data e))}
                             (throw e)))))]
       (vswap! completed conj outcome)
       (if (:unsupported outcome)
-        (throw (ex-info "Telegram rejected rich formatting" {:type :telegram-api-error :status 400}))
+        (throw (ex-info "Telegram rejected rich formatting"
+                        {:type :telegram-api-error :status (or (:status outcome) 400)}))
         outcome))
     (request! token method body)))
 
