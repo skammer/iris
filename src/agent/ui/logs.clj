@@ -142,6 +142,7 @@
         failures (count (filter failed-record? (concat events trace-events)))]
      (ui-render/render
       [:section#logs-panel.panel.logs-page
+      (ui-render/refresh-on-return (str "/ui/logs?limit=" limit))
       [:header.logs-page__header
        [:h1 "Logs"]
        [:div.panel-head__form

@@ -147,6 +147,7 @@
          counts (frequencies (map tool-approvals/effective-status approvals*))]
      (ui-render/render
       [:section#tool-approvals-panel.panel.approvals-page
+      (ui-render/refresh-on-return (str "/ui/tool-approvals?limit=" limit))
       [:header.approvals-page__header
        [:div
         [:h1 "Tool Approvals"]

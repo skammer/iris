@@ -48,7 +48,8 @@
                                            [(:status reload-status) (:mode reload-status)]))]
     (ui-render/render
      [:section#dashboard-summary.panel.overview-dashboard
-      {"data-on-interval__duration.10s" "@get('/ui/dashboard')"}
+      (assoc (ui-render/refresh-on-return "/ui/dashboard")
+             "data-on-interval__duration.10s" "@get('/ui/dashboard')")
       [:div.overview-intro
        [:div.overview-title-block
         [:h1 "Overview"]
@@ -128,7 +129,8 @@
                               recent-events-pool)]
     (ui-render/render
      [:section#operator-board.panel.overview-operations
-      {"data-on-interval__duration.10s" "@get('/ui/operator-board')"}
+      (assoc (ui-render/refresh-on-return "/ui/operator-board")
+             "data-on-interval__duration.10s" "@get('/ui/operator-board')")
       [:div.panel-head
        [:div
         [:h2 "Operator Board"]]

@@ -157,6 +157,7 @@
         latest (first invocations)]
      (ui-render/render
       [:section#magi-panel.panel.magi-panel
+      (ui-render/refresh-on-return (str "/ui/magi?limit=" limit))
       [:div.magi-console
        [:div.panel-head.magi-console__header
         [:h2 "MAGI"]

@@ -474,6 +474,11 @@
          runs (when (= :runs tab*) (cron/list-runs service nil limit))]
      (render/render
       [:section#cron-workspace.cron-workspace.scroll-fade
+      (if (= :new tab*)
+        {}
+        (render/refresh-on-return
+         (str "/ui/cron?tab=" (name tab*) "&limit=" limit "&view=" (name view*)
+              (when date (str "&date=" (render/url-encode date))))))
       [:nav.cron-tabs {:role "tablist" :aria-label "Cron sections"}
        (for [[tab label] tabs] (tab-link tab label tab* limit))]
       (case tab*

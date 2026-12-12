@@ -1,3 +1,5 @@
+import { activateTab } from "./workspaces.js";
+
 const createUiClientId = () => {
   if (typeof globalThis.crypto?.randomUUID === "function") {
     return globalThis.crypto.randomUUID();
@@ -123,7 +125,11 @@ document.addEventListener("click", (event) => {
   if (!route?.dataset.route) return;
   window.irisRouteController.abort();
   window.irisRouteController = new AbortController();
-  // Only the server's router-state fragment commits the URL.
+  if (activateTab(route)) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    return;
+  }
   if (route.matches(".session-link[aria-current=page]")) closeSessions();
 }, true);
 
