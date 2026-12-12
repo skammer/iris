@@ -13,6 +13,24 @@ where (:entity_type is null or entity_type = :entity_type)
 order by id desc
 limit :limit
 
+-- :name recent-events-by-type :? :*
+select id, event_type, entity_type, entity_id, request_id, payload, created_at
+from agent_events
+where event_type = :event_type
+order by id desc
+limit :limit
+
+-- :name recent-magi-tools :? :*
+select * from (
+  select id, event_type, entity_type, entity_id, request_id, payload, created_at
+  from agent_events
+  where event_type = 'tool-execution-end'
+  order by id desc
+  limit :limit
+)
+where json_extract(payload, '$."tool-name"') = 'magi'
+order by id desc
+
 -- :name get-event :? :1
 select id, event_type, entity_type, entity_id, request_id, payload, created_at
 from agent_events

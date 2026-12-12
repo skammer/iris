@@ -10,7 +10,7 @@
    (java.nio.charset StandardCharsets)
    (java.security MessageDigest)))
 
-(def latest-schema-version 27)
+(def latest-schema-version 28)
 
 (def ^:private metadata-table "schema_migration_meta")
 
@@ -149,6 +149,11 @@
     :id "027-telegram-outbox"
     :name "telegram-outbox"
     :up-resource "agent/persistence/sqlite/migrations/027-telegram-outbox.up.sql"
+    :irreversible? true}
+   {:version 28
+    :id "028-event-type"
+    :name "event-type"
+    :up-resource "agent/persistence/sqlite/migrations/028-event-type.up.sql"
     :irreversible? true}])
 
 (defn descriptor-by-version [version]
