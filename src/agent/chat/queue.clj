@@ -204,7 +204,11 @@
     (try
       (cond
         control-command?
-        (service/settle-item! item {:result (loop-control/loop-command! system session-id prompt run! cancel-session!)})
+        (let [scope (select-keys opts [:submission-scope :user-answer-channel :telegram-handoff-route
+                                       :context :permission-profile :tool-bundle :allowed-tools :allowed-actions
+                                       :skip-memory? :chat-profile])
+              run-loop! (or (:loop-run! opts) (fn [system turn] (run! system (merge scope turn))))]
+          (service/settle-item! item {:result (loop-control/loop-command! system session-id prompt run-loop! cancel-session!)}))
 
         loop-active?
         (service/settle-item! item {:result (loop-control/block-while-loop-active! system session-id prompt)})
@@ -260,6 +264,8 @@
                 control-command? (and (not (:loop-turn? opts)) (not (:skip-loop-command? opts))
                                       (loop-support/control-command prompt))
                 loop-active? (and (not (:loop-turn? opts)) (loop-support/active? (:loop-state service) session-id))]
+            (when (get-in @(:session-runtimes service) [session-id :active :approval?])
+              (throw (ex-info "An approved tool is running" {:type :session-busy :session-id session-id})))
             (when (:steer? opts)
               (when (or control-command? loop-active?)
                 (throw (ex-info "Steering is unavailable for loop commands" {:type :validation-failed})))

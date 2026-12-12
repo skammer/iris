@@ -12,7 +12,7 @@
                   phase owner_pid owner_started_at output_ref error_type claimed_at settled_at]} row]
       {:approval-id approval_id :session-id session_id :request-id request_id :step step :tool-call-id call_id
        :effect-hash effect_hash :raw-input (db/parse-json-string raw_input_json) :scope (db/parse-json-string scope_json)
-       :leaf-entry-id leaf_entry_id :phase (keyword phase) :owner-pid owner_pid :owner-started-at owner_started_at
+       :card-message-id (:card_message_id row) :leaf-entry-id leaf_entry_id :phase (keyword phase) :owner-pid owner_pid :owner-started-at owner_started_at
        :output-ref output_ref :error-type (some-> error_type keyword) :claimed-at claimed_at :settled-at settled_at})))
 
 (defn- read-wait [conn approval-id]
@@ -77,6 +77,56 @@
                              WHERE session_id=? AND request_id=? AND phase='waiting' AND leaf_entry_id IS NULL"
                             leaf session-id request-id]))))))
 
+(defn remember-card! [store approval-id message-id]
+  (when (pos-int? message-id)
+    (db/with-connection
+     store
+     #(db/execute! % ["UPDATE approval_waits SET card_message_id=? WHERE approval_id=? AND phase='waiting'"
+                      message-id approval-id]))))
+
+(defn reset-cards [store session-id]
+  (db/with-connection
+   store
+   #(db/select-many % ["SELECT approval_id, card_message_id FROM approval_waits
+                         WHERE session_id=? AND error_type='session-reset' AND card_message_id IS NOT NULL"
+                        session-id] identity)))
+
+(defn require-current! [conn {:keys [session-id scope]}]
+  (when-let [key (:telegram-session-key scope)]
+    (when-not (db/select-value conn ["SELECT 1 FROM channel_session_mappings
+                                     WHERE source='telegram' AND external_chat_id=? AND session_id=?"
+                                    (str key) session-id])
+      (throw (ex-info "Telegram session changed" {:type :approval-forbidden})))))
+
+(defn close! [store id reason]
+  (db/with-connection
+   store
+   #(db/execute! % ["UPDATE approval_waits SET phase='failed', error_type=?, settled_at=?
+                     WHERE approval_id=? AND phase='waiting'"
+                    (name reason) (db/now-str) id])))
+
+(defn step-ready? [store {:keys [session-id request-id step]}]
+  (db/with-transaction
+   store
+   (fn [conn]
+     (db/execute! conn ["UPDATE approval_waits SET phase='failed', error_type='approval-expired', settled_at=?
+                        WHERE session_id=? AND request_id=? AND step=? AND phase='waiting' AND approval_id IN
+                          (SELECT id FROM tool_approvals WHERE expires_at IS NOT NULL AND julianday(expires_at)<=julianday('now'))"
+                        (db/now-str) session-id request-id step])
+     (let [rows (db/select-many conn ["SELECT phase, error_type, result_json IS NOT NULL AS executed FROM approval_waits
+                                       WHERE session_id=? AND request_id=? AND step=?"
+                                      session-id request-id step] identity)]
+       (and (seq rows)
+            (every? #(contains? #{"succeeded" "failed"} (:phase %)) rows)
+            (not-any? #(contains? #{"session-reset" "chat-cancelled"} (:error_type %)) rows)
+            (some #(pos? (:executed %)) rows))))))
+
+(defn admit-continuation! [conn {:keys [approval-id]}]
+  (let [{:keys [session-id leaf-entry-id] :as wait} (read-wait conn approval-id)]
+    (require-current! conn wait)
+    (when-not (and leaf-entry-id (= leaf-entry-id (entries/current-leaf-id conn session-id)))
+      (throw (ex-info "The approval checkpoint changed" {:type :claim-conflict})))))
+
 (defn claim! [store approval-id effect-hash validate-approval!]
   (db/with-transaction
    store
@@ -96,6 +146,7 @@
        (when (contains? #{"cancelled" "failed" "interrupted" "unknown"} request-phase)
          (throw (ex-info "The original request did not settle as an approval wait"
                          {:type :claim-conflict :approval-id approval-id :request-phase request-phase})))
+       (require-current! conn wait)
        (validate-approval! (approvals/get-tool-approval* conn approval-id))
        (let [owner (requests/new-owner)
              claimed (db/execute! conn ["UPDATE approval_waits
@@ -109,13 +160,14 @@
                            {:type :claim-conflict :approval-id approval-id})))
          (:owner_id owner))))))
 
-(defn settle! [store approval-id token {:keys [phase output-ref error-type]}]
+(defn settle! [store approval-id token {:keys [phase output-ref error-type result]}]
   (db/with-connection
    store
    (fn [conn]
-     (let [updated (db/execute! conn ["UPDATE approval_waits SET phase=?, settled_at=?, output_ref=?, error_type=?
+     (let [updated (db/execute! conn ["UPDATE approval_waits SET phase=?, settled_at=?, output_ref=?, error_type=?, result_json=?
                                        WHERE approval_id=? AND claim_token=? AND phase='claimed'"
-                                      (name phase) (db/now-str) output-ref (some-> error-type name) approval-id token])]
+                                      (name phase) (db/now-str) output-ref (some-> error-type name)
+                                      (when result (db/json-string result)) approval-id token])]
        (when-not (pos? updated)
          (throw (ex-info "The approval effect has lost settlement ownership"
                          {:type :chat-persistence-failed :operation :settle-approval :approval-id approval-id})))))))

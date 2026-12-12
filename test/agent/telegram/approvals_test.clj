@@ -4,6 +4,9 @@
    [agent.chat :as chat]
    [agent.cron.service :as cron]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.approval-waits :as waits]
+   [agent.runtime.approval-wait :as approval-wait]
+   [agent.telegram.sessions :as sessions]
    [agent.system.events :as system-events]
    [agent.telegram :as telegram]
    [agent.telegram.approvals :as telegram-approvals]
@@ -37,11 +40,30 @@
     (is (str/includes? pending "style=\"danger\""))
     (is (str/includes? completed "type=\"disabled\" style=\"success\""))))
 
+(def permissions #{:shell-exec :cron-read :cron-manage})
+
+(defn- park-telegram! [store {:keys [input tool-name reason]}]
+  (let [chat {:id 100}
+        session-id (:session-id (sessions/ensure-session! store chat))
+        registry (tool-service/create-tool-registry {:cfg {} :cron-service ::cron :store store})
+        approval (approval-wait/park!
+                  {:store store :tool-registry registry}
+                  {:session-id session-id :request-id "request" :tool-call-id "call" :step 0
+                   :tool-name tool-name :input input :reason reason
+                   :scope {:permission-profile :chat :permissions permissions :telegram-chat-id 100
+                           :telegram-handoff-route {:bot-id "default" :user-id "7" :chat chat}}})]
+    (sqlite/append-message! store session-id "user" "Original question")
+    (sqlite/append-message! store session-id "assistant" "Approval requested"
+                            {:metadata {:request-id "request" :request-terminal :approval-required}})
+    (approval-wait/checkpoint! store session-id "request")
+    (waits/remember-card! store (:id approval) 55)
+    approval))
+
 (deftest telegram-rich-approval-callback-disables-native-buttons
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path :evict-on-close? true})
         edits (atom [])
-        approval (tool-approvals/create-request!
+        approval (park-telegram!
                   store
                   {:tool-name :bash
                    :input {:command "pwd"}
@@ -88,7 +110,7 @@
         continuation-messages (atom [])
         continuation-context (atom nil)
         continuation-session-id (atom nil)
-        approval (tool-approvals/create-request!
+        approval (park-telegram!
                   store
                   {:tool-name :bash
                    :input {:command "printf ok"}
@@ -96,7 +118,7 @@
                    :reason "test"})
         system {:store store
                 :tool-registry registry
-                :config {:tools {:yolo? false}}
+                :config {:tools {:yolo? false :permissions {:chat permissions}}}
                 :event-bus (system-events/create-event-bus)
                 :event-sink (fn [_] nil)}
         config {:bot-token "token"
@@ -128,9 +150,9 @@
       (is (= [{:chat-id 100 :text "bash status: ok"}
               {:chat-id 100 :text "agent continued"}]
              @sent))
-      (is (str/includes? (:content (last @continuation-messages)) "stdout:\nok"))
-      (is (= "telegram-session" @continuation-session-id))
-      (is (= {:telegram-chat-id 100} @continuation-context))
+      (is (not-any? #(str/includes? (str (:content %)) "Approved tool result") @continuation-messages))
+      (is (= (:requested-by approval) @continuation-session-id))
+      (is (= {:telegram-chat-id 100 :permissions permissions} @continuation-context))
       (is (not (some #(str/includes? (:text %) "Tool executed") @sent)))
       (finally
         (sqlite/close-store! store)
@@ -150,7 +172,7 @@
         html-sent (atom [])
         answers (atom [])
         edits (atom [])
-        first-approval (tool-approvals/create-request!
+        first-approval (park-telegram!
                         store
                         {:tool-name :bash
                          :input {:command "printf ok"}
@@ -164,7 +186,7 @@
                           :reason "nested"})
         system {:store store
                 :tool-registry registry
-                :config {:tools {:yolo? false}}
+                :config {:tools {:yolo? false :permissions {:chat permissions}}}
                 :event-bus (system-events/create-event-bus)
                 :event-sink (fn [_] nil)}
         config {:bot-token "token"
@@ -219,10 +241,10 @@
         sent (atom [])
         registry (tool-service/create-tool-registry
                   {:cfg {} :cron-service ::cron :store store})
-        approval (tool-approvals/create-request!
+        approval (park-telegram!
                   store {:tool-name :cronjob :input {:action :run :id "daily"}
                          :requested-by "telegram-session"})
-        system {:store store :tool-registry registry}
+        system {:store store :tool-registry registry :config {:tools {:permissions {:chat permissions}}}}
         config {:bot-token "token" :allowlist {:allow-all? true}}
         opts {:send-message-fn (fn [_ text] (swap! sent conj text))
               :answer-callback-query-fn (fn [& _] nil)
@@ -248,7 +270,7 @@
         sent (atom [])
         answers (atom [])
         edits (atom [])
-        approval (tool-approvals/create-request!
+        approval (park-telegram!
                   store
                   {:tool-name :bash
                    :input {:command "printf ok"}

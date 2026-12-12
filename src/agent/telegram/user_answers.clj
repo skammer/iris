@@ -41,13 +41,16 @@
         buttons (mapv (fn [index choice] {:text choice :callback_data (str "uq:" id ":" index)}) (range) choices)
         rows (conj (mapv vec (partition-all 2 buttons))
                    [{:text "Cancel" :callback_data (str "uq:" id ":cancel")}])]
-    (send! config opts chat-id text {:inline_keyboard rows})))
+    (if-let [enqueue! (:enqueue-interaction! opts)]
+      (enqueue! :question id {:question-id id :text text :markup {:inline_keyboard rows}})
+      (send! config opts chat-id text {:inline_keyboard rows}))))
 
 (defn deliver-question! [system config opts chat-id wait]
-  (when (and wait (waits/claim-delivery! (:store system) (:id wait) false))
+  (when (and wait (or (:enqueue-interaction! opts)
+                      (waits/claim-delivery! (:store system) (:id wait) false)))
     (send-question! config opts chat-id wait)))
 
-(defn respond! [system config opts chat-id user-id {:keys [show? cancel? wait-id] :as response} ack!]
+(defn respond! [finish! system config opts chat-id user-id {:keys [show? cancel? wait-id] :as response} ack!]
   (let [store (:store system)
         scope (scope config chat-id user-id)
         session-key (topics/session-key (:bot-id scope) chat-id (:thread-id api/*destination*))
@@ -73,12 +76,10 @@
             request (chat/submit-turn! system
                                        (-> options
                                            (update :context merge (:message-context opts))
-                                           (assoc :telegram-handoff-route route)))]
+                                           (assoc :telegram-handoff-route route :cancellation-token (:stopped? opts))))]
         (ack! "Answer received.")
         (let [{:keys [result error]} @request]
           (when error (throw error))
-          (when (waits/claim-delivery! store wait-id true)
-            (if-let [next-wait (:user-answer-wait result)]
-              (deliver-question! system config opts chat-id next-wait)
-              (let [send-final! (or (:send-message-fn opts) #(api/send-message! (:bot-token config) %1 %2))]
-                (send-final! chat-id (if (str/blank? (:content result)) "(no response)" (:content result)))))))))))
+          (when (and (not @(:stopped? opts))
+                     (or (:durable-delivery? opts) (waits/claim-delivery! store wait-id true)))
+            (finish! session-id (:request-id options) scope result)))))))

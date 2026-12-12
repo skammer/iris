@@ -2,6 +2,7 @@
   "Telegram Bot API client and send helpers."
   (:require
    [agent.logging :as logging]
+   [agent.telegram.access :as access]
    [agent.telegram.format :as fmt]
    [agent.telegram.rich :as rich]
    [agent.telegram.topics :as topics]
@@ -27,8 +28,7 @@
 (defn- api-url [token method]
   (str telegram-api "/bot" token "/" method))
 
-(defn bot-id [token]
-  (or (second (re-find #"^(\d+):" (or token ""))) "default"))
+(def bot-id access/bot-id)
 
 (def ^:dynamic *destination* nil)
 (def ^:dynamic *request-timeouts* nil)

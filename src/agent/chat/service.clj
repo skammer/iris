@@ -196,7 +196,7 @@
                                                :workers workers}))]
       (doseq [{:keys [cancelled? future] :as item} active]
         (when cancelled? (reset! cancelled? true))
-        (when-not future (deliver-stopped! item)))
+        (when-not (or future (:approval? item)) (deliver-stopped! item)))
       (doseq [item queued]
         (deliver-stopped! item))
       (doseq [worker workers]
@@ -277,6 +277,26 @@
                                                            reason)})
       (catch Exception e
         (logging/log-error! :agent.chat/session-notification-failed e {:session-id session-id})))))
+
+(defn with-approved-tool!
+  "Reserve the session while a parked call runs outside the turn executor."
+  [system session-id approval-id token f]
+  (if-let [service (:chat-service system)]
+    (let [active {:request-id (str "approved-tool:" approval-id) :approval? true
+                  :started-at (str (java.time.Instant/now)) :cancelled? token}]
+      (with-session-mutation!
+        system session-id
+        #(swap! (:session-runtimes service) assoc session-id {:active active}))
+      (try
+        (emit-session-state! system session-id :start)
+        (f)
+        (finally
+          (locking (:manager-lock service)
+            (when (= active (get-in @(:session-runtimes service) [session-id :active]))
+              (swap! (:session-runtimes service) dissoc session-id))
+            (.notifyAll (:manager-lock service)))
+          (emit-session-state! system session-id :complete))))
+    (f)))
 
 (defn- cancel-items!
   [system session-id request-id cancel-queued!]

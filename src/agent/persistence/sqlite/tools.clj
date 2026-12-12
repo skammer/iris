@@ -92,7 +92,7 @@
                       {:type :invalid-tool-approval
                        :field :status
                        :value status})))
-    (common/with-connection
+    (common/with-transaction
       store
       (fn [conn]
         (let [updated (common/execute! conn
@@ -104,7 +104,10 @@
           (when (zero? updated)
             (throw (ex-info "Approval request is not pending or does not exist"
                             {:type :approval-decision-conflict
-                             :approval-id approval-id})))))))
+                             :approval-id approval-id})))
+          (when (= "denied" status*)
+            (common/execute! conn ["UPDATE approval_waits SET phase='failed', error_type='approval-denied', settled_at=?
+                                    WHERE approval_id=? AND phase='waiting'" decided-at approval-id]))))))
   (get-tool-approval store approval-id))
 
 (defn count-tool-approvals [store]

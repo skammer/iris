@@ -4,7 +4,11 @@
    [agent.chat.service :as chat-service]
    [agent.persistence.sqlite.approval-waits :as waits]
    [agent.persistence.sqlite.effects :as effects]
+   [agent.runtime.cancel :as cancel]
+   [agent.runtime.messages :as messages]
    [agent.security :as security]
+   [agent.telegram.access :as access]
+   [agent.telegram.topics :as topics]
    [agent.tools.approvals :as approvals]
    [agent.tools.common.tool-results :as tool-results]
    [agent.tools.core :as tools]
@@ -40,12 +44,15 @@
         scope* (cond-> (assoc (select-keys scope [:allowed-tools :allowed-actions :workspace-root :working-dir :delegated?
                                                  :tool-scopes :scopes :request-attempt-id :telegram-chat-id
                                                  :telegram-message-id :telegram-reply-message-id :telegram-thread-id
-                                                 :telegram-topic-scoped? :tool-bundle])
+                                                 :telegram-topic-scoped? :telegram-handoff-route :telegram-previous-session-id :tool-bundle])
                               :permission-profile profile :user user
                               :permissions (set (or (:permissions scope) (profile-permissions system profile)))
                               :policy-revision (security/sha256-hex
                                                 (security/canonical-json
                                                  (select-keys (get-in system [:config :tools]) [:permissions :profiles :policy]))))
+                 (:telegram-handoff-route scope)
+                 (assoc :telegram-session-key (topics/session-key (get-in scope [:telegram-handoff-route :bot-id])
+                                                                  (:telegram-chat-id scope) (:telegram-thread-id scope)))
                  expected-contract (assoc :mcp-contract expected-contract))
         expected-input-hash (approvals/approval-input-hash description input)
         effect (effect-hash description input)
@@ -125,6 +132,7 @@
     (approvals/parked-resumption-context
      (merge (select-keys scope [:workspace-root :working-dir :delegated? :tool-scopes :scopes :telegram-chat-id
                                 :telegram-message-id :telegram-reply-message-id :telegram-thread-id :telegram-topic-scoped?
+                                :telegram-handoff-route :telegram-previous-session-id
                                 :request-attempt-id :user :tool-bundle :mcp-contract])
             {:session-id session-id :request-id request-id :tool-step step :tool-call-id tool-call-id
              :approval-id approval-id :permissions permissions :yolo? false}))))
@@ -163,6 +171,10 @@
          storage-policy (tool-results/storage-policy system)]
      (when-not wait
        (throw (tools/tool-error :approval-not-found "Approval checkpoint not found" {:approval-id approval-id})))
+     (when-let [route (get-in wait [:scope :telegram-handoff-route])]
+       (let [config (or (:telegram-config submitted) (get-in system [:config :channel-adapters :telegram]))]
+         (when-not (and (not (false? (:enabled config))) (access/authorized-route? config route))
+           (throw (tools/tool-error :approval-forbidden "Telegram route is no longer authorized")))))
      (when-not (= :waiting (:phase wait))
        (throw (tools/tool-error :claim-conflict "Approval effect already has an execution record"
                                 {:approval-id approval-id :phase (:phase wait) :output-ref (:output-ref wait)})))
@@ -174,18 +186,18 @@
            _ (verify-submission! wait approval tool description submitted)
            raw-input (:raw-input wait)
            normalized ((:validate-fn tool) raw-input)
-           context (effective-context system wait description normalized)
+           context (assoc (effective-context system wait description normalized)
+                          :cancellation-token (or (:cancellation-token submitted) (atom false)))
            _ (approvals/validate-approved-request! approval approval-id tool-name normalized context)
            token (volatile! nil)
            intent? (volatile! false)
            claim! (fn [description input]
-                    (chat-service/with-session-mutation!
-                      system (:session-id wait)
-                      #(vreset! token
-                                (waits/claim! store approval-id (effect-hash description input)
-                                              (fn [current]
-                                                (approvals/validate-approved-request!
-                                                 current approval-id tool-name normalized context)))))
+                    (cancel/throw-if-cancelled! context)
+                    (vreset! token (waits/claim! store approval-id (effect-hash description input)
+                                                 #(approvals/validate-approved-request!
+                                                   % approval-id tool-name normalized context)))
+                    (when-let [started! (:on-claimed! submitted)] (started!))
+                    (cancel/throw-if-cancelled! context)
                     (effects/start! store context description input)
                     (vreset! intent? true))
            artifact-context (assoc context :tool-name tool-name)
@@ -201,7 +213,8 @@
                            :receipt (cond-> {:status :error :error-type (:type (ex-data e))
                                              :error-data (select-keys (ex-data e) [:status :effect-outcome])}
                                       (:result (ex-data e)) (assoc :result (:result (ex-data e))))})))
-           {:keys [error receipt]} (execute!)
+           {:keys [error receipt]} (chat-service/with-approved-tool!
+                                    system (:session-id wait) approval-id (:cancellation-token context) execute!)
            error-type (:error-type receipt)]
        (when @token
          (let [settlement (try
@@ -210,6 +223,10 @@
                                             receipt)]
                               (when @intent? (effects/settle! store context description receipt))
                               {:phase (if (= :ok (:status receipt)) :succeeded (error-phase description receipt))
+                               :result (cond-> {:status (:status receipt)
+                                                :content (messages/tool-output-content (assoc receipt :tool-name tool-name))}
+                                         (:output-ref receipt) (assoc :output-ref (:output-ref receipt))
+                                         (some? (get-in receipt [:result :exit])) (assoc :exit (get-in receipt [:result :exit])))
                                :output-ref (:output-ref receipt) :error-type error-type})
                             (catch Exception e
                               (waits/settle! store approval-id @token {:phase :unknown :error-type :settlement-failed})

@@ -1,6 +1,7 @@
 (ns agent.telegram.media
   "Telegram inbound media normalization for LLM message content."
   (:require
+   [agent.runtime.cancel :as cancel]
    [agent.telegram.api :as tg-api]
    [agent.telegram.rich :as rich]
    [clojure.java.io :as io]
@@ -150,9 +151,11 @@
   [config opts message index descriptor limit]
   (let [token (:bot-token config)
         get-file (or (:get-file-fn opts) tg-api/get-file!)]
+    (cancel/throw-if-cancelled! (:stopped? opts))
     (ensure-download-size! limit descriptor)
     (let [file (get-file token (:file-id descriptor))
           file-path (:file_path file)]
+      (cancel/throw-if-cancelled! (:stopped? opts))
       (ensure-download-size! limit (assoc descriptor :file-size (or (:file_size file)
                                                                     (:file-size descriptor))))
       (when (str/blank? file-path)
@@ -162,6 +165,7 @@
       (let [bytes (if-let [download! (:download-file-fn opts)]
                     (download! token file-path)
                     (tg-api/download-file! token file-path limit))
+            _ (cancel/throw-if-cancelled! (:stopped? opts))
             size (alength ^bytes bytes)
             _ (ensure-download-size! limit (assoc descriptor :file-size size))
             filename (infer-filename descriptor file-path)

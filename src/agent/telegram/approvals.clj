@@ -1,7 +1,10 @@
 (ns agent.telegram.approvals
   "Telegram inline-keyboard tool approvals."
   (:require
+   [agent.persistence.sqlite.approval-waits :as waits]
+   [agent.telegram.access :as access]
    [agent.telegram.api :as tg-api]
+   [agent.telegram.sessions :as sessions]
    [agent.telegram.topics :as topics]
    [agent.runtime.approval-wait :as approval-wait]
    [agent.tools.approvals :as tool-approvals]
@@ -13,7 +16,6 @@
 
 (def ^:private callback-prefix "ta")
 (def ^:private input-preview-chars 1800)
-(def ^:private tool-context-chars 8000)
 
 (defn- callback-data [action approval-id]
   (str callback-prefix ":" (name action) ":" approval-id))
@@ -85,7 +87,7 @@
                        :callback_data (callback-data :deny approval-id)}]]})
 
 (defn send-card!
-  [safe-telegram! system config opts chat-id approval]
+  [system config opts chat-id approval]
   (let [token (:bot-token config)
         rich? (true? (:rich-messages? config))
         send-rich! (or (:send-rich-message-fn opts)
@@ -95,41 +97,37 @@
                          (fn [cid text reply-markup]
                            (tg-api/send-html-message-with-reply-markup!
                             token cid text reply-markup)))]
-    (safe-telegram! system chat-id :approval-card
-                    #(if rich?
-                       (try
-                         (send-rich! chat-id (rich-card-html approval))
-                         (catch Exception _
-                           (send-legacy! chat-id
-                                         (card-html approval)
-                                         (keyboard (:id approval)))))
-                       (send-legacy! chat-id
-                                     (card-html approval)
-                                     (keyboard (:id approval)))))))
+    (if-let [enqueue! (:enqueue-interaction! opts)]
+      (enqueue! :approval (:id approval)
+                (cond-> {:text (card-html approval) :markup (keyboard (:id approval)) :approval-id (:id approval)}
+                  rich? (assoc :rich (rich-card-html approval))))
+      (let [legacy! #(send-legacy! chat-id (card-html approval) (keyboard (:id approval)))
+            sent (if rich?
+                   (tg-api/deliver-rich-chunks! [(rich-card-html approval)]
+                                                (fn [_ chunk] (send-rich! chat-id chunk))
+                                                (fn [_ _ _] [(legacy!)]))
+                   (legacy!))]
+        (waits/remember-card! (:store system) (:id approval) (:message_id (first (flatten [sent]))))
+        sent))))
 
 (defn- actor [callback-query]
   (str "telegram:" (get-in callback-query [:from :id])))
 
-(defn- execute-approved-tool!
-  [system chat-id approval-id actor]
-  (if (:wait (tool-approvals/get-request (:store system) approval-id))
-    (approval-wait/resume! system approval-id)
-    (let [{:keys [tool-name input permissions approval]}
-          (tool-approvals/resolve-approved-request (:store system) approval-id)
-          user (or (not-empty (:requested-by approval)) actor "telegram")]
-      {:tool-name tool-name
-       :input input
-       :approval approval
-       :result (tools/execute-tool
-                (:tool-registry system)
-                tool-name
-                input
-                {:permissions permissions
-                 :approval-id approval-id
-                 :telegram-chat-id chat-id
-                 :user user
-                 :request-id (str "telegram-approval-" approval-id)
-                 :yolo? (true? (get-in system [:config :tools :yolo?]))})})))
+(defn- callback-wait [store config callback id]
+  (let [wait (waits/get-wait store id)
+        route (get-in wait [:scope :telegram-handoff-route])
+        message (:message callback)
+        chat-id (get-in message [:chat :id])
+        user (get-in callback [:from :id])]
+    (when-not (and route (access/authorized-route? config route)
+                   (access/approver? config route user)
+                   (pos-int? (:card-message-id wait))
+                   (= (:card-message-id wait) (:message_id message))
+                   (sessions/current? store route (:session-id wait)))
+      (throw (tools/tool-error :approval-forbidden "Approval is not available in this conversation")))
+    (approval-wait/assert-telegram-scope! store id chat-id
+                                         (or (topics/thread-id message) (:thread-id tg-api/*destination*)))
+    wait))
 
 (defn- ensure-approved-for-run!
   [store approval-id actor]
@@ -158,26 +156,11 @@
             {:already? true})
           (throw e))))))
 
-(defn approved-status-text [tool-name]
-  (str (name tool-name) " status: ok"))
-
-(defn result-context-text [tool-name input result]
-  (str "Approved tool result. Use this result to continue answering the user's previous request.\n"
-       "Tool: " (name tool-name) "\n"
-       "Input:\n"
-       (json/generate-string input {:pretty true})
-       "\nResult:\n"
-       (truncate
-        (if (and (map? result)
-                 (or (contains? result :stdout)
-                     (contains? result :stderr)))
-          (str "stdout:\n" (or (:stdout result) "")
-               (when-not (str/blank? (:stderr result))
-                 (str "\nstderr:\n" (:stderr result)))
-               (when (contains? result :exit-code)
-                 (str "\nexit-code: " (:exit-code result))))
-          (json/generate-string result {:pretty true}))
-        tool-context-chars)))
+(defn- status-text [tool-name execution result]
+  (str (name tool-name) " status: "
+       (case (:phase execution) :succeeded "ok" :failed "failed" "unknown")
+       (when-let [reason (:error-type execution)] (str " (" (name reason) ")"))
+       (when (and (some? (:exit result)) (not= 0 (:exit result))) (str " · exit " (:exit result)))))
 
 (defn- remove-callback-keyboard!
   [safe-telegram! system config opts chat-id message-id]
@@ -200,8 +183,15 @@
         (safe-telegram! system chat-id :approval-rich-update
                         #(edit! chat-id message-id
                                 (rich-card-html approval status))))
-      (when (contains? #{:running :denied} status)
+      (when (contains? #{:running :denied :failed} status)
         (remove-callback-keyboard! safe-telegram! system config opts chat-id message-id)))))
+
+(defn close-reset-cards! [safe-telegram! system config opts chat-id session-id]
+  (doseq [{:keys [approval_id card_message_id]} (waits/reset-cards (:store system) session-id)]
+    (let [message (cond-> {:chat {:id chat-id} :message_id card_message_id}
+                    (:rich-messages? config) (assoc :rich_message {}))]
+      (settle-approval-card! safe-telegram! system config opts {:message message}
+                             (tool-approvals/get-request (:store system) approval_id) :denied))))
 
 (defn answer-callback!
   [safe-telegram! system config opts callback-query text & [{:keys [alert?]}]]
@@ -219,53 +209,63 @@
 
 (defn process-callback!
   [safe-telegram! continue! system config opts callback-query {:keys [action approval-id]}]
-  (let [chat-id (get-in callback-query [:message :chat :id])
-        send! (or (:send-message-fn opts)
-                  (fn [cid text] (tg-api/send-message! (:bot-token config) cid text)))
-        actor* (actor callback-query)]
-    (approval-wait/assert-telegram-scope! (:store system) approval-id chat-id
-                                         (or (topics/thread-id (:message callback-query))
-                                             (:thread-id tg-api/*destination*)))
-    (case action
-      :deny
-      (let [{:keys [already?]} (ensure-denied! (:store system) approval-id actor*)]
-        (settle-approval-card! safe-telegram! system config opts callback-query
-                               (tool-approvals/get-request (:store system) approval-id)
-                               :denied)
-        (answer-callback! safe-telegram! system config opts callback-query
-                          (if already? "Already denied." "Denied."))
-        (when-not already?
-          (send! chat-id "Tool denied."))
-        :processed)
+  (let [store (:store system)
+        chat-id (get-in callback-query [:message :chat :id])
+        wait (callback-wait store config callback-query approval-id)
+        actor* (actor callback-query)
+        stopped? (:stopped? opts)
+        ack! #(answer-callback! safe-telegram! system config opts callback-query %)
+        send! (or (:send-message-fn opts) #(tg-api/send-message! (:bot-token config) %1 %2))
+        notify! (fn [text]
+                  (safe-telegram! system chat-id :approval-status #(send! chat-id text)))
+        settle! #(settle-approval-card! safe-telegram! system config opts callback-query
+                                        (tool-approvals/get-request store approval-id) %)
+        next! #(when (and (not @stopped?) (waits/step-ready? store wait))
+                 (continue! wait))]
+    (cond
+      (not= :waiting (:phase wait))
+      (ack! (if (= :approval-denied (:error-type wait)) "Already denied." "Already handled."))
 
-      :run
-      (do
-        (ensure-approved-for-run! (:store system) approval-id actor*)
-        (settle-approval-card! safe-telegram! system config opts callback-query
-                               (tool-approvals/get-request (:store system) approval-id)
-                               :running)
-        (answer-callback! safe-telegram! system config opts callback-query "Running.")
-        (try
-          (let [{:keys [tool-name input result approval]}
-                (execute-approved-tool! system chat-id approval-id actor*)]
-            (settle-approval-card! safe-telegram! system config opts callback-query
-                                   approval :completed)
-            (if (and (= :cronjob tool-name) (= :telegram (:completion result)))
-              (send! chat-id (:content result))
-              (do
-                (send! chat-id (approved-status-text tool-name))
-                (continue! (get-in callback-query [:message :chat])
-                           chat-id
-                           (:requested-by approval)
-                           tool-name
-                           input
-                           result))))
-          (catch Exception e
-            (let [approval (tool-approvals/get-request (:store system) approval-id)]
-              (if (and (= :claim-conflict (:type (ex-data e)))
-                       (:wait approval) (not= :waiting (get-in approval [:wait :phase])))
-                (answer-callback! safe-telegram! system config opts callback-query "Already handled.")
-                (do
-                  (settle-approval-card! safe-telegram! system config opts callback-query approval :failed)
-                  (throw e))))))
-        :processed))))
+      (= action :deny)
+      (let [{:keys [already?]} (ensure-denied! store approval-id actor*)]
+        (settle! :denied)
+        (ack! (if already? "Already denied." "Denied."))
+        (when-not already?
+          (notify! "Tool denied.")
+          (next!)))
+
+      :else
+      (let [outcome
+            (try
+              (ensure-approved-for-run! store approval-id actor*)
+              (approval-wait/resume! system approval-id
+                                       {:cancellation-token stopped? :telegram-config config
+                                        :on-claimed! #(do (settle! :running) (ack! "Running."))})
+                (catch Exception e
+                  (let [type (:type (ex-data e))
+                        state (waits/get-wait store approval-id)]
+                    (cond
+                      (= :claim-conflict type) (ack! "Already handled.")
+                      (contains? #{:permission-denied :tool-blocked :approval-expired :approval-invalid
+                                   :tool-not-found :chat-cancelled} type)
+                      (do (waits/close! store approval-id type)
+                          (settle! :failed)
+                          (ack! (.getMessage e))
+                          (when-not @stopped? (next!)))
+                      (contains? #{:failed :unknown} (:phase state))
+                      (do (settle! :failed)
+                          (when-not @stopped?
+                            (notify! (str "Tool status: " (name (:phase state))))
+                            (next!)))
+                      :else (throw e)))
+                  nil))]
+          (when outcome
+            (let [{:keys [tool-name result execution]} outcome
+                  success? (= :succeeded (:phase execution))]
+              (settle! (if success? :completed :failed))
+              (when-not @stopped?
+                (if (and success? (= :cronjob tool-name) (= :telegram (:completion result)))
+                  (notify! (:content result))
+                  (do (notify! (status-text tool-name execution result))
+                      (next!))))))))
+    :processed))
