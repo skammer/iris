@@ -1,0 +1,13 @@
+[Unit]
+Description=Iris local Vetka workflows
+[Service]
+WorkingDirectory=%h/.config/iris/data/workspace
+ExecStart=%h/.local/lib/iris2/vetka daemon
+UMask=0077
+Restart=on-failure
+MemoryMax=512M
+TasksMax=96
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+[Install]
+WantedBy=default.target

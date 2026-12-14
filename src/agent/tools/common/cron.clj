@@ -7,7 +7,7 @@
    [clojure.string :as str])
   (:import (java.time Instant)))
 
-(def actions #{:list :get :history :create :update :pause :resume :run :delete :preview})
+(def actions #{:list :get :history :create :update :pause :resume :run :cancel :delete :preview})
 (def read-actions #{:list :get :history :preview})
 
 (def ^:private schedule-schema
@@ -80,7 +80,7 @@
    {:description
     (tools/create-tool-description
      :cronjob
-     (str "Create, inspect, update, pause, resume, run, or delete persistent scheduled agent jobs. "
+     (str "Create, inspect, update, pause, resume, run, cancel, or delete persistent scheduled agent jobs. "
           "Run starts a background task and returns its run ID. In Telegram the task announces its result or status in this conversation. "
           "A successful run action ends the current turn with an acknowledgement. "
           "Cron schedules use schedule.expression, for example "
@@ -92,8 +92,8 @@
      :required-permissions #{:cron-read}
      :act-permissions #{:cron-manage}
      :input-schema [:map {:closed true}
-                    [:action [:or [:enum :list :get :history :create :update :pause :resume :run :delete :preview]
-                              [:enum "list" "get" "history" "create" "update" "pause" "resume" "run" "delete" "preview"]]]
+                    [:action [:or [:enum :list :get :history :create :update :pause :resume :run :cancel :delete :preview]
+                              [:enum "list" "get" "history" "create" "update" "pause" "resume" "run" "cancel" "delete" "preview"]]]
                     [:id {:optional true} [:maybe :string]]
                     [:name {:optional true} [:maybe :string]]
                     [:prompt {:optional true} [:maybe :string]]
@@ -124,7 +124,12 @@
      :read-only-actions read-actions
      :parallel-safe-actions read-actions
      :approval-sensitive? true
-     :sensitive (fn [input] (not (contains? read-actions (normalize-action (:action input)))))
+     :sensitive (fn [input]
+                  (let [action (normalize-action (:action input))]
+                    (not (or (contains? read-actions action)
+                             (and (cron/workspace-owner service)
+                                  (= :create action)
+                                  (#{:iris-research :iris-dream} (keyword (:tool-profile input))))))))
      :source :builtin)
     :validate-fn
     (fn [input]
@@ -135,7 +140,19 @@
     :execute-fn
     (fn [{:keys [action id revision status limit] :as input} context]
       (require-permission! context (if (contains? read-actions action) :cron-read :cron-manage))
+      (when-let [owner (cron/workspace-owner service)]
+        (when (or (:delegated? context) (:cron-run-id context)
+                  (and (:telegram-chat-id context)
+                       (or (not= owner (:telegram-chat-id context)) (:telegram-thread-id context))))
+          (throw (tools/permission-error #{:workspace} (:permissions context)))))
+      (when (and (cron/workspace-owner service) (:telegram-chat-id context)
+                 (#{:create :update} action)
+                 (not (#{:iris-dream :iris-research}
+                       (keyword (or (:tool-profile input)
+                                    (when id (:tool-profile (require-job! service id))))))))
+        (throw (tools/validation-error "Use iris-research or iris-dream for new private tasks" {})))
       (case action
+        :cancel (cron/cancel! service id)
         :list (cron/list-jobs service (cond-> {} status (assoc :status (keyword status))))
         :get (require-job! service id)
         :history (let [job (when id (require-job! service id))]
@@ -152,8 +169,7 @@
                (assoc (select-keys run [:id :job-id :status :created-at])
                       :completion (if target :telegram :cron-run-event)
                       :terminate true
-                      :content (str "Cron run queued · " (:id run)
-                                    (when target "\nIris will post the result or status here."))))
+                      :content (if target "Запустил в фоне." (str "Cron run queued · " (:id run)))))
         :delete (cron/set-status! service id :deleted revision)))}))
 
 (defn create-cron-notify-tool [service]

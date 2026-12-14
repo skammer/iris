@@ -1,0 +1,9 @@
+{:memory {:notes {:extractor {:enabled false} :idle-extraction {:enabled false}}
+          :user-profile {:enabled false}}
+ :magi {:memory-promotion {:mode :off}}
+ :tools {:workspace {:root __ROOT__ :owner __OWNER__ :route __ROUTE__}
+         :profiles {:iris-dream {:permissions [:memory-read :memory-write :workspace]
+                                 :allowed-tools [:workspace :message_search :message_get :skills_list :skills_read]}
+                    :iris-research {:permissions [:memory-read :memory-write :workspace :http-request]
+                                    :allowed-tools [:workspace :web_search :web_extract :skills_list :skills_read]}}}
+ :chat {:compaction {:budgets {:memory 4600}}}}

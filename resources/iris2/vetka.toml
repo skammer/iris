@@ -1,0 +1,7 @@
+[store]
+path="vetka.db"
+[wasm]
+wasm_dir="./wasm"
+allow_network=false
+[executor]
+work_dir="./outputs"

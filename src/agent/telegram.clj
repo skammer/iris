@@ -423,7 +423,8 @@
       (and (pos-int? (:message_id reply))
            (= (get-in message [:chat :id]) (get-in reply [:chat :id]))
            (= (topics/thread-id message) (topics/thread-id reply)))
-      (assoc :telegram-reply-message-id (:message_id reply)))))
+      (assoc :telegram-reply-message-id (:message_id reply)
+             :telegram-quote (or (:text reply) (:caption reply))))))
 
 (defn- routed-chat [store config message]
   (when-let [chat (topics/chat message)]

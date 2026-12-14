@@ -1,0 +1,7 @@
+[Unit]
+Description=Refresh calendars before the Iris digest
+[Timer]
+OnCalendar=*-*-* 07:40:00 UTC
+Persistent=true
+[Install]
+WantedBy=timers.target

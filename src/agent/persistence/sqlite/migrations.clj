@@ -10,7 +10,7 @@
    (java.nio.charset StandardCharsets)
    (java.security MessageDigest)))
 
-(def latest-schema-version 29)
+(def latest-schema-version 30)
 
 (def ^:private metadata-table "schema_migration_meta")
 

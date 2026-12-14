@@ -477,6 +477,11 @@
                                                         provider
                                                         user-profile-service)))))
 
+(defn- history-context [context]
+  (if (and (:cron-run-id context) (:owner-session context) (contains? (:permissions context) :workspace))
+    (assoc context :session-id (:owner-session context) :telegram-chat-id :owner)
+    context))
+
 (defn- conversation? [store context session-id all-sessions]
   (and (:telegram-chat-id context) (not all-sessions) (:session-id context)
        (or (nil? session-id)
@@ -513,7 +518,8 @@
     :execute-fn
     (fn [{:keys [query limit session-id all-sessions before-id after-id] :as input} context]
       (ensure-permission! context :memory-read)
-      (let [store (:store memory-service)
+      (let [context (history-context context)
+            store (:store memory-service)
             opts (assoc input :limit (message-search-limit limit))
             rows (if (conversation? store context session-id all-sessions)
                    (conversation/dialogue store (:session-id context) opts)
@@ -543,7 +549,8 @@
     :execute-fn
     (fn [{:keys [id session-id all-sessions]} context]
       (ensure-permission! context :memory-read)
-      (let [store (:store memory-service)]
+      (let [context (history-context context)
+            store (:store memory-service)]
         (format/message-get-text
          (if (conversation? store context session-id all-sessions)
            (first (conversation/dialogue store (:session-id context) {:id id :session-id session-id}))

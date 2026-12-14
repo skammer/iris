@@ -4,6 +4,7 @@
    [agent.channels.core :as channels]
    [agent.cron.store :as store]
    [agent.logging :as logging]
+   [agent.persistence.sqlite.common :as db]
    [agent.persistence.sqlite.requests :as requests]
    [agent.telegram.outbound :as outbound]
    [agent.telegram.api :as tg-api]
@@ -112,10 +113,23 @@
       (when-let [token (get-in system [:config :channel-adapters :telegram :bot-token])]
         (outbound/enqueue! (:store system) token {:chat-id recipient :thread-id thread-id}
                            (str "cron-completion-" (:id run)) :reply
-                           {:text (str "Cron · " (get-in run [:snapshot :name]) "\n"
-                                       (name (:status run)) " · " (:id run))
+                           {:text (str (get-in run [:snapshot :name]) " — "
+                                       (case (:status run) :succeeded "готово." :cancelled "остановлено."
+                                             "не удалось завершить."))
                             :legacy-plain? true}
                            nil)))))
+
+(defn- quiet? [run]
+  (and (get-in run [:snapshot :owner-session]) (= :scheduled (:trigger run))
+       (not (<= 9 (.getHour (java.time.ZonedDateTime/now (java.time.ZoneId/of "Europe/Moscow"))) 21))))
+
+(defn- repeated? [store run content]
+  (and (get-in run [:snapshot :owner-session])
+       (db/with-connection store
+         #(db/select-value % ["SELECT 1 FROM cron_runs WHERE job_id=? AND id<>?
+                               AND notification_status IN ('succeeded','unknown','pending')
+                               AND json_extract(notification_json,'$.content')=? LIMIT 1"
+                              (:job-id run) (:id run) content]))))
 
 (defn dispatch-success! [system run output]
   (let [{:keys [policy target]} (get-in run [:snapshot :notification])
@@ -128,15 +142,19 @@
                   nil)]
     (queue-completion! system run (when content target))
     (cond
+      (and content target (repeated? db run content))
+      (store/prepare-notification! db (:id run) :suppressed {:reason :duplicate})
+      (and content target (quiet? run)) nil
       (and content target) (deliver! system (:id run) target
-                                     (str (report-header run "Cron") content))
+                                     (if (get-in run [:snapshot :owner-session]) content
+                                       (str (report-header run "Cron") content)))
       (= :never policy*) (store/prepare-notification! db (:id run) :not-configured nil)
       :else (when (store/prepare-notification! db (:id run) :suppressed nil)
               (emit! system :cron.notification.suppressed (:id run) {:reason :not-requested})))))
 
 (defn dispatch-error! [system run error-message]
   (let [{:keys [target notify-on-error]} (get-in run [:snapshot :notification])
-        report-target (when (and notify-on-error (not= :abandoned (:status run))) target)]
+        report-target (when (and notify-on-error (not (get-in run [:snapshot :owner-session])) (not= :abandoned (:status run))) target)]
     (queue-completion! system run report-target)
     (if report-target
       (deliver! system (:id run) target

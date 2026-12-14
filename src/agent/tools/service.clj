@@ -19,6 +19,7 @@
    [agent.tools.common.http :as http-tool]
    [agent.tools.common.magi :as magi-tool]
    [agent.tools.common.memory :as memory-tool]
+   [agent.tools.common.workspace :as workspace]
    [agent.tools.common.pi-fs :as pi-fs-tool]
    [agent.tools.common.shell :as shell-tool]
    [agent.tools.common.skills :as skills-tool]
@@ -39,7 +40,7 @@
 
 (def ^:private tool-family-aliases
   {:fs (conj bundles/read-only-tools :edit :write)
-   :memory #{:memory_recall :vault_search :memory_find_similar
+   :memory #{:workspace :memory_recall :vault_search :memory_find_similar
              :scratchpad_read :scratchpad_search :scratchpad_replace
              :memory_propose_create :memory_propose_update
              :memory_propose_move :memory_propose_delete :memory_propose_merge
@@ -279,7 +280,17 @@
                  (tools/register-tool (skills-tool/create-skills-list-tool skills-registry))
                  (tools/register-tool (skills-tool/create-skills-read-tool skills-registry))))
 
-       memory-service
+       (get-in cfg [:workspace :root])
+       (tools/register-tool (workspace/workspace-tool (:workspace cfg)))
+
+       (and memory-service (get-in cfg [:workspace :root]))
+       (-> (tools/register-tool (memory-tool/create-message-search-tool memory-service))
+           (tools/register-tool (memory-tool/create-message-get-tool memory-service))
+           (tools/register-tool (memory-tool/create-scratchpad-read-tool memory-service))
+           (tools/register-tool (memory-tool/create-scratchpad-replace-tool memory-service))
+           (tools/register-tool (memory-tool/create-scratchpad-search-tool memory-service)))
+
+       (and memory-service (not (get-in cfg [:workspace :root])))
        (as-> registry*
              (reduce tools/register-tool
                      registry*

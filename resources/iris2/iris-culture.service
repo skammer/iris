@@ -1,0 +1,9 @@
+[Unit]
+Description=Iris public calendar collection
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.config/iris/data/workspace
+ExecStart=/usr/bin/python3 -I scripts/culture.py
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=90

@@ -30,6 +30,7 @@
    [agent.runtime.approval-wait :as approval-wait]
    [agent.runtime.cancel :as cancel]
    [agent.runtime.context-pack :as context-pack]
+   [agent.runtime.tokens :as tokens]
    [agent.runtime.loop :as runtime-loop]
    [agent.runtime.user-answer :as user-answer]
    [agent.security :as security]
@@ -39,6 +40,7 @@
    [agent.tools.bundles :as bundles]
    [agent.tools.core :as tools]
    [agent.tools.common.tool-results :as tool-results]
+   [agent.tools.common.workspace :as workspace]
    [agent.util :as util]
    [clojure.java.io :as io]
    [clojure.set :as set]
@@ -206,8 +208,10 @@
                                      #(record! (merge contract (select-keys % [:provider :model :provider-type]))))))))
 
 (defn- context-pack-fn
-  [system {:keys [model compaction-config provider-config record-invocation!]}]
-  (let [primary (or (-> provider-config :candidates first :client) provider-config)
+  [system {:keys [model compaction-config provider-config record-invocation! tool-context]}]
+  (let [meter (:workspace-meter tool-context)
+        start (System/nanoTime)
+        primary (or (-> provider-config :candidates first :client) provider-config)
         provider-key (or (-> provider-config :candidates first :provider)
                          (get-in system [:config :llm :active-provider]))
         capabilities (when (satisfies? llm-core/ILLMProvider primary)
@@ -234,8 +238,9 @@
                  (assoc :max-context-tokens hard-limit)
                  reserve (assoc :reserve-output-tokens reserve))]
     (fn [{:keys [session-id overflow-retry? step] :as ctx}]
-      (let [effective (if overflow-retry?
-                        (update config :destructive-threshold #(min (or % 1.0) 0.65))
+      (let [compact? (and meter (:compact @meter))
+            effective (if (or compact? overflow-retry?)
+                        (update config :destructive-threshold #(if compact? (max 2 (long (* 0.75 (:estimated-tokens @meter 0)))) (min (or % 1.0) 0.65)))
                         config)
             packed (context-pack/pack-context
                     (assoc ctx :config effective :hard-context-tokens hard-limit
@@ -247,6 +252,10 @@
                            :compaction-reason (when overflow-retry? :provider-overflow)
                            :summarizer-fn (partial summarize-context! provider-config model config session-id
                                                   record-invocation! (or step 0))))]
+        (when meter
+          (reset! meter {:step step :estimated-tokens (:tokens-after packed)
+                         :window (or (:max-context-tokens effective) hard-limit)
+                         :budgets (:budgets packed) :elapsed-ms (quot (- (System/nanoTime) start) 1000000)}))
         (if hard-limit
           ;; The packed total includes the reserve. Only the prompt consumes the model window here.
           (let [remaining (- hard-limit (- (:tokens-after packed) reserve))]
@@ -255,13 +264,26 @@
               (assoc packed :max-output-tokens (min output-limit remaining))))
           packed)))))
 
-(defn- context-injectors [system session prompt recall workspace-root template submission-scope]
-  (let [iris-context (iris-context-messages system)
+(defn- context-injectors [system session prompt recall workspace-root template submission-scope context]
+  (let [cfg (get-in system [:config :tools :workspace])
+        iris-context (cond->> (iris-context-messages system)
+                       (:root cfg) (map (fn [m]
+                                          (if (= "TOOLS.md" (get-in m [:metadata :prompt-section :source :name]))
+                                            (update m :content str/replace #"(?m)^.*(?:memory_propose|memory_recall|memory_extract_session|vault_search|memory_find_similar|skill_propose_update).*\n?" "")
+                                            m)))
+                       (:root cfg) (remove #(contains? #{"USER.md" "MEMORY.md" "HEARTBEAT.md"}
+                                                       (get-in % [:metadata :prompt-section :source :name])))
+                       (:root cfg) (remove #(= :learned-profile (get-in % [:metadata :prompt-section :source]))))
+        policy (prompt-message "system" :autonomy (workspace/instructions cfg context))
         mode-messages (prompts/apply-mode [] (:active-mode session))
         telegram-history (when (= :telegram submission-scope)
                            (telegram-sessions/previous-dialogue-context (:store system) session prompt))
         advisory (keep identity
                        [(workspace-context-message system workspace-root)
+                        (prompt-message "user" :memory (workspace/briefing (get-in system [:config :tools :workspace]) context))
+                        (when-let [quote (:telegram-quote context)]
+                          (prompt-message "user" :telegram-history
+                                          (str "Quoted message for reference only: " (tokens/fit-text quote 900))))
                         (skill-context-message system prompt)
                         (prompt-message "user" :telegram-history (:reference telegram-history))
                         (prompt-message "user" :memory (:excerpt telegram-history))
@@ -273,7 +295,7 @@
                           (prompt-message "user" :memory (:content (chat-memory/memory-message recall))))])
         ;; Keep all operator and mode instructions ahead of attributed evidence.
         messages (into (into (filterv #(= "system" (:role %)) iris-context) mode-messages)
-                       (concat (remove #(= "system" (:role %)) iris-context) advisory))]
+                       (concat (when policy [policy]) (remove #(= "system" (:role %)) iris-context) advisory))]
     [(constantly messages)]))
 
 (defn- prepare-turn-env
@@ -305,7 +327,7 @@
                   (history/session-messages system session-id)
                   (llm-messages/messages->internal messages))
         session (when session-id (sqlite/get-session (:store system) session-id))
-        recall (if skip-memory?
+        recall (if (or skip-memory? (get-in config [:tools :workspace :root]))
                  {}
                  (chat-memory/recall-memory system session-id (get-in session [:metadata :project-id])
                                             prompt request-id
@@ -342,7 +364,10 @@
      :context-injectors (context-injectors system session prompt recall
                                            (or (get-in opts [:context :workspace-root])
                                                (:workspace-root chat-profile*))
-                                           template (:submission-scope opts))
+                                           template (:submission-scope opts)
+                                           (merge {:telegram-chat-id (get-in opts [:telegram-handoff-route :chat :id])
+                                                   :telegram-thread-id (get-in opts [:telegram-handoff-route :chat :thread-id])}
+                                                  (:context opts)))
      :model (or model (config/active-model llm-config))
      :provider-config (or provider-config (:llm-provider system))
      :chat-profile (cond-> chat-profile*
@@ -580,7 +605,8 @@
                                :telegram-topic-scoped? (boolean (or (:thread-id telegram-chat)
                                                                     (:is_forum telegram-chat)))})
                             context
-                            {:magi-context (magi-context env)
+                            {:workspace-meter (atom {})
+                             :magi-context (magi-context env)
                              :workspace-root workspace-root
                              :permission-profile (:permission-profile env)}
                             (select-keys env [:allowed-tools :allowed-actions :tool-bundle]))

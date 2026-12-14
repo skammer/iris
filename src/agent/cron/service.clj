@@ -2,6 +2,8 @@
   "Persistent cron scheduler, CRUD API, claims, recovery, and worker lifecycle."
   (:refer-clojure :exclude [run!])
   (:require
+   [agent.chat :as chat]
+   [agent.cron.briefing :as briefing]
    [agent.cron.notification :as notification]
    [agent.cron.runner :as runner]
    [agent.cron.schedule :as schedule]
@@ -114,6 +116,8 @@
         _ (when provider (configured-pair! (current-system service) provider model))
         _ (resolve-profile service (assoc merged :tool-profile tool-profile))
         notification* (notification/normalize (:notification merged) (:origin merged))]
+    (when (#{:iris-research :iris-dream} tool-profile)
+      (briefing/private-target! (get-in (current-system service) [:config :tools :workspace]) (:target notification*)))
     (assoc merged
            :name name :prompt prompt :timezone timezone :schedule canonical
            :notification notification* :provider provider :model model
@@ -147,6 +151,18 @@
 (defn- job! [service id-or-name]
   (or (get-job service id-or-name)
       (throw (ex-info "cron job not found" {:type :not-found :id id-or-name}))))
+
+(defn workspace-owner [service]
+  (get-in (some-> service :system-ref deref) [:config :tools :workspace :owner]))
+
+(defn cancel! [service id]
+  (let [job (job! service id)
+        run (first (filter #(#{:claimed :running} (:status %))
+                           (list-runs service (:id job) 50)))]
+    (case (:status run)
+      :running (chat/cancel-request! (current-system service) (:session-id run) (:request-id run))
+      :claimed (store/finish-run! (:store service) (:id run) :cancelled {:notification-status :suppressed})
+      {:active false})))
 
 (defn update-job! [service id-or-name expected-revision changes]
   (let [existing (job! service id-or-name)
@@ -182,7 +198,8 @@
                     :prompt (:prompt job) :schedule (:schedule job) :timezone (:timezone job)
                     :notification notification}
                    model profile {:allowed-tools allowed
-                                  :policy-hash (format "%08x" (hash profile))})))
+                                  :policy-hash (format "%08x" (hash profile))}
+                   (briefing/snapshot (current-system service) job))))
 
 (declare submit-run!)
 
@@ -241,11 +258,18 @@
       (let [capacity (max 0 (- (long (:max-concurrency (:config service)))
                                (:running-runs (store/counts (:store service)))))]
         (doseq [job (store/due-jobs (:store service) (str (now)) capacity)
-                :let [run (claim-due! service job)]
+                :let [run (try (claim-due! service job)
+                              (catch Exception e
+                                (logging/log-error! :agent.cron/claim-failed e {:job-id (:id job)})
+                                nil))]
                 :when run]
           (cond
             (= :skipped (:status run))
             (event! service :cron.run.skipped (:id job) {:run-id (:id run) :reason :overlap})
+
+            (get-in run [:snapshot :skip-idle])
+            (store/finish-run! (:store service) (:id run) :skipped
+                               {:output "Idle" :notification-status :suppressed})
 
             (misfired? service run)
             (do (store/finish-run! (:store service) (:id run) :skipped {:error "missed scheduler grace window"

@@ -77,13 +77,14 @@
        :session-title title :created-at created_at})))
 
 (defn dialogue
-  [store current {:keys [session-id previous-only? id limit query since until before-id after-id session-kind]}]
+  [store current {:keys [session-id previous-only? id limit query since until before-id after-id newer-than session-kind]}]
   (if (= "cron" (some-> session-kind name))
     []
     (let [exclude (when previous-only? current)
           fts (db/fts5-query query)
           filters (cond-> []
                     id (conj ["m.id = ?" id])
+                    newer-than (conj ["m.id > ?" newer-than])
                     before-id (conj ["(m.created_at, m.id) < (SELECT created_at, id FROM visible WHERE id = ?)" before-id])
                     after-id (conj ["(m.created_at, m.id) > (SELECT created_at, id FROM visible WHERE id = ?)" after-id])
                     since (conj ["m.created_at >= ?" (util/message-time (java.time.Instant/parse since))])
@@ -92,7 +93,7 @@
                     (and (not fts) (not (str/blank? query))) (conj ["instr(m.content, ?) > 0" query]))
           sql (str lineage active
                    (apply str (map #(str " AND " (first %)) filters))
-                   (if after-id " ORDER BY m.created_at ASC, m.id ASC" " ORDER BY m.created_at DESC, m.id DESC") " LIMIT ?")
+                   (cond newer-than " ORDER BY m.id" after-id " ORDER BY m.created_at ASC, m.id ASC" :else " ORDER BY m.created_at DESC, m.id DESC") " LIMIT ?")
           params (into [sql current session-id session-id exclude exclude session-id] (mapcat rest filters))]
       (db/with-connection store
         #(into [] (keep visible)

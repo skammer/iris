@@ -46,7 +46,10 @@
        "Task:\n" (:prompt snapshot) "\n\n"
        "Delivery protocol:\n"
        "- Call return_result with the COMPLETE final Markdown in md. This ends the task immediately; there is no next turn.\n"
-       "- Only md is delivered; ordinary assistant text is not delivered.\n"
+       (case (some-> snapshot :notification :policy keyword)
+         :agent "- Only cron_notify sends to the owner. return_result is private.\n"
+         :never "- The report stays local.\n"
+         "- Only md is delivered; ordinary assistant text is not delivered.\n")
        "- A single call must contain the entire result. Split only if ALL parts are calls in the SAME response; they are joined in call order with a blank line.\n"
        "- Do not mix return_result with other tools. Do not add delivery markers or wrappers."))
 
@@ -62,10 +65,12 @@
                 :cancellation-token cancellation
                 :model (:model snapshot)
                 :provider-config provider
+                :max-steps (when (:owner-session snapshot) 32)
                 :permission-profile :cron
                 :allowed-tools allowed-tools
                 :allowed-actions allowed-actions
                 :context {:cron-run-id (:id run)
+                          :owner-session (:owner-session snapshot)
                           :permissions (set (map keyword (:permissions snapshot)))
                           :allowed-tools allowed-tools
                           :allowed-actions allowed-actions}})))

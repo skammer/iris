@@ -84,7 +84,7 @@
                     {:permissions #{:cron-manage} :telegram-chat-id 345 :telegram-thread-id 67})
             run-id (:id result)]
         (is (:terminate result))
-        (is (str/includes? (:content result) run-id))
+        (is (= "Запустил в фоне." (:content result)))
         (is (= :telegram (:completion result)))
         (cron-store/finish-run! store run-id :succeeded {:output "PRIVATE REPORT"})
         (cron-notification/recover-deliveries! system 32)
@@ -93,7 +93,7 @@
           (is (= (str "cron-completion-" run-id) (:id delivery)))
           (is (= "345" (:chat_id delivery)))
           (is (= 67 (:thread_id delivery)))
-          (is (str/includes? (:payload_json delivery) run-id))
+          (is (not (str/includes? (:payload_json delivery) run-id)))
           (is (not (str/includes? (:payload_json delivery) "PRIVATE REPORT"))))
         (is (nil? (telegram-outbox/claim! store "123"))))
       (finally

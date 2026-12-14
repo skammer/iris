@@ -308,6 +308,7 @@
         explicit-file (when (nonblank explicit-path) (io/file explicit-path))]
     (distinct-sources
      (concat (config-source-chain global-file)
+             (config-source-chain (io/file (global-config-dir) "iris2.edn"))
              (config-source-chain local-file)
              (when explicit-file
                (config-source-chain explicit-file))))))
@@ -541,6 +542,7 @@
                            (load-config-file-with-includes explicit-file []))
          file-config (migration/deep-merge default-config
                                  global-config
+                                 (load-optional-config (io/file global-dir "iris2.edn"))
                                  local-config
                                  (iris-runtime-config global-dir local-dir contexts)
                                  explicit-config)]

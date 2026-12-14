@@ -1,0 +1,14 @@
+version = "1.0"
+[workflow]
+id = "iris-culture"
+name = "Афиша"
+description = "Сводка предстоящих событий по городам"
+status = "active"
+[[tasks]]
+id = "calendar"
+name = "Обновить сводку"
+wasm = "calendar.wasm"
+depends_on = []
+timeout_ms = 10000
+[tasks.permissions]
+sql = true
