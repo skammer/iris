@@ -1,0 +1,7 @@
+[Unit]
+Description=Back up local Iris data before refreshing sources
+[Timer]
+OnCalendar=*-*-* 06:00:00 UTC
+Persistent=true
+[Install]
+WantedBy=timers.target

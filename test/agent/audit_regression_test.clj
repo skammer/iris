@@ -286,9 +286,10 @@
 (deftest telegram-finishes-when-terminal-events-are-missing
   (let [b (local/create-broker) finalized (atom [])]
     (with-redefs [chat/run! (fn [& _] {:content "authoritative final"})]
-      (let [run-events #'telegram/run-chat-events!
-            result (future (run-events {:event-bus b} {} {} 1 "s" []
-                                      {:finalize! #(swap! finalized conj %)} {} (atom false)))]
+      (let [run-turn #'telegram/run-turn!
+            result (future (run-turn {:event-bus b} {}
+                                     {:send-message-fn (fn [_ text] (swap! finalized conj text))}
+                                     {:id 1 :type "group"} 1 "s" []))]
         (try
           (is (= "authoritative final" (:content (deref result 3000 {}))))
           (is (= ["authoritative final"] @finalized))

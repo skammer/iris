@@ -1,0 +1,8 @@
+[Unit]
+Description=Iris workspace SQLite backup and delivery reconciliation
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/lib/iris2/iris2_archive.py
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=180

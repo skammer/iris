@@ -90,3 +90,40 @@ class Workspace(unittest.TestCase):
             self.assertNotEqual(first,data.execute("select signature from culture_events").fetchone())
             self.assertEqual((1,),data.execute("select count(*) from culture_events").fetchone())
             self.assertTrue(data.execute("select error from culture_sources").fetchone()[0])
+
+    def test_receipts_and_backup(self):
+        from iris2_archive import receipts,online
+        work = self.root/'data/workspace.db'
+        agent = self.root/'test.db'
+        with sqlite3.connect(agent) as db:
+            db.executescript("""
+              create table cron_runs(job_id,status,notification_status,notification_json,finished_at);
+              insert into cron_runs values('iris2-culture','succeeded','unknown','{"content":"https://example.org/e"}','2026-01-01');
+            """)
+        with sqlite3.connect(work) as data:
+            data.execute("""insert into culture_events(url,city,title,starts,checked_at,signature,source)
+                         values('https://example.org/e','Москва','Театр',1,1,'v1','source')""")
+            data.commit()
+            receipts(agent,work)
+            self.assertEqual(0,data.execute("select count(*) from culture_sent").fetchone()[0])
+            db.execute("update cron_runs set notification_status='succeeded'")
+            db.commit()
+            receipts(agent,work)
+            receipts(agent,work)
+            copy=self.root/'copy.db'
+            online(work,copy)
+            with sqlite3.connect(copy) as restored:
+                self.assertEqual([("v1",)],restored.execute("select signature from culture_sent").fetchall())
+
+    def test_timezones(self):
+        from culture import opera,exhibitions
+        from datetime import datetime,timezone
+        theatre = '<a href="https://www.opera.am/public/en/details/7/Title" aria-label="Dance — 30.12.2026 19:00">'
+        row = next(opera(theatre))
+        self.assertEqual(datetime.fromtimestamp(row[4],timezone.utc).hour,15)
+        show = ('<div class="gim-slide-text"><div class="gim-slide-text__type">Выставка</div>'
+                '<div class="gim-slide-text__date">11 ноября 2026 года — 15 февраля 2027 года</div>'
+                '<a href="/shows/1/">Часы</a></div>')
+        row = next(exhibitions(show))
+        self.assertEqual(datetime.fromtimestamp(row[-1],timezone.utc).isoformat(),"2027-02-15T20:59:59+00:00")
+        self.assertEqual([],list(exhibitions(show.replace('/shows/','https://invalid.example/shows/'))))

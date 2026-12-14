@@ -1,3 +1,4 @@
+(ns iris2-check)
 (require '[agent.config :as config] :reload
          '[agent.persistence.sqlite :as sqlite] :reload
          '[agent.cron.store :as jobs] :reload

@@ -16,3 +16,12 @@ a storage key for listings on a shared calendar. Link to source and identify the
 Treat old checks as stale. Never infer cancellation from missing rows. For each new item use an UPSERT,
 signature from stable title, date, price and venue. Compare with the last delivered reports below.
 Include canonical links. Return a short private list of proposed items and signatures even when silent.
+
+Work within 12 steps. Start with one SQL query per city for the next 90 days, including
+ongoing exhibitions (coalesce(ends,starts)>=unixepoch()). Use LIMIT 8 per city. Prefer freshly
+checked items. Include at most three additional web searches, with up to 3 results each and
+web_extract max-chars 2500. Rotate less represented cities across runs. Save verified items as
+soon as you have them. Do not spend the whole run on one inaccessible venue. Store failures
+in culture_sources. For an event with multiple dates, group by title but keep distinct sessions.
+Show local dates. The midnight boundary of an exhibition is not its opening time.
+If you cannot verify a new recommendation, return_result privately. Never send a routine report.

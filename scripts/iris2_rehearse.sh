@@ -17,9 +17,10 @@ else
 fi
 "$L/vetka" graph workflows/calendar.toml
 "$L/vetka" run workflows/calendar.toml --cron '0 0 8 * * *'
-"$L/vetka" execute -f workflows/calendar.toml
-"$L/vetka" execute -f workflows/calendar.toml
-timeout -k 5 -s INT 6 "$L/vetka" daemon || test $? = 124
+for n in 1 2; do
+  "$L/vetka" execute -i iris-culture
+  timeout -k 5 -s INT 5 "$L/vetka" daemon || test $? = 124
+done
 python3 - <<'PY'
 import sqlite3
 db=sqlite3.connect('data/workspace.db')

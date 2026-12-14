@@ -92,8 +92,11 @@ def snapshot(source, dest, trees):
 def verify(source):
     manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
     data = source / "data"
-    if manifest["format"] != 1 or files(data) != manifest["files"]:
-        raise ValueError("Snapshot file mismatch")
+    actual = files(data)
+    if manifest["format"] != 1 or actual != manifest["files"]:
+        changed = sorted(k for k in set(actual) | set(manifest["files"])
+                         if actual.get(k) != manifest["files"].get(k))
+        raise ValueError(f"Snapshot file mismatch ({len(changed)}): {changed[:5]}")
     if inventory(data / "agent.db") != manifest["history"]:
         raise ValueError("History mismatch")
     return manifest
