@@ -309,3 +309,11 @@
     (is (= 0 (get-in packed [:budgets :memory :used])))
     (is (= (- (:tokens-before packed) (:tokens-after packed))
            (get-in packed [:decisions 0 :tokens])))))
+
+(deftest packed-section-costs
+  (let [packed (context-pack/pack-context
+                {:messages [{:role "system" :content "Rules" :metadata {:prompt-section {:source :autonomy}}}
+                            {:role "user" :content "State" :metadata {:prompt-section {:source :private-activity}}}
+                            {:role "user" :content "Question"}]})]
+    (is (pos? (get-in packed [:section-tokens ":autonomy"])))
+    (is (pos? (get-in packed [:section-tokens ":private-activity"])))))

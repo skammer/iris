@@ -83,6 +83,7 @@
      (str "Create, inspect, update, pause, resume, run, cancel, or delete persistent scheduled agent jobs. "
           "Run starts a background task and returns its run ID. In Telegram the task announces its result or status in this conversation. "
           "A successful run action ends the current turn with an acknowledgement. "
+          "For private iris-research creation set done-when to a verifiable criterion, next-step to the first step, and step-limit to 2–32 model calls per run. "
           "Cron schedules use schedule.expression, for example "
           "{\"kind\":\"cron\",\"expression\":\"0 9 * * 1-5\"}; never use schedule.cron or schedule.expr. "
           "Omit provider, model, and tool-profile to inherit configured cron defaults; set them only for a per-job override. "
@@ -115,6 +116,9 @@
                      {:optional true
                       :description "Per-job tool profile override. Omit to inherit the configured cron tool profile."}
                      [:maybe :string]]
+                    [:done-when {:optional true} [:string {:min 1 :max 500}]]
+                    [:next-step {:optional true} [:string {:min 1 :max 500}]]
+                    [:step-limit {:optional true} [:int {:min 2 :max 32}]]
                     [:max-occurrences {:optional true} [:maybe :int]]
                     [:revision {:optional true} [:maybe :int]]
                     [:status {:optional true} [:maybe :string]]
@@ -151,6 +155,10 @@
                        (keyword (or (:tool-profile input)
                                     (when id (:tool-profile (require-job! service id))))))))
         (throw (tools/validation-error "Use iris-research or iris-dream for new private tasks" {})))
+      (when (and (some #(contains? input %) [:done-when :next-step :step-limit])
+                 (not (and (= :create action) (cron/workspace-owner service)
+                           (:telegram-chat-id context) (= :iris-research (keyword (:tool-profile input))))))
+        (throw (tools/validation-error "Goal fields require a new private research job" {})))
       (case action
         :cancel (cron/cancel! service id)
         :list (cron/list-jobs service (cond-> {} status (assoc :status (keyword status))))
@@ -158,9 +166,15 @@
         :history (let [job (when id (require-job! service id))]
                    (cron/list-runs service (:id job) (or limit 50)))
         :preview (cron/preview service (relative-at input))
-        :create (cron/create-job! service (dissoc (relative-at input) :action :id :revision :limit :status)
-                                  {:created-by (or (:user context) "agent")
-                                   :origin (origin context)})
+        :create (let [goal? (and (cron/workspace-owner service) (:telegram-chat-id context)
+                                 (= :iris-research (keyword (:tool-profile input))))
+                      goal (merge {:request-id (:request-id context)
+                                   :done-when (:name input)}
+                                  (select-keys input [:done-when :next-step :step-limit]))]
+                  (cron/create-job! service (dissoc (relative-at input) :action :id :revision :limit :status
+                                                    :done-when :next-step :step-limit)
+                                    {:created-by (or (:user context) "agent")
+                                     :origin (cond-> (origin context) goal? (assoc :goal goal))}))
         :update (cron/update-job! service id revision (dissoc (relative-at input) :action :id :revision :limit :status))
         :pause (cron/set-status! service id :paused revision)
         :resume (cron/set-status! service id :active revision)

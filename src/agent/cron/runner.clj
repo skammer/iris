@@ -70,6 +70,7 @@
                 :allowed-tools allowed-tools
                 :allowed-actions allowed-actions
                 :context {:cron-run-id (:id run)
+                          :goal-run? (boolean (:goal snapshot))
                           :owner-session (:owner-session snapshot)
                           :private-worker? (boolean (:owner-session snapshot))
                           :permissions (set (map keyword (:permissions snapshot)))

@@ -5,6 +5,7 @@
    [agent.chat :as chat]
    [agent.chat.kernel-ops :as kernel-ops]
    [agent.chat.turn :as chat-turn]
+   [agent.cron.briefing :as briefing]
    [agent.cron.notification :as cron-notification]
    [agent.cron.schedule :as schedule]
    [agent.cron.runner :as cron-runner]
@@ -513,4 +514,49 @@
         (is (= "456" (get-in saved [:notification :target :thread-id])))
         (is (false? (get-in saved [:notification :notify-on-error])))
         (is (= "2026-08-10T09:00:00Z" (get-in saved [:schedule :anchor-at]))))
+      (finally (sqlite/close-store! store) (io/delete-file path true)))))
+
+(deftest private-goal-resumes-from-its-own-checkpoint
+  (let [{:keys [path store]} (temp-store)
+        cfg {:owner 42 :route "bot:1:42" :root "/unused"}
+        system (-> (test-system store)
+                   (assoc-in [:config :tools :workspace] cfg)
+                   (assoc-in [:config :tools :profiles :iris-research]
+                             {:permissions [:workspace] :allowed-tools [:workspace :bash :cronjob :browser]}))
+        service (:cron-service system)
+        _ (reset! (:system-ref service) system)
+        tool (:execute-fn (cron-tool/create-cronjob-tool service))
+        context {:request-id "request-1" :telegram-chat-id 42 :permissions #{:cron-manage}}
+        create {:action :create :name "New task" :tool-profile "iris-research"
+                :prompt "Find news" :done-when "Check dates" :next-step "Read feed" :step-limit 7
+                :schedule {:kind :at :at "in 2h"} :notification {:policy :never}}]
+    (try
+      (is (thrown? Exception (tool create (assoc context :delegated? true))))
+      (is (thrown? Exception (tool create (assoc context :telegram-chat-id 45))))
+      (with-redefs-fn {#'briefing/private-session (constantly "owner")}
+        (fn []
+          (let [job (tool create context)
+                id (:id job)
+                snapshot (#'cron-service/snapshot service job)
+                run (cron-store/claim-scheduled! store job {:snapshot snapshot :owner-id "first" :terminal-status :completed})
+                rid (:id run)]
+            (is (= "request-1" (get-in snapshot [:goal :request-id])))
+            (is (= 7 (:step-limit snapshot)))
+            (is (= [:workspace] (:allowed-tools snapshot)))
+            (is (str/includes? (:prompt snapshot) "Read feed"))
+            (is (str/includes? (:prompt snapshot) "Check dates"))
+            (cron-store/mark-run-started! store rid)
+            (is (:saved (cron-store/checkpoint! store rid "Continue at page 3")))
+            (is (empty? (cron-store/private-activity store 45)))
+            (is (nil? (#'chat-turn/private-activity system cfg (assoc context :telegram-thread-id 1))))
+            (is (str/includes? (#'chat-turn/private-activity system cfg context) "Continue at page 3"))
+            (is (zero? (cron-store/abandon-stale! store "2099" "first")))
+            (is (= 1 (cron-store/abandon-stale! store "2099" "second")))
+            (is (thrown? Exception (cron-store/checkpoint! store rid "Too late")))
+            (let [retry (cron-service/run-now! service id)]
+              (is (str/includes? (get-in retry [:snapshot :prompt]) "Continue at page 3"))
+              (cron-store/finish-run! store (:id retry) :succeeded {:output "Verified dates"})
+              (is (nil? (cron-store/interrupted-step store job)))
+              (is (thrown? Exception (cron-service/run-now! service id)))
+              (is (str/includes? (#'chat-turn/private-activity system cfg context) "Verified dates"))))))
       (finally (sqlite/close-store! store) (io/delete-file path true)))))

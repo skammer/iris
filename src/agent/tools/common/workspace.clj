@@ -22,13 +22,13 @@
      :workspace
      (str "Private persistent workspace. list/search/read/write/archive/history/diff/restore Markdown memory (path relative to memory, write replaces full content, restore takes Git revision). "
           "Keep MEMORY.md as map, USER.md preferences, NOW.md open commitments, interests/ and projects/ for detail. inbox/ for hypotheses. "
-          "meter reports context use. compact asks Iris to summarize on the next step. Reload originals via message_get. "
+          "In a private goal run checkpoint saves content (next step, 1500 chars max) for recovery. meter reports context use. compact asks Iris to summarize on the next step. Reload originals via message_get. "
           "sql_query and sql_execute use a separate SQLite database, one statement with ? params. Use CREATE TABLE IF NOT EXISTS and UPSERT. No ATTACH or DELETE.")
      :category :memory :operation :act :action-key :action
      :read-only-actions #{:meter :compact :diff :list :read :search :history :sql_query}
      :required-permissions #{:memory-read} :act-permissions #{:memory-write}
      :input-schema [:map {:closed true}
-                    [:action [:enum "meter" "compact" "diff" "list" "read" "search" "write" "history" "archive" "restore" "sql_query" "sql_execute"]]
+                    [:action [:enum "checkpoint" "meter" "compact" "diff" "list" "read" "search" "write" "history" "archive" "restore" "sql_query" "sql_execute"]]
                     [:path {:optional true} :string]
                     [:content {:optional true} :string]
                     [:revision {:optional true} :string]
@@ -40,6 +40,9 @@
                   (when-not (authorized? cfg context)
                     (throw (tools/permission-error #{:workspace} (:permissions context))))
                   (case (:action input)
+                    "checkpoint" (if-let [save! (and (:cron-run-id context) (:checkpoint! context))]
+                                   (save! (:content input))
+                                   (throw (tools/validation-error "Checkpoint requires a private goal run" {})))
                     "meter" (some-> (:workspace-meter context) deref)
                     "compact" (do (swap! (:workspace-meter context) assoc :compact true)
                                   {:requested true})
