@@ -40,6 +40,14 @@
     (is (str/includes? pending "style=\"danger\""))
     (is (str/includes? completed "type=\"disabled\" style=\"success\""))))
 
+(deftest truncated-input-cannot-be-authorized-from-preview
+  (doseq [ch ["a" "<"]]
+    (let [html (telegram-approvals/rich-card-html
+                {:id "long" :input {:command (apply str (repeat (if (= ch "a") 2000 900) ch))}})]
+      (is (str/includes? html "Web UI"))
+      (is (str/includes? html "ta:deny:long"))
+      (is (not (str/includes? html "ta:run:long"))))))
+
 (def permissions #{:shell-exec :cron-read :cron-manage})
 
 (defn- park-telegram! [store {:keys [input tool-name reason]}]

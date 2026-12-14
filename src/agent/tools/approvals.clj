@@ -3,6 +3,7 @@
   (:require
    [agent.magi.core :as magi]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.tools :as approval-store]
    [agent.security :as security]
    [agent.tools.core :as tools]
    [clojure.set :as set]
@@ -356,6 +357,12 @@
               (and (:wait approval)
                    (not (identical? parked-resumption (::resumption context))))
               (denied-block "Parked approval requires its original session checkpoint")
+
+              (and (:strict-effect? context) (not (:wait approval))
+                   (or (:session-id context) (:telegram-chat-id context)
+                       (not= (:user context) (:requested-by approval))
+                       (not (approval-store/consume-direct! store approval-id))))
+              (denied-block "Approval already used or outside its original scope")
 
               :else {:allow true :approval-id approval-id :reason (:decision-reason approval)}))
 

@@ -42,10 +42,16 @@
        (truncate (json/generate-string (:input approval) {:pretty true})
                  input-preview-chars)))
 
+(defn- complete-preview? [approval]
+  (and (<= (count (json/generate-string (:input approval) {:pretty true})) input-preview-chars)
+       (<= (count (tool-display/escape-html (approval-details approval))) 3000)))
+
 (defn card-html [approval]
   (str "Tool approval required\n"
        "Tool: " (tool-display/escape-html (:tool-name approval)) "\n"
-       "Reason: " (tool-display/escape-html (approval-reason approval)) "\n"
+       "Reason: " (tool-display/escape-html-truncated (approval-reason approval) 300) "\n"
+       (when-not (complete-preview? approval)
+         "Аргументы показаны не полностью. Проверьте и подтвердите вызов в Web UI.\n")
        (when-let [{:keys [decision reason]} (:magi-review approval)]
          (str "MAGI · " (tool-display/escape-html (name decision))
               " — " (tool-display/escape-html-truncated reason 600) "\n"))
@@ -54,7 +60,7 @@
        "</blockquote>"))
 
 (defn- rich-buttons-html
-  [approval-id status]
+  [approval-id status complete?]
   (if status
     (let [[label style] (case status
                           :running ["Running" "primary"]
@@ -66,9 +72,10 @@
            label
            "</tg-button></tg-button-row>"))
     (str "<tg-button-row align=\"left\">"
-         "<tg-button type=\"callback_data\" style=\"success\" data=\""
+         (when complete?
+           (str "<tg-button type=\"callback_data\" style=\"success\" data=\""
          (callback-data :run approval-id)
-         "\">Approve &amp; run</tg-button>"
+         "\">Approve &amp; run</tg-button>"))
          "<tg-button type=\"callback_data\" style=\"danger\" data=\""
          (callback-data :deny approval-id)
          "\">Deny</tg-button>"
@@ -78,13 +85,17 @@
   ([approval] (rich-card-html approval nil))
   ([approval status]
    (str (card-html approval) "\n\n"
-        (rich-buttons-html (:id approval) status))))
+        (rich-buttons-html (:id approval) status (complete-preview? approval)))))
 
 (defn keyboard [approval-id]
   {:inline_keyboard [[{:text "Approve & run"
                        :callback_data (callback-data :run approval-id)}
                       {:text "Deny"
                        :callback_data (callback-data :deny approval-id)}]]})
+
+(defn- card-keyboard [approval]
+  (cond-> (keyboard (:id approval))
+    (not (complete-preview? approval)) (update-in [:inline_keyboard 0] subvec 1)))
 
 (defn send-card!
   [system config opts chat-id approval]
@@ -99,9 +110,9 @@
                             token cid text reply-markup)))]
     (if-let [enqueue! (:enqueue-interaction! opts)]
       (enqueue! :approval (:id approval)
-                (cond-> {:text (card-html approval) :markup (keyboard (:id approval)) :approval-id (:id approval)}
+                (cond-> {:text (card-html approval) :markup (card-keyboard approval) :approval-id (:id approval)}
                   rich? (assoc :rich (rich-card-html approval))))
-      (let [legacy! #(send-legacy! chat-id (card-html approval) (keyboard (:id approval)))
+      (let [legacy! #(send-legacy! chat-id (card-html approval) (card-keyboard approval))
             sent (if rich?
                    (tg-api/deliver-rich-chunks! [(rich-card-html approval)]
                                                 (fn [_ chunk] (send-rich! chat-id chunk))
@@ -224,6 +235,9 @@
     (cond
       (not= :waiting (:phase wait))
       (ack! (if (= :approval-denied (:error-type wait)) "Already denied." "Already handled."))
+
+      (and (= action :run) (not (complete-preview? (tool-approvals/get-request store approval-id))))
+      (ack! "Проверьте полные аргументы в Web UI.")
 
       (= action :deny)
       (let [{:keys [already?]} (ensure-denied! store approval-id actor*)]

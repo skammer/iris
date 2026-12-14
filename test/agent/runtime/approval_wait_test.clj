@@ -115,7 +115,7 @@
                   {:approval-id (:id approval) :session-id session})
                 (finally (sqlite/close-store! store))))
             store (sqlite/create-store {:path path})
-            system (fixture-system store execute)]
+            system (assoc-in (fixture-system store execute) [:tool-registry :authority] {:owner 1234})]
         (try
           (approvals/approve! store approval-id "operator" "reviewed")
           (is (= :approval-invalid

@@ -12,6 +12,7 @@
    [agent.telemetry.observer :as telemetry-observer]
    [agent.tools.approvals :as tool-approvals]
    [agent.tools.bundles :as bundles]
+   [agent.tools.authority :as authority]
    [agent.tools.common.cron :as cron-tool]
    [agent.tools.common.discovery :as discovery]
    [agent.tools.common.fs :as fs]
@@ -238,6 +239,9 @@
                                                    :result result}}))
                                      hook)})]
      (cond-> registry
+       (get-in cfg [:workspace :root])
+       (assoc :authority (authority/load-policy (:workspace cfg)))
+
        true
        (tools/register-tool (discovery/create-search-tool))
 

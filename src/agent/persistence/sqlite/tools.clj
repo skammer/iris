@@ -110,5 +110,14 @@
                                     WHERE approval_id=? AND phase='waiting'" decided-at approval-id]))))))
   (get-tool-approval store approval-id))
 
+(defn consume-direct! [store id]
+  (common/with-connection
+    store
+    (fn [conn]
+      (= 1 (common/execute! conn
+             ["UPDATE tool_approvals SET status='consumed'
+               WHERE id=? AND status='approved'
+               AND NOT EXISTS (SELECT 1 FROM approval_waits WHERE approval_id=?)" id id])))))
+
 (defn count-tool-approvals [store]
   (common/count-rows store (count-tool-approvals-sqlvec)))
