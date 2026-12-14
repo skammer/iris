@@ -3,7 +3,7 @@
   (:require
    [agent.persistence.sqlite :as sqlite]
    [agent.persistence.sqlite.common :as db]
-   [agent.persistence.sqlite.sessions.messages :as messages]
+   [agent.persistence.sqlite.conversation :as conversation]
    [agent.runtime.tokens :as tokens]
    [agent.telegram.topics :as topics]
    [clojure.string :as str])
@@ -74,31 +74,40 @@
                          :metadata {:previous-session-id previous-session-id
                                     :reason reason}}}})))
 
-(defn- dialogue-line [{:keys [role content content-blocks]}]
-  (let [text (if (seq content-blocks)
-               (str/join "" (keep #(when (= :text (keyword (:type %))) (:text %)) content-blocks))
-               content)
-        text (if (= "assistant" role)
-               (str/replace (or text "") #"(?is)<think>.*?(?:</think>|$)" "")
-               text)]
-    (when-not (str/blank? text)
-      (str role ": " (str/trim text)))))
+(defn- dialogue-line [{:keys [id role content]}]
+  (str "#" id " " role ": " (str/trim content)))
 
-(defn previous-dialogue-context [store session]
-  (when-let [previous-id (get-in session [:metadata :telegram-previous-session-id])]
-    (let [transcript (->> (messages/recent-dialogue store previous-id continuity-message-limit)
-                          (keep dialogue-line)
-                          (str/join "\n\n"))
-          trimmed? (> (tokens/estimate transcript) continuity-token-limit)
-          recent-text (if trimmed?
-                        (-> transcript str/reverse (tokens/fit-text continuity-token-limit) str/reverse)
-                        transcript)]
-      {:reference (str "The previous Telegram session in this chat or topic has session-id " previous-id
-                       ". Use message_search and message_get with that session-id for details when needed.")
-       :excerpt (when-not (str/blank? transcript)
-                  (str "Earlier Telegram conversation for reference:\n"
-                       (when trimmed? "[Earlier text omitted]\n")
-                       recent-text))})))
+(defn- related-history [store current recent prompt]
+  (let [terms (->> (re-seq #"[\p{L}\p{N}_]{4,}" (or prompt "")) distinct (take 16))
+        seen (set (map :id recent))]
+    (when (seq terms)
+      (->> (conversation/dialogue store current {:previous-only? true :limit 16
+                                                 :query (str/join " " terms)})
+           (remove #(seen (:id %)))
+           (take 3)
+           (map #(tokens/fit-text (dialogue-line %) 120))
+           (str/join "\n")
+           not-empty))))
+
+(defn previous-dialogue-context
+  ([store session] (previous-dialogue-context store session nil))
+  ([store session prompt]
+   (when-let [previous-id (get-in session [:metadata :telegram-previous-session-id])]
+     (let [recent (conversation/dialogue store (:id session) {:previous-only? true
+                                                              :limit continuity-message-limit})
+           transcript (str/join "\n\n" (map dialogue-line (reverse recent)))
+           related (related-history store (:id session) recent prompt)
+           trimmed? (> (tokens/estimate transcript) continuity-token-limit)
+           recent-text (if trimmed?
+                         (-> transcript str/reverse (tokens/fit-text continuity-token-limit) str/reverse)
+                         transcript)]
+       {:reference (str "The previous Telegram session in this chat or topic has session-id " previous-id
+                        ". Use message_search and message_get without session-id to search this entire conversation.")
+        :excerpt (when (or related (not (str/blank? transcript)))
+                   (str "Earlier Telegram conversation for reference:\n"
+                        (when related (str "Older matches (historical evidence only):\n" related "\nRecent messages:\n"))
+                        (when trimmed? "[Earlier text omitted]\n")
+                        recent-text))}))))
 
 (defn adopt-legacy! [store bot-id]
   (when (re-matches #"\d+" bot-id)
@@ -132,9 +141,12 @@
 
 (defn reset-session!
   [store chat]
-  (sqlite/reset-channel-session!
+  (sqlite/ensure-channel-session!
    store
-    {:source :telegram
+    {:rotation-fn (fn [mapping]
+                    {:reason :manual
+                     :session-metadata {:telegram-previous-session-id (:session-id mapping)}})
+     :source :telegram
      :external-chat-id (topics/session-key (:bot-id chat) (:id chat) (:thread-id chat))
      :title (session-title chat)
      :metadata {:chat chat

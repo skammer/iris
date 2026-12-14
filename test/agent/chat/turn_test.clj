@@ -83,7 +83,8 @@
                                       {:content-blocks [{:type :thinking :text "private reasoning marker"}
                                                         {:type :tool-call :id "call" :name :edit
                                                          :arguments {:file "private arguments marker"}}
-                                                        {:type :text :text "I widened the button."}]})
+                                                        {:type :text :text "intermediate marker"}]})
+            _ (sqlite/append-message! store previous "assistant" "I widened the button.")
             _ (sqlite/append-message! store previous "tool" "private tool result marker")
             other (:session-id (telegram-sessions/ensure-session! store (assoc chat :thread-id 8) policy start))
             _ (sqlite/append-message! store other "user" "unrelated topic marker")
@@ -103,7 +104,7 @@
           (is (str/includes? sent "жжж"))
           (is (str/includes? sent "Make the button wider."))
           (is (str/includes? sent "I widened the button."))
-          (doseq [text ["private reasoning marker" "private arguments marker" "private tool result marker"
+          (doseq [text ["intermediate marker" "private reasoning marker" "private arguments marker" "private tool result marker"
                         "unrelated topic marker" "cerulean" "Session reset after inactivity."]]
             (is (not (str/includes? sent text))))
           (is (str/includes? (tools/execute-tool registry :message_search
