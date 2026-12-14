@@ -8,7 +8,6 @@
    [agent.chat.history :as chat-history]
    [agent.channels.core :as channels]
    [agent.defaults :as defaults]
-   [agent.llm.messages :as llm-messages]
    [agent.logging :as logging]
    [agent.persistence.sqlite :as sqlite]
    [agent.persistence.sqlite.approval-waits :as approval-waits]
@@ -203,14 +202,8 @@
        (= session-id (:entity-id event))
        (= "agent-end" (:event-type event))))
 
-(defn- managed-question-event? [opts payload]
-  (and (:user-answer-channel opts)
-       (contains? user-answer/tool-names
-                  (some-> (or (:tool-name payload) (get-in payload [:receipt :tool-name])) keyword))))
-
 (defn- run-chat-events!
-  [system _config opts _chat-id session-id messages stream-controls tool-call-controls
-   reply-keyboard-active?]
+  [system opts session-id messages reply-keyboard-active?]
   (let [broker-instance (or (:event-bus system) (:broker system))
         subscription (broker/subscribe! broker-instance (broker/session-events-subject session-id)
                                          {:buffer-strategy :sliding
@@ -218,13 +211,8 @@
                                           :slow-client :drop-new})
         ch (:channel subscription)
         result-ch (async/chan 1)
-        saw-delta? (atom false)
-        finalized? (atom false)
-        suppress-approval-final? (atom false)
         request-id (:request-id opts)
-        stopped? (or (:stopped? opts) (atom false))
-        finalize! (:finalize! stream-controls)
-        flush-tool-calls! (:flush! tool-call-controls)]
+        stopped? (or (:stopped? opts) (atom false))]
     (try
       (future
         (try
@@ -253,11 +241,7 @@
         (if (and result-value terminal?)
           (if-let [error (:error result-value)]
             (throw error)
-            (do
-              (when (and finalize! (not @stopped?) (not @finalized?) (not @suppress-approval-final?)
-                         (not (#{:user-answer-required :approval-required} (get-in result-value [:result :stop-reason]))))
-                (finalize! (:content (:result result-value))))
-              (:result result-value)))
+            (:result result-value))
           (let [[value port] (async/alts!! (cond-> [ch]
                                             (nil? result-value) (conj result-ch)
                                             fallback-ch (conj fallback-ch)))]
@@ -277,52 +261,6 @@
                               event))
                     payload (:payload event)]
                 (when (and (not @stopped?) event
-                           (session-event? event session-id "message-update")
-                           (string? (:delta payload)))
-                  (when flush-tool-calls! (flush-tool-calls!))
-                  (when-not (and @suppress-approval-final?
-                                 (:synthetic? payload))
-                    (reset! saw-delta? true)
-                    (when-let [on-delta (:on-delta stream-controls)]
-                      (on-delta (:delta payload)))))
-                (when (and (not @stopped?) event
-                           (session-event? event session-id "message-update")
-                           (string? (:thinking-delta payload)))
-                  (when flush-tool-calls! (flush-tool-calls!))
-                  (when-let [on-thinking-delta (:on-thinking-delta stream-controls)]
-                    (on-thinking-delta (:thinking-delta payload))))
-                (when (and (not @stopped?) event
-                           (session-event? event session-id "message-end")
-                           (:tool-turn? payload)
-                           (= "assistant" (:role payload)))
-                  (when (and (not @saw-delta?)
-                             (not (str/blank? (:content payload))))
-                    (when flush-tool-calls! (flush-tool-calls!))
-                    (when-let [on-delta (:on-delta stream-controls)]
-                      (on-delta (:content payload))))
-                  (reset! saw-delta? false))
-                (when (and (not @stopped?) event
-                           (session-event? event session-id "message-end")
-                           (:final? payload))
-                  (when flush-tool-calls! (flush-tool-calls!))
-                  (case (keyword (:stop-reason payload))
-                    :user-answer-required nil
-                    :approval-required nil
-                    ;; The final content is authoritative even if preview deltas were dropped.
-                    (when finalize! (finalize! (:content payload))))
-                  (reset! finalized? true)
-                  (reset! saw-delta? false))
-                (when (and (not @stopped?) event
-                           (session-event? event session-id "tool-execution-update")
-                           (= :approval-required (keyword (:kind payload))))
-                  (when flush-tool-calls! (flush-tool-calls!))
-                  (reset! suppress-approval-final? true))
-                (when (and (not @stopped?) event
-                           (session-event? event session-id "tool-execution-start")
-                           (not (managed-question-event? opts payload)))
-                  (when-let [on-start! (:on-start! tool-call-controls)]
-                    (on-start! payload)))
-                (when (and (not @stopped?) event
                            (session-event? event session-id "tool-execution-end")
                            (not (get-in payload [:receipt :result :user-answer-wait])))
                   (when (and (= "telegram_ask"
@@ -332,14 +270,7 @@
                              (= :ok (some-> (or (:status payload)
                                                 (get-in payload [:receipt :status]))
                                             keyword)))
-                    (reset! reply-keyboard-active? true))
-                  (when-let [on-end! (:on-end! tool-call-controls)]
-                    (on-end! {:receipt (:receipt payload)
-                              :tool-call (:tool-call payload)})))
-                (when (and (not @stopped?) event
-                           (terminal-session-event? event session-id)
-                           flush-tool-calls!)
-                  (flush-tool-calls!))
+                    (reset! reply-keyboard-active? true)))
                 (recur result-value (or terminal?
                                         (and event
                                              (terminal-session-event? event session-id))) fallback-ch))))))
@@ -364,32 +295,18 @@
           (doseq [chunk (if (zero? idx) [text] remaining)]
             (legacy! chat-id chunk)))))))
 
-(defn- activity-user-request [messages]
-  (or (->> messages
-           reverse
-           (filter chat-history/user-message?)
-           (map llm-messages/content-text)
-           (remove #(str/starts-with? % "Approved tool result."))
-           first)
-      (chat-history/latest-user-prompt messages)))
-
 (defn- queued-turn-options [system config chat request-id session-id user-id]
   (let [store (:store system)
         token (:bot-token config)
         route (assoc (tg-api/destination store (:id chat) (:thread-id chat) (:is_forum chat))
                      :session-id session-id :user-id user-id)
-        segments (atom 0)
-        summaries (atom 0)
         queue! (fn [kind key payload]
                  (let [id (security/sha256-hex
                            (pr-str [(tg-api/bot-id token) (topics/conversation-key chat)
                                     request-id kind key]))]
                    (tg-outbound/enqueue! store token route id kind payload nil)))]
     {:enqueue-interaction! queue!
-     :enqueue-reply-fn (fn [terminal? payload]
-                         (queue! :reply (if terminal? :terminal (swap! segments inc)) payload))
-     :enqueue-summary-fn (fn [payload]
-                           (queue! :summary (swap! summaries inc) payload))}))
+     :enqueue-reply-fn (fn [_ payload] (queue! :reply :terminal payload))}))
 
 (defn- deliver-result! [system config opts chat-id session-id result send!]
   (case (:stop-reason result)
@@ -404,12 +321,13 @@
                                 user-answer/public-state))]
       (tg-user-answers/deliver-question! system config opts chat-id wait))
     (when send!
-      (let [text (:content result)]
-        (send! chat-id (if (str/blank? text) "(no response)" text))))))
+      ;; Some providers put a reasoning prefix in the final text itself.
+      (let [text (str/replace (or (:content result) "")
+                              #"(?is)^(?:\s*<(think|thinking|tg-thinking)>.*?(?:</\1>|$)\s*)+" "")]
+        (when-not (str/blank? text) (send! chat-id text))))))
 
 (defn- run-turn!
-  "Shared chat-turn runner: typing indicator, draft streaming controls,
-   tool-call summaries, approval cards, and final reply delivery."
+  "Only the completed chat result is eligible for Telegram delivery."
   [system config opts chat chat-id session-id messages]
   (let [token (:bot-token config)
         reply-keyboard-active? (atom false)
@@ -425,7 +343,6 @@
                                             (-> opts (dissoc :request-id :stopped?) (assoc :loop-turn? true))
                                             chat chat-id session-id (:messages turn)))
                     :request-id request-id
-                    :preview-wire-lock (Object.)
                     :stopped? stopped?
                     :message-context (if (:handoff? opts)
                                        (:message-context opts)
@@ -444,37 +361,23 @@
                   (or (:send-message-fn opts)
                       (fn [cid text] (tg-api/send-message! token cid text)))))
         stop-typing! (atom nil)
-        stream-controls (tg-streaming/build-controls safe-telegram! system config opts chat chat-id)
+        draft (tg-streaming/draft-id chat)
         active {:request-id request-id :chat-id chat-id :session-id session-id :stopped? stopped?
-                :draft-id (:draft-id stream-controls)
-                :finalize! (when-let [finalize! (:finalize! stream-controls)]
-                             (bound-fn [] (finalize!)))}
+                :draft-id draft}
         start! (bound-fn []
                  (when-not (or @stopped? (some-> (:worker-cancelled? opts) deref))
                    (when active-tasks (swap! active-tasks assoc key active))
-                   (reset! stop-typing! (tg-streaming/start-typing-indicator! safe-telegram! system config opts chat-id))
+                   (reset! stop-typing! (tg-streaming/start-typing-indicator! safe-telegram! system config opts chat-id draft))
                    true))
-        tool-call-controls (tg-streaming/build-tool-call-controls
-                            safe-telegram!
-                            system
-                            config
-                            (assoc opts
-                                   :session-id session-id
-                                   :user-request (activity-user-request messages))
-                            chat-id
-                            stream-controls)
         result (try
-                 (run-chat-events! system config (assoc opts :start! start!) chat-id session-id messages
-                                   stream-controls tool-call-controls reply-keyboard-active?)
+                 (run-chat-events! system (assoc opts :start! start!) session-id messages reply-keyboard-active?)
                  (finally
                    (when active-tasks
                      (swap! active-tasks #(if (= active (get % key)) (dissoc % key) %)))
-                   (when-let [stop! @stop-typing!] (stop!))
-                   (when-let [stop-tool-calls! (:stop! tool-call-controls)]
-                     (stop-tool-calls!))
-                   (when-let [stop-controls! (:stop! stream-controls)]
-                     (stop-controls!))))
-        final-send! (when-not (:finalize! stream-controls) send!)]
+                   (when-let [stop! @stop-typing!] (stop!))))
+        final-send! (if draft
+                      (fn [cid text] (tg-streaming/send-final! safe-telegram! system config opts cid text))
+                      send!)]
     (when-not @stopped?
       (deliver-result! system config opts chat-id session-id result final-send!))
     result))
