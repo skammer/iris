@@ -72,7 +72,6 @@ def prepare(db, old, config, dest, resources):
         for args in (["init", "-q"], ["add", "."], ["commit", "--allow-empty", "-qm", "Import original Iris memory"]):
             subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=Iris",
                             "-c", "user.email=iris@localhost", *args], cwd=memory, check=True)
-        shutil.copyfile(resources / "workspace.py", stage / "scripts/workspace.py")
         shutil.copyfile(resources / "workspace.mjs", stage / "scripts/workspace.mjs")
         shutil.copyfile(resources / "culture.py",stage / "scripts/culture.py")
         if (resources / "calendar.wasm").is_file():

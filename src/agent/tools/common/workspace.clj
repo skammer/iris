@@ -1,9 +1,8 @@
 (ns agent.tools.common.workspace
   "Owner-scoped editable memory and a separate application database."
   (:require [agent.tools.core :as tools]
-            [cheshire.core :as json]
+            [agent.workspace.local :as local]
             [clojure.java.io :as io]
-            [clojure.java.shell :as shell]
             [clojure.string :as str]))
 
 (defn authorized? [{:keys [owner]} context]
@@ -11,13 +10,10 @@
       (and (pos-int? owner) (= owner (:telegram-chat-id context))
            (not (:telegram-thread-id context)))))
 
-(defn call! [{:keys [root python]} input]
-  (let [{:keys [exit out err]} (shell/sh (or python "python3") "-I" "-c"
-                                         (slurp (io/resource "iris2/workspace.py")) root
-                                         :in (json/generate-string input))]
-    (when-not (zero? exit)
-      (throw (tools/validation-error (str/trim err) {})))
-    (json/parse-string out true)))
+(defn call! [{:keys [root]} input]
+  (try (local/request root input)
+       (catch Exception e
+         (throw (tools/validation-error (or (.getMessage e) "Workspace error") {})))))
 
 (defn workspace-tool [cfg]
   (tools/create-tool

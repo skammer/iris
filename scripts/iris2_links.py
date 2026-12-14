@@ -6,12 +6,11 @@ import json
 import os
 from pathlib import Path
 import re
-import sys
+import subprocess
 from urllib.parse import quote,unquote
 
 
 def repair(root,apply=False):
-    from workspace import handle
     paths=json.loads((root/'import.json').read_text())['files']
     mapped={path.split('/import/',1)[1]:path for path in paths}
     if len(mapped)!=len(paths):
@@ -43,7 +42,10 @@ def repair(root,apply=False):
             if hashlib.sha256(data).hexdigest()!=paths[name]:
                 stats['manual']+=1
             elif apply:
-                handle(root,dict(action='write',path=name,content=revised))
+                jar=os.environ.get("IRIS_JAR",str(Path.home()/".local/bin/iris.jar"))
+                subprocess.run(["java","-cp",jar,"clojure.main","-m","agent.workspace.local",str(root)],
+                               input=json.dumps(dict(action="write",path=name,content=revised)),text=True,
+                               stdout=subprocess.DEVNULL,check=True,timeout=60)
                 stats['saved']+=1
     return dict(stats)
 
@@ -54,5 +56,4 @@ if __name__=='__main__':
     cli.add_argument('workspace',type=Path)
     cli.add_argument('--apply',action='store_true')
     args=cli.parse_args()
-    sys.path.insert(0,str(Path(__file__).resolve().parent))
     print(repair(args.workspace.resolve(),args.apply))

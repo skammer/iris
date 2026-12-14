@@ -13,7 +13,7 @@ if [ "$1" = miniagent ]; then
   python3 -I scripts/culture.py
   python3 -I scripts/culture.py
 else
-  node --input-type=module -e 'import {workspace} from "./scripts/workspace.mjs"; console.log(workspace({action:"sql_execute",sql:"insert into culture_events(url,city,title,starts,checked_at,signature,source) values(?,?,?,?,?,?,?)",params:["test","Москва","Тест",2100000000,1,"1","test"]}))'
+  IRIS_JAR="$L/iris.jar" node --input-type=module -e 'import {workspace} from "./scripts/workspace.mjs"; console.log(workspace({action:"sql_execute",sql:"insert into culture_events(url,city,title,starts,checked_at,signature,source) values(?,?,?,?,?,?,?)",params:["test","Москва","Тест",2100000000,1,"1","test"]}))'
 fi
 "$L/vetka" graph workflows/calendar.toml
 "$L/vetka" run workflows/calendar.toml --cron '0 0 8 * * *'

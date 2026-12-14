@@ -1,0 +1,8 @@
+[Unit]
+Description=Iris workspace SQLite backup
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/java -cp %h/.local/bin/iris.jar clojure.main -m agent.workspace.archive %h/.config/iris/data/workspace %h/.config/iris/backups/workspace
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=180

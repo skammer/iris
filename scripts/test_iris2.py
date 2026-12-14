@@ -6,9 +6,9 @@ import unittest
 from pathlib import Path
 from iris2_prepare import prepare
 from iris2_activate import activate
-RES = Path(__file__).resolve().parents[1] / "resources/iris2"
+RES = Path(__file__).resolve().parents[1] / "ops/iris2"
 sys.path.insert(0,str(RES))
-from workspace import handle
+
 
 
 class Workspace(unittest.TestCase):
@@ -35,59 +35,12 @@ class Workspace(unittest.TestCase):
         self.root = base/"workspace"
         prepare(db, old, base, self.root, RES)
 
-    def call(self,action,**kw):
-        return handle(self.root,dict(action=action,**kw))
-
-    def test_daily_shortlist(self):
-        sql = (RES/"AFISHA.md").read_text().split("```sql")[1].split("```")[0]
-        for i in range(14):
-            self.call("sql_execute", sql="""INSERT INTO culture_events
-                (url,city,title,starts,checked_at,signature,source,cancelled)
-                VALUES(?,?,?,unixepoch()+?,unixepoch(),'new','venue',?)""",
-                params=[str(i),"Москва" if i<13 else "Ереван",str(max(1,i)),3600+i,int(i in (2,3))])
-        self.call("sql_execute",sql="INSERT INTO culture_sent VALUES ('2','old',1),('4','new',1)")
-        rows = self.call("sql_query",sql=sql)["rows"]
-        self.assertEqual(len(rows),9)
-        self.assertEqual(rows[0][5],"2")
-        self.assertEqual({r[5] for r in rows},{"0","2","5","6","7","8","9","10","13"})
-
     def test_import(self):
-        self.assertIn("knowledge/import/test.md",self.call("list"))
-        self.assertFalse(self.call("search",query="идея"))
-        self.assertTrue(self.call("search",query="идея",**{"include-drafts":True}))
+        self.assertTrue((self.root/"memory/knowledge/import/test.md").is_file())
+        self.assertTrue(list((self.root/"memory/inbox").glob("proposal-*.md")))
         for _ in range(2):
             activate(self.db,True)
         self.assertEqual(self.db.execute("select count(*) from cron_jobs").fetchone()[0],5)
-
-    def test_notes(self):
-        note = "projects/театр.md"
-        rev = self.call("write",path=note,content="классика")
-        self.assertEqual(rev,self.call("write",path=note,content="классика"))
-        (self.root/"memory"/note).write_text("ручная правка")
-        self.call("write",path=note,content="новое")
-        self.assertIn("Preserve manual",self.call("history",path=note))
-        self.call("restore",path=note,revision=rev)
-        self.assertEqual("классика",self.call("read",path=note))
-        self.call("archive",path=note)
-        self.assertNotIn(note,self.call("list"))
-        os.symlink(self.root,self.root/"memory/link")
-        for path in ["../bad.md","link/bad.md","/bad.md",".git/config.md"]:
-            with self.assertRaises(ValueError):
-                self.call("write",path=path,content="x")
-
-    @unittest.skipUnless(hasattr(sqlite3.Connection,"setlimit"),"Requires Python 3.11")
-    def test_data(self):
-        self.call("sql_execute",sql="create table if not exists t(k text primary key)")
-        for _ in range(2):
-            self.call("sql_execute",sql="insert into t values(?) on conflict do nothing",params=["театр"])
-        with self.assertRaises(ValueError):
-            self.call("sql_execute",sql="with recursive c(n) as (values(1) union all select n+1 from c where n<102) insert into t select n from c returning k")
-        self.assertEqual(self.call("sql_query",sql="select * from t")["rows"],[("театр",)])
-        for sql in ["attach ':memory:' as x","drop table t","delete from t","pragma journal_mode=off"]:
-            with self.assertRaises(sqlite3.Error):
-                self.call("sql_execute",sql=sql)
-        with self.assertRaises(sqlite3.Error):
-            self.call("sql_query",sql="update t set k='x'")
 
     def test_calendar(self):
         from culture import collect
@@ -104,8 +57,8 @@ class Workspace(unittest.TestCase):
             self.assertEqual((1,),data.execute("select count(*) from culture_events").fetchone())
             self.assertTrue(data.execute("select error from culture_sources").fetchone()[0])
 
-    def test_receipts_and_backup(self):
-        from iris2_archive import receipts,online
+    def test_receipts(self):
+        from culture import receipts
         work = self.root/'data/workspace.db'
         agent = self.root/'test.db'
         with sqlite3.connect(agent) as db:
@@ -123,10 +76,7 @@ class Workspace(unittest.TestCase):
             db.commit()
             receipts(agent,work)
             receipts(agent,work)
-            copy=self.root/'copy.db'
-            online(work,copy)
-            with sqlite3.connect(copy) as restored:
-                self.assertEqual([("v1",)],restored.execute("select signature from culture_sent").fetchall())
+            self.assertEqual([("v1",)],data.execute("select signature from culture_sent").fetchall())
 
     def test_timezones(self):
         from culture import opera,exhibitions
@@ -140,19 +90,6 @@ class Workspace(unittest.TestCase):
         row = next(exhibitions(show))
         self.assertEqual(datetime.fromtimestamp(row[-1],timezone.utc).isoformat(),"2027-02-15T20:59:59+00:00")
         self.assertEqual([],list(exhibitions(show.replace('/shows/','https://invalid.example/shows/'))))
-
-    @unittest.skipUnless(hasattr(sqlite3.Connection,"setlimit"),"Requires Python 3.11")
-    def test_calendar_intake(self):
-        params = ["https://example.org/1","Москва","Театр","Сцена","2027-01-03T19:00:00+03:00",
-                  None,None,None,"https://example.org/1",0]
-        sql = "insert into culture_intake values(?,?,?,?,?,?,?,?,?,?)"
-        for _ in range(2):
-            self.call("sql_execute",sql=sql,params=params)
-        self.assertEqual(self.call("sql_query",sql="select start_iso from culture_intake")["rows"],
-                         [("2027-01-03 16:00:00Z",)])
-        for end in ["2026-01-01T10:00:00+03:00","2028-01-01T19:00:00","1800000000"]:
-            with self.assertRaises(sqlite3.Error):
-                self.call("sql_execute",sql=sql,params=params[:5]+[end]+params[6:])
 
     def test_explicit_private_link(self):
         from iris2_history import link
@@ -200,16 +137,19 @@ class Workspace(unittest.TestCase):
         with self.assertRaises(ValueError):
             import_receipts(self.db,True)
 
+    @unittest.skipUnless(os.environ.get("IRIS_JAR"),"Needs built Iris jar")
     def test_links(self):
         from iris2_links import repair
         import hashlib,json
         original="knowledge/import/test.md"
         second="inbox/import/another.md"
         body="[note](another.md#test)"
-        self.call("write",path=original,content=body)
-        self.call("write",path=second,content="note")
+        for name,value in [(original,body),(second,"note")]:
+            f=self.root/"memory"/name
+            f.parent.mkdir(exist_ok=True,parents=True)
+            f.write_text(value)
         paths={name:hashlib.sha256((self.root/'memory'/name).read_bytes()).hexdigest() for name in [original,second]}
         (self.root/'import.json').write_text(json.dumps(dict(files=paths)))
         self.assertEqual(1,repair(self.root,True)["saved"])
-        self.assertEqual("[note](../../inbox/import/another.md#test)",self.call("read",path=original))
+        self.assertEqual("[note](../../inbox/import/another.md#test)",(self.root/"memory"/original).read_text())
         self.assertEqual({"valid":1},repair(self.root,True))

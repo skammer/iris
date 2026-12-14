@@ -2,6 +2,8 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from urllib.parse import urljoin
+import contextlib
+import json
 import hashlib
 from html import unescape
 from pathlib import Path
@@ -110,8 +112,30 @@ def fetch(url=SOURCE):
         return response.read(4000000).decode("utf8")
 
 
+def receipts(history, work):
+    # A model proposal, a failed delivery or an uncertain one is not a receipt.
+    with contextlib.closing(sqlite3.connect(history.as_uri()+'?mode=ro', uri=True)) as db:
+        rows = db.execute("""SELECT notification_json,unixepoch(finished_at) FROM cron_runs
+            WHERE job_id='iris2-culture' AND notification_status='succeeded' AND status='succeeded'
+            ORDER BY finished_at DESC LIMIT 50""").fetchall()
+    if not rows:
+        return
+    with contextlib.closing(sqlite3.connect(work.as_uri()+'?mode=rw',uri=True)) as data, data:
+        data.execute("pragma trusted_schema=off")
+        for payload, sent in reversed(rows):
+            content = json.loads(payload)["content"]
+            for url, sig, title, source in data.execute(
+                    "SELECT url,signature,title,source FROM culture_events WHERE checked_at<=?",(sent,)):
+                if url in content or ('#event-' in url and source in content and title in content):
+                    data.execute("INSERT OR IGNORE INTO culture_sent VALUES(?,?,?)",(url,sig,sent))
+
+
 if __name__ == "__main__":
-    with sqlite3.connect(Path(__file__).resolve().parents[1]/"data/workspace.db", timeout=10) as db:
+    root = Path(__file__).resolve().parents[1]
+    work = root / "data/workspace.db"
+    if (root / ".calendar-scheduled").is_file():
+        receipts(root.parent / "agent.db", work)
+    with sqlite3.connect(work, timeout=10) as db:
         failures = []
         for feed in FEEDS:
             try:

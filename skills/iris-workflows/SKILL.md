@@ -6,7 +6,7 @@ description: Create, test, schedule, inspect and pause private local Vetka workf
 Use ~/.config/iris/data/workspace as cwd. Confirm the goal, source request and success condition in goals.
 Use the workspace tool for ordinary SQL. Local equivalent from cwd
 ```sh
-echo '{"action":"sql_query","sql":"select * from culture_calendar limit 10"}' | python3 -I scripts/workspace.py "$PWD"
+echo '{"action":"sql_query","sql":"select * from culture_calendar limit 10"}' | java -cp "$HOME/.local/bin/iris.jar" clojure.main -m agent.workspace.local "$PWD"
 node --input-type=module -e 'import {workspace} from "./scripts/workspace.mjs"; console.log(workspace({action:"sql_query",sql:"select 1"}))'
 ```
 Node is optional. For private AI work create cronjob with tool-profile iris-research, e.g.
