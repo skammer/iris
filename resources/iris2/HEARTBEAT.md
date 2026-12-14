@@ -1,3 +1,4 @@
+@steps 6
 Review new activity and current commitments, previous wake, time and remaining budget.
 Read NOW.md, interests and active goals if needed. Follow up on promises and consider useful
 research suggested by repeated interests. Assess current evidence rather than inventing activity.

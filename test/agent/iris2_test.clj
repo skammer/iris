@@ -2,6 +2,7 @@
   (:require [agent.tools.common.workspace :as workspace]
             [agent.tools.core :as tools]
             [agent.cron.briefing :as briefing]
+            [agent.runtime.loop :as runtime]
             [agent.persistence.sqlite.conversation :as conversation]
             [clojure.test :refer [deftest is]]))
 
@@ -41,3 +42,18 @@
             (is (= 23 (:cursor snap)))
             (is (= "s" (:owner-session snap)))
             (is (re-find #"театр" (:prompt snap)))))))))
+
+(deftest bounded-worker
+  (let [limit #'briefing/step-limit
+        plan #'runtime/worker-step
+        ctx {:result-tool? true :private-worker? true :max-steps 12
+             :planner-messages [] :tools [{:name :workspace}] :step-no 9}]
+    (is (= 12 (limit "look up an event" :iris-research)))
+    (is (= 24 (limit "file notes" :iris-dream)))
+    (is (= 6 (limit "@steps 6\nheartbeat" :iris-research)))
+    (is (= 32 (limit "@steps 500\nanything" :iris-research)))
+    (is (= 2 (limit "@steps 0\nanything" :iris-research)))
+    (is (= ctx (plan ctx)))
+    (is (= [:workspace] (mapv :name (:tools (plan (assoc ctx :step-no 10))))))
+    (is (= [:return_result] (mapv :name (:tools (plan (assoc ctx :step-no 11))))))
+    (is (= [:workspace] (mapv :name (:tools (plan (assoc ctx :step-no 11 :private-worker? false))))))))

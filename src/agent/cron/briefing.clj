@@ -9,7 +9,7 @@
 
 (defn- previous [store job-id]
   (db/with-connection store
-    #(db/select-one % ["SELECT output,finished_at,json_extract(snapshot_json,'$.cursor') AS cursor
+    #(db/select-one % ["SELECT output,finished_at,json_extract(snapshot_json,'$.asof') AS asof,json_extract(snapshot_json,'$.cursor') AS cursor
                         FROM cron_runs WHERE job_id=? AND status='succeeded'
                         ORDER BY finished_at DESC LIMIT 1" job-id] identity)))
 
@@ -38,6 +38,18 @@
                          FROM cron_runs WHERE job_id=? AND notification_status IN ('succeeded','unknown','pending')
                          ORDER BY created_at DESC LIMIT 10" (:id job)] identity)))
 
+(defn- activity [store job since now]
+  (db/with-connection store
+    #(db/select-many % ["SELECT j.name,r.status,r.finished_at FROM cron_runs r
+                         JOIN cron_jobs j ON j.id=r.job_id WHERE r.job_id<>?
+                         AND r.finished_at>? AND r.finished_at<=? AND r.status<>'skipped'
+                         AND j.tool_profile='iris-research'
+                         ORDER BY r.finished_at DESC LIMIT 10" (:id job) since now] identity)))
+
+(defn- step-limit [prompt profile]
+  (let [limit (some->> prompt (re-find #"^@steps (\d{1,3})\s") second parse-long)]
+    (max 2 (min 32 (or limit (if (= :iris-dream (keyword profile)) 24 12))))))
+
 (defn snapshot [system job]
   (let [{:keys [root route]} (get-in system [:config :tools :workspace])
         [_ file mode] (re-matches #"@prompt ([A-Z_]+\.md) (changes|wake|always)" (:prompt job))]
@@ -56,19 +68,27 @@
             wake? (= mode "wake")
             now (Instant/now)
             hour (.getHour (ZonedDateTime/ofInstant now (ZoneId/of (:timezone job))))
+            asof (str now)
+            events (when wake? (activity store job (or (:asof prior) (:finished_at prior) "") asof))
+            task (if file (read-prompt root file) (:prompt job))
+            limit (step-limit task (:tool-profile job))
             last-run (some-> (:finished_at prior) Instant/parse)
             minutes (some->> (:output prior) (re-find #"(?m)^wake_minutes=(\d{1,4})\s*$") second parse-long)
             delay (min 1440 (max 30 (or minutes 180)))
             skip? (or (and changes? (empty? rows))
                       (and wake? (or (not (<= 9 hour 21))
-                                     (and last-run (.isAfter (.plusSeconds last-run (* 60 delay)) now)))))]
+                                     (and (empty? events) last-run (.isAfter (.plusSeconds last-run (* 60 delay)) now)))))]
         (private-target! (get-in system [:config :tools :workspace]) (get-in job [:notification :target]))
         (when-not session
           (throw (ex-info "Private conversation unavailable" {:type :missing-owner})))
         {:cursor (or (:id (last rows)) cursor)
          :skip-idle (boolean skip?)
+         :asof asof
+         :step-limit limit
          :owner-session session
-         :prompt (str (if file (read-prompt root file) (:prompt job))
+         :prompt (str (str/replace-first task #"^@steps \d{1,3}\s+" "")
+                      "\nBudget: " limit " model calls including final return_result. Finish early. "
+                      "Do not repeat a failed source. Workspace meter reports accumulated usage."
                       "\nPrevious successful run: " (:finished_at prior) "\n"
                       (tokens/fit-text (or (:output prior) "") 240)
                       "\nNew messages for reference only. Use message_get for full text.\n"
@@ -78,10 +98,5 @@
                         (str "\nPrior delivered or uncertain reports, never repeat blindly:\n"
                              (tokens/fit-text (pr-str (recent-deliveries store job)) 1400)))
                       (when wake?
-                        (str "\nRecent background activity: "
-                             (db/with-connection store
-                               #(db/select-many % ["SELECT j.name,r.status,r.finished_at FROM cron_runs r
-                                                    JOIN cron_jobs j ON j.id=r.job_id WHERE r.job_id<>?
-                                                    AND r.finished_at IS NOT NULL AND r.finished_at>?
-                                                    ORDER BY r.finished_at DESC LIMIT 10"
-                                                  (:id job) (or (:finished_at prior) "")] identity)))))}))))
+                        (str "\nWake reason: " (if (seq events) "completed research" "timer")
+                             "\nActivity since prior wake: " (pr-str events))))}))))

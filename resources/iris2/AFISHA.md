@@ -1,3 +1,4 @@
+@steps 12
 Goal: discover exhibitions, theatre, concerts and cultural events in Moscow, St Petersburg, Minsk,
 Tbilisi, Yerevan, Almaty, Astana, Baku and Tashkent. Read interests/culture.md and USER.md.
 Use workspace sql_query to inspect culture_events (city,title,url,starts,ends,venue,price,description,

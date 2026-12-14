@@ -272,6 +272,7 @@
                                            :session-id session-id
                                            :cancellation-token cancellation-token
                                            :overflow-retry? overflow-retry?
+                                           :prior-usage (:usage ctx)
                                            :step step-no})
         context-pack (cond
                        (vector? context-pack-raw) {:messages context-pack-raw}
@@ -357,6 +358,18 @@
                        (throw e))))]
         {:step step :planner-visible-messages planner-visible-messages :allowed-tools allowed-tools
          :discoverable-tools (:discoverable-tools routed)}))))
+
+(defn- worker-step [ctx]
+  (if (and (:private-worker? ctx) (:result-tool? ctx))
+    (let [left (- (:max-steps ctx) (:step-no ctx))]
+      (cond-> ctx
+        (= left 1) (assoc :tools [result-tool/tool] :active-tools [])
+        (<= left 2) (update :planner-messages conj
+                            {:role "user"
+                             :content (if (= left 1)
+                                        "Private worker budget exhausted. Only return_result is available. Report verified work and any remaining gaps now."
+                                        "One work step remains before return_result. Finish writes or stage any justified update now.")})))
+    ctx))
 
 (defn- plan-turn! [{:keys [fallback-messages attempt-visible? discard-pending-deltas! take-steering!]
                    :as ctx}]
@@ -690,7 +703,7 @@
                   _ (discard-pending-deltas!)
                   _ (runtime-events/emit! event-sink :message-start base {:role "assistant" :step step-no})
                   {:keys [step planner-visible-messages allowed-tools discoverable-tools]}
-                  (plan-turn! (merge ctx turn))
+                  (plan-turn! (worker-step (merge ctx turn)))
                   _ (cancel/throw-if-cancelled! cancellation-token)
                   llm-response0 (:llm-response step)
                   step* (-> step (turn-policy/strip-respond-when-mixed llm-response0)

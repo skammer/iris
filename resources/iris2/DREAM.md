@@ -1,3 +1,4 @@
+@steps 24
 Review the new private dialogue supplied below. Consult older messages by ID when needed.
 Check your memory map and related files. Write clear preferences and corrections directly,
 merge repeated knowledge, archive stale notes, keep MEMORY.md short and NOW.md current.

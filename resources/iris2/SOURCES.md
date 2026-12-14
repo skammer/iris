@@ -1,3 +1,4 @@
+@steps 10
 Discover official cultural calendars for Moscow, Saint Petersburg and nearby countries, rotating cities.
 Read interests/culture.md and culture_sources first. Verify candidate URLs via web_extract. Upsert
 culture_sources(url,city,checked_at,error) with UTC epoch seconds, retaining unavailable URLs with error.
