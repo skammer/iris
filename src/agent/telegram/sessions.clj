@@ -92,17 +92,18 @@
 (defn previous-dialogue-context
   ([store session] (previous-dialogue-context store session nil))
   ([store session prompt]
-   (when-let [previous-id (get-in session [:metadata :telegram-previous-session-id])]
-     (let [recent (conversation/dialogue store (:id session) {:previous-only? true
+   (when-let [current (:id session)]
+     (let [previous-id (get-in session [:metadata :telegram-previous-session-id])
+           recent (conversation/dialogue store current {:previous-only? true
                                                               :limit continuity-message-limit})
            transcript (str/join "\n\n" (map dialogue-line (reverse recent)))
-           related (related-history store (:id session) recent prompt)
+           related (when (seq recent) (related-history store current recent prompt))
            trimmed? (> (tokens/estimate transcript) continuity-token-limit)
            recent-text (if trimmed?
                          (-> transcript str/reverse (tokens/fit-text continuity-token-limit) str/reverse)
                          transcript)]
-       {:reference (str "The previous Telegram session in this chat or topic has session-id " previous-id
-                        ". Use message_search and message_get without session-id to search this entire conversation.")
+       {:reference (str (when previous-id (str "The previous Telegram session in this chat or topic has session-id " previous-id ". "))
+                        "Use message_search and message_get without session-id to search this entire conversation.")
         :excerpt (when (or related (not (str/blank? transcript)))
                    (str "Earlier Telegram conversation for reference:\n"
                         (when related (str "Older matches (historical evidence only):\n" related "\nRecent messages:\n"))

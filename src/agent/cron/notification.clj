@@ -6,6 +6,8 @@
    [agent.logging :as logging]
    [agent.persistence.sqlite.requests :as requests]
    [agent.telegram.outbound :as outbound]
+   [agent.telegram.api :as tg-api]
+   [agent.telegram.topics :as topics]
    [clojure.string :as str]))
 
 (def policies #{:never :always :agent})
@@ -69,7 +71,11 @@
   (let [db (:store system)
         adapter-name (some-> (:adapter target) keyword)
         adapter (channels/get-adapter (:channel-adapter-registry system) adapter-name)
-        payload {:content content :target target}]
+        token (get-in system [:config :channel-adapters :telegram :bot-token])
+        payload (cond-> {:content content :target target}
+                  (and token (= :telegram adapter-name))
+                  (assoc :route (str (topics/session-key (tg-api/bot-id token)
+                                                        (:recipient target) (:thread-id target)))))]
     (if adapter
       (let [owner (requests/new-owner)]
         (when (store/prepare-notification! db run-id :pending (assoc payload :delivery-owner owner))

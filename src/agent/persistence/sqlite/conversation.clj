@@ -8,15 +8,24 @@
 ;; UNION ends cycles in damaged metadata. A live mapping in another chat is
 ;; always a boundary, as is a change of project.
 (def ^:private lineage
-  "WITH RECURSIVE chain(id, previous, project) AS (
+  "WITH RECURSIVE root AS (
+     SELECT s.id,cs.route,json_extract(s.metadata_json,'$.project-id') AS project
+     FROM sessions s LEFT JOIN conversation_sessions cs ON cs.session_id=s.id
+     WHERE s.id=? AND s.kind='chat'
+   ), chain(id, previous, project) AS (
      SELECT id, json_extract(metadata_json, '$.telegram-previous-session-id'),
             json_extract(metadata_json, '$.project-id')
-     FROM sessions WHERE id = ? AND kind = 'chat'
+     FROM sessions WHERE kind='chat' AND id IN (
+       SELECT id FROM root UNION SELECT cs.session_id FROM conversation_sessions cs
+       JOIN root ON root.route=cs.route)
+       AND json_extract(metadata_json,'$.project-id') IS (SELECT project FROM root)
      UNION
      SELECT s.id, json_extract(s.metadata_json, '$.telegram-previous-session-id'), c.project
      FROM chain c JOIN sessions s ON s.id = c.previous
      WHERE s.kind = 'chat' AND json_extract(s.metadata_json, '$.project-id') IS c.project
        AND NOT EXISTS (SELECT 1 FROM channel_session_mappings WHERE session_id = s.id)
+       AND NOT EXISTS (SELECT 1 FROM conversation_sessions cs WHERE cs.session_id=s.id
+                       AND cs.route IS NOT (SELECT route FROM root))
    ) ")
 
 (defn member? [store current target]
@@ -36,6 +45,7 @@
      JOIN session_entries e ON e.id = b.id AND e.session_id = b.session_id
      WHERE e.parent_id IS NOT NULL
    )
+   , visible AS (
    SELECT m.id, m.role, m.session_id, m.created_at, m.content, s.title, e.payload_json
    FROM branch b JOIN session_entries e ON e.id = b.id AND e.session_id = b.session_id
    JOIN messages m ON m.id = json_extract(e.payload_json, '$.message-id') AND m.session_id = b.session_id
@@ -46,7 +56,13 @@
            SELECT 1 FROM json_each(e.payload_json, '$.content-blocks')
            WHERE json_extract(value, '$.type') IN ('text','image','audio','video','file')))
      AND NOT EXISTS (SELECT 1 FROM json_each(e.payload_json, '$.content-blocks')
-                     WHERE json_extract(value, '$.type') = 'tool-call') ")
+                     WHERE json_extract(value, '$.type') = 'tool-call')
+   UNION ALL
+   SELECT -r.seq,'assistant',root.id,r.delivered_at,r.content,'Delivered update','{}'
+   FROM conversation_reports r JOIN root ON root.route=r.route
+   WHERE root.project IS NULL AND ? IS NULL
+   )
+   SELECT * FROM visible m WHERE 1=1 ")
 
 (defn- visible [{:keys [id role session_id created_at content title payload_json]}]
   (let [blocks (:content-blocks (db/parse-json-string payload_json))
@@ -68,16 +84,16 @@
           fts (db/fts5-query query)
           filters (cond-> []
                     id (conj ["m.id = ?" id])
-                    before-id (conj ["(m.created_at, m.id) < (SELECT created_at, id FROM messages WHERE id = ? AND session_id IN (SELECT id FROM chain))" before-id])
-                    after-id (conj ["(m.created_at, m.id) > (SELECT created_at, id FROM messages WHERE id = ? AND session_id IN (SELECT id FROM chain))" after-id])
+                    before-id (conj ["(m.created_at, m.id) < (SELECT created_at, id FROM visible WHERE id = ?)" before-id])
+                    after-id (conj ["(m.created_at, m.id) > (SELECT created_at, id FROM visible WHERE id = ?)" after-id])
                     since (conj ["m.created_at >= ?" (util/message-time (java.time.Instant/parse since))])
                     until (conj ["m.created_at < ?" (util/message-time (java.time.Instant/parse until))])
-                    fts (conj ["m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)" fts])
+                    fts (conj ["(m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) OR (m.id<0 AND instr(lower(m.content),lower(?))>0))" fts query])
                     (and (not fts) (not (str/blank? query))) (conj ["instr(m.content, ?) > 0" query]))
           sql (str lineage active
                    (apply str (map #(str " AND " (first %)) filters))
                    (if after-id " ORDER BY m.created_at ASC, m.id ASC" " ORDER BY m.created_at DESC, m.id DESC") " LIMIT ?")
-          params (into [sql current session-id session-id exclude exclude] (map second filters))]
+          params (into [sql current session-id session-id exclude exclude session-id] (mapcat rest filters))]
       (db/with-connection store
         #(into [] (keep visible)
                (db/select-many % (conj params (db/bounded-limit limit 20 100)) identity))))))
