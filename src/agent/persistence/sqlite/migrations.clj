@@ -159,6 +159,11 @@
     :id "029-telegram-work"
     :name "telegram-work"
     :up-resource "agent/persistence/sqlite/migrations/029-telegram-work.up.sql"
+    :irreversible? true}
+   {:version 30
+    :id "030-conversations"
+    :name "conversations"
+    :up-resource "agent/persistence/sqlite/migrations/030-conversations.up.sql"
     :irreversible? true}])
 
 (defn descriptor-by-version [version]
