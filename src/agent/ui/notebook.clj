@@ -1,6 +1,7 @@
 (ns agent.ui.notebook
   "Read-only browser for workspace Markdown and background work."
   (:require [agent.cron.store :as cron]
+            [agent.memory.vault.format :as note-format]
             [agent.tools.common.workspace :as workspace]
             [agent.ui.render :as ui]
             [agent.workspace.notes :as notes]
@@ -29,7 +30,7 @@
        (when (seq query) (str "&q=" (ui/url-encode query)))))
 
 (defn- nav [tab path query active?]
-  {:type "button" :aria-pressed (str (boolean active?))
+  {:type "button" :class (when active? "active") :aria-pressed (str (boolean active?))
    :data-url (url tab path query)
    "data-on:click" "@get(el.dataset.url)"})
 
@@ -37,12 +38,18 @@
 (def ^:private folders {"inbox" "Входящие" "archive" "Архив" "interests" "Интересы"
                         "knowledge" "Знания" "people" "Люди" "projects" "Проекты" "journal" "Дневник"})
 
+(defn- file-label [path]
+  (let [filename (last (str/split path #"/"))]
+    (if-let [[_ slug] (re-matches #"mem_[0-9a-f]{12,}-(.+)\.md" filename)]
+      (str/replace slug "-" " ")
+      filename)))
+
 (defn- file-row [selected query path snippet]
   [:button.nb-file (assoc (nav "notes" path query (= selected path))
                           :title path :data-note path)
    (icon :file)
-   [:span (or (fixed path) (if (seq query) path (last (str/split path #"/"))))
-    (when-let [caption (or snippet (when (fixed path) path))]
+   [:span (or (fixed path) (file-label path))
+    (when-let [caption (or snippet (when (or (seq query) (fixed path)) path))]
       [:small caption])]])
 
 (defn- tree [selected paths]
@@ -50,10 +57,11 @@
     (for [[folder entries] (sort-by (fn [[dir]] [(case dir "inbox" 1 "archive" 2 0) dir]) groups)]
       [:details.memory-tree-folder.nb-folder
        {:open (boolean (some #{selected} entries))}
-       [:summary (icon :arrow) (icon :folder) [:span (get folders folder folder)] [:small (count entries)]]
+       [:summary (icon :arrow) (icon :folder) [:span (get folders folder folder)] [:small.count-badge (count entries)]]
        (for [path entries]
          [:div.nb-child (file-row selected nil path
-                                  (when (> (count (str/split path #"/")) 2) path))])])))
+                                  (when (> (count (str/split path #"/")) 2)
+                                    (subs path 0 (str/last-index-of path "/"))))])])))
 
 (defn- catalogue [cfg paths selected query]
   (let [search? (seq query)
@@ -70,7 +78,7 @@
                :placeholder "Поиск по памяти" :maxlength 160 :value query}]
       (when search? [:button (assoc (nav "search" selected nil false) :aria-label "Сбросить поиск") "×"])]
      [:div.nb-tree {:id (str "note-list-" (hash query))}
-      [:div.nb-label (if search? "Результаты" "Файлы") [:span (count matches)]]
+      [:div.nb-label (if search? "Результаты" "Файлы") [:span.count-badge (count matches)]]
       (if search?
         (if (seq matches)
           (for [path matches] (file-row selected query path (hits path)))
@@ -101,10 +109,11 @@
 
 (defn- document-body [content path paths]
   ;; Only known local note links can be translated to internal navigation.
-  (let [known (set paths)
+  (let [{:keys [body frontmatter]} (note-format/parse-note-content content path)
+        known (set paths)
         folder (subs path 0 (str/last-index-of (str "/" path) "/"))]
     (ui/message-content
-     (str/replace content #"(?<!!)\[([^\]\n]+)\]\(([^()\n]+\.md)\)"
+     (str/replace (if (seq frontmatter) body content) #"(?<!!)\[([^\]\n]+)\]\(([^()\n]+\.md)\)"
                   (fn [[original label target]]
                     (if-let [dest (or (known (str folder target)) (known target))]
                       (str "[" label "](#note-" (ui/url-encode dest) ")")
@@ -115,9 +124,9 @@
    [:header.nb-bar
     [:button.nb-mobile {:type "button" "data-on:click" "el.closest('#memory-workspace').toggleAttribute('data-browse')"
                         :aria-label "Открыть список файлов"} (icon :folder)]
-    [:strong {:title selected} (or selected "Нет заметок")]
+    [:strong {:title selected} (if selected (file-label selected) "Нет заметок")]
     (when selected
-      [:div.nb-actions
+      [:div.nb-actions.ui-segmented
        (for [[mode label glyph] [["notes" "Текст" :book] ["source" "Исходник" :source] ["history" "История" :clock]]]
          [:button (assoc (nav mode selected query (= tab mode)) :aria-label label :title label)
           (icon glyph) [:span label]])])]
@@ -172,7 +181,7 @@
         [:details.nb-run
          [:summary (icon :arrow)
           [:strong (or (:name snapshot) "Задача")]
-          [:span.nb-state {:data-state (name status)} (get statuses status (name status))]
+          [:span.nb-state.badge {:data-state (name status)} (get statuses status (name status))]
           (stamp created-at)]
          [:div.nb-outcome
           [:small (if-let [n (:tokens usage)] (str (ui/format-tokens n) " токенов") "Расход не указан")
@@ -196,7 +205,7 @@
         (= tab "search") (assoc :data-browse "true"))
       [:header.nb-head
        [:h2 "Память"]
-       [:nav {:aria-label "Разделы памяти"}
+       [:nav.ui-segmented {:aria-label "Разделы памяти"}
         [:button (nav "notes" selected query (not activity?)) (icon :book) "Заметки"]
         [:button (nav "activity" selected query activity?) (icon :pulse) "Фоновая работа"]]]
       (if activity?
