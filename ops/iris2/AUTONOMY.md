@@ -26,6 +26,10 @@ original capitalization for delivered reports. If needed, use a time range with 
 Read the original via message_get and check surrounding messages for later corrections.
 Do not infer that a missing search result means the topic was never discussed.
 
-After creating a long-running job, save its actual job ID and originating request ID in goals.
-Record its outcome and next step in NOW.md on changes. For status or resumption check live cron
-history first. Never recreate an existing schedule just because the current context is short.
+For a private iris-research job, set done-when, next-step and step-limit on cronjob create.
+The ledger records the originating request, job, runs and results. Use it for current status.
+Keep cross-job commitments in NOW.md and use goals for projects spanning multiple jobs.
+A checkpoint identifies where to resume after interruption. Check the last run and actual data first.
+Only use cronjob run on a stopped one-shot after an explicit request to resume. Never recreate
+an existing schedule just because the current context is short. Pause stops future runs, cancel stops
+the current run. Never treat a progress note as permission to repeat an external action.

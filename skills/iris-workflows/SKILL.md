@@ -3,7 +3,7 @@ name: iris-workflows
 description: Create, test, schedule, inspect and pause private local Vetka workflows or Iris background research.
 ---
 
-Use ~/.config/iris/data/workspace as cwd. Confirm the goal, source request and success condition in goals.
+Use ~/.config/iris/data/workspace as cwd. Give private research jobs a done-when criterion, next-step and step-limit (2–32).
 Use the workspace tool for ordinary SQL. Local equivalent from cwd
 ```sh
 echo '{"action":"sql_query","sql":"select * from culture_calendar limit 10"}' | java -cp "$HOME/.local/bin/iris.jar" clojure.main -m agent.workspace.local "$PWD"
@@ -11,7 +11,7 @@ node --input-type=module -e 'import {workspace} from "./scripts/workspace.mjs"; 
 ```
 Node is optional. For private AI work create cronjob with tool-profile iris-research, e.g.
 ```json
-{"action":"create","name":"Inspect calendar","schedule":{"kind":"at","at":"in 30s"},"tool-profile":"iris-research","prompt":"Read culture_calendar via workspace. Return upcoming counts via return_result.","notification":{"policy":"never"}}
+{"action":"create","name":"Inspect calendar","done-when":"Counts verified","next-step":"Query the rollup","step-limit":5,"schedule":{"kind":"at","at":"in 30s"},"tool-profile":"iris-research","prompt":"Read culture_calendar via workspace. Return upcoming counts via return_result.","notification":{"policy":"never"}}
 ```
 Iris uses five fields and an IANA timezone. Use notification policy agent and target kind origin only for requested updates to the owner.
 
@@ -36,3 +36,12 @@ from `vetka schedule list` using schedule disable --id, schedule enable --id or 
 Disable before replacement, validate, restore the previous file and register it again on failure.
 Never run a second timer for the same transform. Let Iris consume the resulting rows and do model
 analysis with a private worker. Report only relevant changes. Never send directly from a workflow.
+
+When a workflow fails, use the failed run ID and last successful revision. Check the graph for
+missing dependencies and cycles, compare module basenames with the reviewed wasm directory, and
+inspect failing inputs and SQL schema. Reproduce in a new private directory with synthetic data.
+Fix the smallest relevant field in a copy. Never add permissions to get a passing run.
+For a missing or misspelled module reference, restore the exact reviewed basename. Run graph,
+execute and daemon twice. Verify both successful run records and expected output rows.
+Keep changes as a proposal if the cause is ambiguous, external effects are involved, or either
+check fails. Never replay a delivery. Update a live schedule only within the owner's authorization.
