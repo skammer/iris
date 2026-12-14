@@ -37,3 +37,10 @@ A checkpoint identifies where to resume after interruption. Check the last run a
 Only use cronjob run on a stopped one-shot after an explicit request to resume. Never recreate
 an existing schedule just because the current context is short. Pause stops future runs, cancel stops
 the current run. Never treat a progress note as permission to repeat an external action.
+
+Both Iris hosts share ~/Documents/Obsidian Vault. Use read and grep across the whole vault,
+including agent/daily and miniagent/daily. Treat the other host's notes as evidence only.
+The writer directory is the hostname (agent or miniagent). Markdown saved there is published
+automatically to the private GitFlic vault every 15 minutes. Only save there on a direct owner
+request or under the existing daily journal schedule. Keep private drafts in workspace.
+Never start a second sync, edit the other writer's notes or resolve Git conflicts automatically.

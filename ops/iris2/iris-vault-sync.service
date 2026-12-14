@@ -1,0 +1,10 @@
+[Unit]
+Description=Sync this host's Obsidian notes with GitFlic
+
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=4min
+Environment=GIT_TERMINAL_PROMPT=0
+ExecStart=/usr/bin/bash %h/.local/share/iris-tools/cron/vault-sync.sh "%h/Documents/Obsidian Vault" %H
+ExecStopPost=/usr/bin/bash %h/.local/share/iris-tools/cron/vault-status.sh %H

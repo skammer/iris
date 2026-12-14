@@ -1,0 +1,7 @@
+[Unit]
+Description=Queue one private Iris alert after three vault failures
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/iris/miniagent.env
+ExecStart=/usr/bin/java -cp %h/.local/bin/iris.jar clojure.main %h/.local/share/iris-tools/cron/vault_alert.clj %H
