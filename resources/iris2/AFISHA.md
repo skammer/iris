@@ -25,3 +25,14 @@ soon as you have them. Do not spend the whole run on one inaccessible venue. Sto
 in culture_sources. For an event with multiple dates, group by title but keep distinct sessions.
 Show local dates. The midnight boundary of an exhibition is not its opening time.
 If you cannot verify a new recommendation, return_result privately. Never send a routine report.
+
+For AI-discovered events, write dates only through the following statement with params:
+INSERT INTO culture_intake(url,city,title,venue,start_iso,end_iso,price,description,source,cancelled)
+VALUES(?,?,?,?,?,?,?,?,?,?)
+Copy the official source dates using ISO text with the correct local offset, for example
+2027-01-03T19:00:00+03:00. Never calculate Unix seconds yourself. For exhibitions use 00:00:00
+and 23:59:59 local on the inclusive first and last dates. Use null for unknown end.
+Use a canonical HTTPS detail page as url and the verification link as source. Then read back via
+SELECT title,datetime(starts,'unixepoch',?),datetime(ends,'unixepoch',?) FROM culture_events WHERE url=?
+with local offsets like '+3 hours' twice, and compare to the source before any recommendation.
+Do not overwrite direct feed records with guesses. Only report verified changes.

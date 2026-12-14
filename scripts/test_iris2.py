@@ -127,3 +127,76 @@ class Workspace(unittest.TestCase):
         row = next(exhibitions(show))
         self.assertEqual(datetime.fromtimestamp(row[-1],timezone.utc).isoformat(),"2027-02-15T20:59:59+00:00")
         self.assertEqual([],list(exhibitions(show.replace('/shows/','https://invalid.example/shows/'))))
+
+    @unittest.skipUnless(hasattr(sqlite3.Connection,"setlimit"),"Requires Python 3.11")
+    def test_calendar_intake(self):
+        params = ["https://example.org/1","Москва","Театр","Сцена","2027-01-03T19:00:00+03:00",
+                  None,None,None,"https://example.org/1",0]
+        sql = "insert into culture_intake values(?,?,?,?,?,?,?,?,?,?)"
+        for _ in range(2):
+            self.call("sql_execute",sql=sql,params=params)
+        self.assertEqual(self.call("sql_query",sql="select start_iso from culture_intake")["rows"],
+                         [("2027-01-03 16:00:00Z",)])
+        for end in ["2026-01-01T10:00:00+03:00","2028-01-01T19:00:00","1800000000"]:
+            with self.assertRaises(sqlite3.Error):
+                self.call("sql_execute",sql=sql,params=params[:5]+[end]+params[6:])
+
+    def test_explicit_private_link(self):
+        from iris2_history import link
+        self.db.executescript("""
+        create table sessions(id,kind,metadata_json);
+        insert into sessions values ('web','chat',null),('p','chat','{"project-id":"1"}'),
+            ('g','chat',null),('c','cron',null),('legacy','chat','{"telegram-previous-session-id":"g"}');
+        alter table channel_session_mappings add column session_id;
+        insert into channel_session_mappings values('telegram','bot:7:-1','{}','g');
+        create table chat_requests(session_id,request_id);
+        create table conversation_sessions(session_id primary key,route,origin);
+        """)
+        for blocked in ("g","p","c","legacy","missing"):
+            with self.assertRaises(ValueError):
+                link(self.db,blocked)
+        self.assertEqual(1,link(self.db,"web"))
+        self.assertEqual(0,link(self.db,"web"))
+        self.assertEqual(1,link(self.db,"web",True))
+        self.assertEqual(0,link(self.db,"web",True))
+
+    def test_legacy_receipts(self):
+        from iris2_history import import_receipts
+        self.db.executescript("""
+        create table conversation_sessions(route);
+        create table chat_requests(request_id);
+        create table channel_inbox(source);
+        create table telegram_outbox(bot_id);
+        insert into channel_inbox values('telegram:7');
+        insert into chat_requests values('telegram:7:1');
+        create table cron_runs(id,status,notification_status,notification_json,finished_at);
+        create table conversation_reports(run_id unique,route,content,delivered_at);
+        """)
+        import json
+        for n,(recipient,status,topic) in enumerate([(8,'succeeded',None),(9,'succeeded',None),
+                                                   (8,'unknown',None),(8,'succeeded',1)]):
+            target = {"adapter":"telegram","recipient":recipient,"thread-id":topic}
+            self.db.execute("insert into cron_runs values(?,'succeeded',?,?,'2026')",
+                            (n,status,json.dumps(dict(content="report",target=target))))
+        self.db.commit()
+        self.assertEqual(1,import_receipts(self.db))
+        self.assertEqual(1,import_receipts(self.db,True))
+        self.assertEqual(0,import_receipts(self.db,True))
+        self.db.execute("insert into telegram_outbox values('10')")
+        self.db.commit()
+        with self.assertRaises(ValueError):
+            import_receipts(self.db,True)
+
+    def test_links(self):
+        from iris2_links import repair
+        import hashlib,json
+        original="knowledge/import/test.md"
+        second="inbox/import/another.md"
+        body="[note](another.md#test)"
+        self.call("write",path=original,content=body)
+        self.call("write",path=second,content="note")
+        paths={name:hashlib.sha256((self.root/'memory'/name).read_bytes()).hexdigest() for name in [original,second]}
+        (self.root/'import.json').write_text(json.dumps(dict(files=paths)))
+        self.assertEqual(1,repair(self.root,True)["saved"])
+        self.assertEqual("[note](../../inbox/import/another.md#test)",self.call("read",path=original))
+        self.assertEqual({"valid":1},repair(self.root,True))

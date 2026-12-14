@@ -65,8 +65,13 @@ python3 "$L/iris_snapshot.py" verify "$D/snapshot"
 cp "$D/snapshot/data/agent.db" "$D/next.db"
 restore=1
 python3 "$L/iris2_prepare.py" "$D/next.db" ~/memory "$C" "$W" "$L"
+python3 -I "$L/iris2_links.py" "$W" --apply
 python3 "$L/iris2_activate.py" "$D/next.db" "$1"
 java -cp "$L/iris.jar" clojure.main "$L/iris2_check.clj" "$D/next.db" "$W/iris2.edn"
+python3 "$L/iris2_history.py" "$D/next.db" > "$D/history-report.json"
+python3 "$L/iris2_history.py" "$D/next.db" --check-receipts
+python3 "$L/iris2_history.py" "$D/next.db" --import-receipts
+python3 "$L/iris2_history.py" "$D/next.db" > "$D/history-after.json"
 python3 "$L/iris_snapshot.py" compare "$D/snapshot" "$D/next.db"
 python3 - "$D/next.db" <<'PYSQL'
 import sqlite3,sys
