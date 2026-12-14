@@ -5,8 +5,7 @@
    [agent.memory.magi-review :as magi-review]
    [agent.memory.vault :as vault]
    [agent.persistence.sqlite :as sqlite]
-   [agent.tools.common.workspace :as workspace]
-   [agent.cron.store :as cron]
+   [agent.ui.notebook :as notebook]
    [agent.ui.render :as ui-render]
    [clojure.java.io :as io]
    [clojure.string :as str]))
@@ -630,33 +629,13 @@
      [:section.memory-browser-preview
       (memory-file-preview memory-service selected)]]))
 
-(defn- files-page [system cfg note-id]
-  (let [paths (workspace/call! cfg {:action "list" :include-drafts true})
-        selected (if (some #{note-id} paths) note-id "NOW.md")]
-    (ui-render/render
-     [:section#memory-workspace.memory-workspace
-      [:h2 "Память"]
-      [:details [:summary (str "Файлы · " (count paths))]
-       (for [path paths]
-         [:div [:a {:hx-get (str "/ui/memory?note_id=" (ui-render/url-encode path))
-                    :href (str "/ui/memory?note_id=" (ui-render/url-encode path))
-                    :hx-target "#memory-workspace" :hx-swap "outerHTML"} path]])]
-      [:h3 selected]
-      [:pre {:style "white-space:pre-wrap"} (workspace/call! cfg {:action "read" :path selected})]
-      [:details [:summary "История файла"]
-       [:pre (workspace/call! cfg {:action "history" :path selected})]]
-      [:h3 "Фоновая работа"]
-      (for [run (cron/list-runs (:store system) nil 20)]
-        [:details [:summary (str (:created-at run) " · " (get-in run [:snapshot :name]) " · " (name (:status run)))]
-         [:pre {:style "white-space:pre-wrap"} (str (:usage run) "\n" (or (:error run) (:output run)))]])])))
-
 (defn memory-workspace-fragment
   ([system] (memory-workspace-fragment system nil {:limit 20}))
   ([system reset-result] (memory-workspace-fragment system reset-result {:limit 20}))
-  ([system reset-result {:keys [limit tab note-id] :or {limit 20}}]
+  ([system reset-result {:keys [limit tab note-id] :or {limit 20} :as opts}]
    (if-let [cfg (when (get-in system [:config :tools :workspace :root])
                   (get-in system [:config :tools :workspace]))]
-     (files-page system cfg note-id)
+     (notebook/fragment system cfg opts)
      (let [memory-service (:memory-service system)
          active-tab (normalize-memory-tab tab)]
      (ui-render/render

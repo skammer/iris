@@ -16,12 +16,12 @@
 
 (defn memory-workspace [system request]
   (let [limit (params/request-ui-limit request 20 100)
-        {:keys [tab note_id]} (-> request :parameters :query)]
+        {:keys [tab note_id q job]} (-> request :parameters :query)]
     (responses/html-response
      200
      (ui/memory-workspace-fragment system nil {:limit limit
                                                :tab tab
-                                               :note-id note_id}))))
+                                               :note-id note_id :query q :job job}))))
 
 (defn memory-vault-detail [system _request note-id]
   (let [store (get-in system [:memory-service :store])
