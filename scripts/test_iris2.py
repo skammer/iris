@@ -38,6 +38,19 @@ class Workspace(unittest.TestCase):
     def call(self,action,**kw):
         return handle(self.root,dict(action=action,**kw))
 
+    def test_daily_shortlist(self):
+        sql = (RES/"AFISHA.md").read_text().split("```sql")[1].split("```")[0]
+        for i in range(14):
+            self.call("sql_execute", sql="""INSERT INTO culture_events
+                (url,city,title,starts,checked_at,signature,source,cancelled)
+                VALUES(?,?,?,unixepoch()+?,unixepoch(),'new','venue',?)""",
+                params=[str(i),"Москва" if i<13 else "Ереван",str(max(1,i)),3600+i,int(i in (2,3))])
+        self.call("sql_execute",sql="INSERT INTO culture_sent VALUES ('2','old',1),('4','new',1)")
+        rows = self.call("sql_query",sql=sql)["rows"]
+        self.assertEqual(len(rows),9)
+        self.assertEqual(rows[0][5],"2")
+        self.assertEqual({r[5] for r in rows},{"0","2","5","6","7","8","9","10","13"})
+
     def test_import(self):
         self.assertIn("knowledge/import/test.md",self.call("list"))
         self.assertFalse(self.call("search",query="идея"))
