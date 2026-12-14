@@ -17,13 +17,13 @@ with both hosted frontier models and small local models.
 - Telegram chats are persisted as normal Iris sessions, so they share history,
   memory, tools, approvals, cancellation, and session reset policies with the
   web/API runtime.
-- Rich messages are enabled by default: streamed drafts, formatted Markdown,
-  code, tables, media blocks, live thinking, collapsed final thinking, and
-  automatic fallback to legacy messages when the rich API fails.
+- Private chats show typing, then one temporary progress draft after 15 seconds.
+  Telegram receives the final answer. Intermediate text, reasoning and tool
+  activity remain in the web UI. Rich replies support Markdown, code, tables
+  and media blocks with automatic fallback to legacy messages.
 - Iris accepts text and Telegram media, can send photos/documents, asks
   questions with custom reply keyboards, and renders sensitive tool approvals
-  as user-facing Approve/Deny buttons. Tool calls and results have compact
-  Telegram summaries instead of raw internal payloads.
+  as user-facing Approve/Deny buttons.
 - Access is deny-by-default unless the configured user/chat allowlist or
   `allow-all?` admits the update.
 - Iris can inspect recent Telegram reaction updates and set or remove a

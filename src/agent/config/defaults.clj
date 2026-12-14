@@ -252,7 +252,7 @@
                            :args-preview-chars 800
                            :max-result-height-px 320
                            :per-tool {}}
-                     :telegram {:show-tool-calls? true
+                     :telegram {:show-tool-calls? false
                                 :preview-chars 1600
                                 :args-preview-chars 1200
                                 :per-tool {}}
