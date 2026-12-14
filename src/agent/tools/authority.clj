@@ -30,7 +30,7 @@
 (defn run-scope [{:keys [job-id job-revision trigger scheduled-for snapshot]}]
   (when (= :scheduled trigger)
     {:job job-id :revision job-revision :reference (str scheduled-for)
-     :prompt (security/sha256-hex (:prompt snapshot)) :used (atom #{})}))
+     :prompt (security/sha256-hex (:prompt snapshot))}))
 
 (defn- argument [spec token reference]
   (case spec
