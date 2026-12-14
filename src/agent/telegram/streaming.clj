@@ -5,48 +5,31 @@
             [agent.telegram.rich :as rich]))
 
 (def ^:private typing-refresh-ms 4000)
-(def ^:private progress-delay-ms 15000)
 (def ^:private progress-refresh-ms 20000)
 
 (defn draft-id [chat]
   (when (= "private" (:type chat))
     (atom (.nextInt (java.util.concurrent.ThreadLocalRandom/current) 1 2147483647))))
 
-(defn- progress! [safe! system config opts chat-id id elapsed-ms]
-  (let [text (str "Работаю над запросом… " (quot elapsed-ms 1000) " с")
-        token (:bot-token config)
-        flags {:can-stop? true :keep-on-stop? false}
-        rich? (rich/enabled? config)
-        send! (if rich?
-                (or (:send-rich-message-draft-fn opts)
-                    #(api/send-rich-message-draft! token %1 %2 %3 flags))
-                (or (:send-message-draft-fn opts)
-                    #(api/send-message-draft! token %1 %2 %3 flags)))]
-    (safe! system chat-id :draft-update #(do (send! chat-id id text) true))))
-
 (defn start-typing-indicator!
   [safe! system config opts chat-id draft]
-  (let [started (System/nanoTime)
-        elapsed #(quot (- (System/nanoTime) started) 1000000)
-        send! (or (:send-chat-action-fn opts)
-                  #(api/send-chat-action! (:bot-token config) %1 %2))
+  (let [token (:bot-token config)
+        typing! (or (:send-chat-action-fn opts) #(api/send-chat-action! token %1 %2))
+        preview! (or (:send-rich-message-draft-fn opts)
+                     #(api/send-rich-message-draft! token %1 %2 %3
+                                                    {:can-stop? true :keep-on-stop? false}))
         running? (atom true)
         worker (future
-                 (loop [deadline (when draft progress-delay-ms)]
+                 (loop [rich? (and draft (rich/enabled? config))]
                    (when (and @running? (not @(:stopped? opts)))
-                     (let [ms (elapsed)
-                           due? (and deadline (>= ms deadline))
-                           shown? (and due? (progress! safe! system config opts chat-id @draft ms))
-                           next-ms (cond shown? (+ ms progress-refresh-ms)
-                                         due? nil
-                                         :else deadline)]
-                       (when-not shown?
-                         (safe! system chat-id :typing #(send! chat-id "typing")))
-                       (Thread/sleep (long (max 1 (if next-ms
-                                                   (min (if shown? progress-refresh-ms typing-refresh-ms)
-                                                        (- next-ms (elapsed)))
-                                                   typing-refresh-ms))))
-                       (recur next-ms)))))]
+                     (let [shown? (and rich?
+                                       (safe! system chat-id :draft-update
+                                              #(do (preview! chat-id @draft "<tg-thinking>Думаю…</tg-thinking>")
+                                                   true)))]
+                       (when (and (not shown?) @running? (not @(:stopped? opts)))
+                         (safe! system chat-id :typing #(typing! chat-id "typing")))
+                       (Thread/sleep (long (if shown? progress-refresh-ms typing-refresh-ms)))
+                       (recur shown?)))))]
     (fn []
       (reset! running? false)
       (future-cancel worker))))
