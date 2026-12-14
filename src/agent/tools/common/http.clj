@@ -278,8 +278,8 @@
                                     (response-location response))
                              (do
                                (close-body! response)
-                               (when effect-key
-                                 (throw (tools/tool-error :http-error "An idempotent operation cannot follow a redirect"
+                               (when (or effect-key (not (#{:get :head} (:method input))))
+                                 (throw (tools/tool-error :http-error "A protected operation cannot follow a redirect"
                                                           {:status 502})))
                                (when (zero? redirects-left)
                                  (throw (tools/tool-error :too-many-redirects

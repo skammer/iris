@@ -1,0 +1,70 @@
+(ns agent.tools.authority-test
+  (:require [agent.persistence.sqlite :as sqlite]
+            [agent.security :as security]
+            [agent.tools.approvals :as approvals]
+            [agent.tools.authority :as authority]
+            [agent.tools.common.shell :as shell]
+            [agent.tools.core :as tools]
+            [clojure.java.io :as io]
+            [clojure.test :refer [deftest is]]))
+
+(defn- registry [store]
+  (-> (tools/create-registry {:approval-check (approvals/create-policy-hook {:store store})})
+      (assoc :authority {:owner 42})
+      (tools/register-tool (shell/create-bash-tool {:default-decision :allow :rules []}))))
+
+(defn- attempt [registry input context]
+  (try (:stdout (tools/execute-tool registry :bash {:command input}
+                                   (merge {:user "operator" :permissions #{:shell-exec} :yolo? true} context)))
+       (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+
+(deftest authority-before-effects
+  (let [file (java.io.File/createTempFile "authority" ".db")
+        store (sqlite/create-store {:path (str file)})
+        reg (registry store)]
+    (try
+      (doseq [scope [{:delegated? true} {:private-worker? true} {:telegram-chat-id 41}
+                     {:telegram-chat-id 42 :telegram-thread-id 123}]]
+        (is (= :tool-blocked (attempt reg "printf no" scope))))
+      (is (= :cron-action-not-authorized (attempt reg "printf no" {:cron-run-id "x"})))
+      (is (= :approval-required (attempt reg "printf yes" {})))
+      (let [id (:id (first (sqlite/list-tool-approvals store)))
+            ctx {:approval-id id}]
+        (approvals/approve! store id "owner" "one call")
+        (doseq [[command scope] [["printf other" {}] ["printf yes" {:user "other"}]
+                                 ["printf yes" {:session-id "other"}]]]
+          (is (= :tool-blocked (attempt reg command (merge ctx scope)))))
+        (let [calls (mapv (fn [_] (future (attempt reg "printf yes" ctx))) (range 2))]
+          (is (= {"yes" 1 :tool-blocked 1} (frequencies (map deref calls)))))
+        (is (= "consumed" (:status (sqlite/get-tool-approval store id))))
+        (is (= :tool-blocked (attempt (registry store) "printf yes" ctx))))
+      (finally (sqlite/close-store! store) (io/delete-file file true)))))
+
+(deftest explicit-autonomy-only
+  (doseq [name [:browser :bash :write :edit :wasm_execute :telegram_send_document :unknown
+                :http :vetka :system_reload]]
+    (is (authority/protected? {} {:source :builtin :name name} {} :read {})))
+  (is (authority/protected? {} {:source :mcp :name :read} {} :read {}))
+  (doseq [name [:workspace :web_search :web_extract :subagent :message_get]]
+    (is (not (authority/protected? {} {:source :builtin :name name} {} :act {})))))
+
+(deftest scheduled-command-is-data
+  (let [file (java.io.File/createTempFile "authority" ".txt")
+        run {:trigger :scheduled :job-id "job" :job-revision 3 :scheduled-for "t"
+             :snapshot {:prompt "read"}}
+        grant {:revision 3 :prompt (security/sha256-hex "read")
+               :commands [["/usr/bin/printf" "%s" :reference :text]]
+               :files {(str file) (security/sha256-hex "")}}
+        reg (assoc-in (registry nil) [:authority :grants "job"] grant)
+        ctx {:cron-run-id "r" :scheduled-scope (authority/run-scope run)}
+        cmd "/usr/bin/printf %s t '$(printf injected)'"]
+    (try
+      (doseq [r [(assoc run :trigger :manual) (assoc run :job-id "other")
+                 (assoc run :job-revision 4) (assoc-in run [:snapshot :prompt] "other")]]
+        (is (= :cron-action-not-authorized (attempt reg cmd (assoc ctx :scheduled-scope (authority/run-scope r))))))
+      (is (= :cron-action-not-authorized (attempt reg (str cmd "; true") ctx)))
+      (is (= "t$(printf injected)" (attempt reg cmd ctx)))
+      (is (= :cron-action-not-authorized (attempt reg cmd ctx)))
+      (spit file "changed")
+      (is (= :cron-action-not-authorized (attempt reg cmd (assoc ctx :scheduled-scope (authority/run-scope run)))))
+      (finally (io/delete-file file true)))))

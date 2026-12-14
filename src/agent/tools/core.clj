@@ -4,6 +4,7 @@
    receipts consumed by the runtime loop."
   (:require
    [agent.mcp.result :as mcp-result]
+   [agent.tools.authority :as authority]
    [agent.tools.bundles :as bundles]
    [agent.tools.outcome :as outcome]
    [agent.util :as util]
@@ -396,26 +397,42 @@
         (if-let [policy (:policy-fn tool)]
           (policy input)
           {:decision (if ((:sensitive-fn tool) input) :ask :allow)})
-        tool-name (:name tool-description)]
-    (case decision
+        tool-name (:name tool-description)
+        policy (:authority registry)
+        strict? (and policy (authority/protected? policy tool-description input
+                                                  (call-operation tool-description input) context))
+        cron? (or (:cron-run-id context) (= :cron (:permission-profile context)))
+        argv (when (and strict? cron? (not (:delegated? context)) (= :builtin (:source tool-description))
+                        (= :bash tool-name) (#{:allow :ask} decision))
+               (authority/scheduled-argv policy (:scheduled-scope context) (:command input)))]
+    (case (cond argv :scheduled
+                (and strict? (= :allow decision)) :ask
+                :else decision)
+      :scheduled {:scheduled-argv argv :strict-effect? true}
       :allow nil
       :deny (throw (tool-error (or error-type :tool-blocked) (or reason "Tool action denied") details))
       :ask
       (cond
-        (= :cron (:permission-profile context))
+        cron?
         (throw (tool-error :cron-action-not-authorized
                            (str "Cron cannot execute " (name tool-name)
                                 " without a rule authorizing this action before the run")
                            {:tool-name tool-name}))
 
-        (:yolo? context) nil
+        (and strict? (or (:delegated? context) (:private-worker? context)
+                          (and (:telegram-chat-id context)
+                               (or (not= (:owner policy) (:telegram-chat-id context))
+                                   (:telegram-thread-id context)))))
+        (throw (tool-error :tool-blocked "Only the owner can authorize this action"))
+
+        (and (:yolo? context) (not strict?)) nil
 
         :else
         (let [review (if-let [check (:approval-check registry)]
-                       (check (hook-context tool-description input context))
+                       (check (hook-context tool-description input (assoc context :strict-effect? strict?)))
                        {:reason "Sensitive tool requires approval policy"})]
           (if (:allow review)
-            review
+            (assoc review :strict-effect? strict?)
             (throw (tool-error :approval-required
                                (or (:reason review) "This action requires human approval")
                                (assoc (select-keys review [:type :approval-id]) :tool-name tool-name))))))
@@ -527,14 +544,18 @@
                                                      :blocked
                                                      {:reason (.getMessage e)})
                                      (throw e)))
-               approved-context (cond-> context*
+               approved-context (cond-> (dissoc context* :scheduled-argv)
+                           (:scheduled-argv approval-decision)
+                           (assoc :scheduled-argv (:scheduled-argv approval-decision))
+
                            (:approval-id approval-decision)
                            (assoc :approval-id (:approval-id approval-decision))
 
                            (:reason approval-decision)
                            (assoc :approval-reason (:reason approval-decision)))
                recorded (when-let [record! (:record-tool-intent! approved-context)]
-                            (record! (if-let [policy (recovery-policy tool validated-input)]
+                            (record! (if-let [policy (when-not (:strict-effect? approval-decision)
+                                                     (recovery-policy tool validated-input))]
                                        (assoc tool-description :recovery-policy policy)
                                        tool-description)
                                      (effect-input tool-description validated-input)))

@@ -5,6 +5,7 @@
    [agent.cron.store :as store]
    [agent.llm.service :as llm-service]
    [agent.logging :as logging]
+   [agent.tools.authority :as authority]
    [agent.util :as util]
    [clojure.string :as str]))
 
@@ -70,6 +71,7 @@
                 :allowed-tools allowed-tools
                 :allowed-actions allowed-actions
                 :context {:cron-run-id (:id run)
+                          :scheduled-scope (authority/run-scope run)
                           :goal-run? (boolean (:goal snapshot))
                           :owner-session (:owner-session snapshot)
                           :private-worker? (boolean (:owner-session snapshot))

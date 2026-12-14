@@ -302,7 +302,7 @@
         working-dir (resolve-working-dir! (if workspace [workspace] roots) directory)
         timeout-ms (min (if timeout (max 1 (long (* timeout 1000))) (:timeout-ms config))
                         (:max-timeout-ms config))
-        argv (command-argv command)
+        argv (or (:scheduled-argv context) (command-argv command))
         _ (cancel/throw-if-cancelled! context)
         save! (:save-tool-output! context)
         preview-limit (max 1 (min (long (:max-output-bytes config)) 51200))
