@@ -118,6 +118,17 @@
     (is (= 300 (count (call "list"))))
     (is (= 308 (count (.select (page {}) ".nb-file"))))))
 
+(deftest imported-note-preview
+  (let [system {:config {:tools {:workspace {:root *root*}}}}
+        path "inbox/import/inbox/mem_0123456789abcdef01234567-sample-import-note.md"
+        page #(org.jsoup.Jsoup/parse (memory-ui/memory-workspace-fragment system nil {:note-id path :tab %}))]
+    (call "write" :path path :content "---\nid: \"mem_0123456789abcdef01234567\"\ntitle: \"Sample\"\n---\n# Sample\n\nBody")
+    (let [doc (page "notes")]
+      (is (= "Sample Body" (.text (.select doc ".nb-prose"))))
+      (is (= path (.attr (.select doc ".nb-bar strong") "title")))
+      (is (= "sample import note" (.text (.select doc ".nb-bar strong")))))
+    (is (str/includes? (.text (.select (page "source") ".nb-source")) "mem_01234567"))))
+
 (deftest notebook-background-work
   (execute "insert into goals(id,objective,status,next_step) values ('g','Выставки','active','Проверить даты')")
   (with-redefs [cron/list-jobs (fn [_ _] [{:id "dream" :name "Dream"}])
