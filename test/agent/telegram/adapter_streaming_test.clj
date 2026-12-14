@@ -92,7 +92,9 @@
         (is (= (if durable? [[true {:text "done" :rich? rich? :reply-markup {:remove_keyboard true}}]] [])
                @queued))
         (is (= (if durable? [] [{:chat-id 100 (if rich? :markdown :text) "done"}])
-               (mapcat deref (vals recordings))))
+               (mapcat deref (vals (dissoc recordings :rich-drafts)))))
+        (is (every? #(and rich? (= "<tg-thinking>Думаю…</tg-thinking>" (:markdown %)))
+                    @(:rich-drafts recordings)))
         (finally
           (sqlite/close-store! store)
           (io/delete-file path true))))))
