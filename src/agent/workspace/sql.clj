@@ -32,10 +32,10 @@
         (progress [] (if (> (System/nanoTime) deadline) 1 0))))))
 
 (defn- validate! [sql write?]
-  ;; One statement. Leave quoted data alone, require parameters for complex literals.
+  ;; Check the whole statement, including quoted names. Bind arbitrary text as parameters.
   (when-not (and (string? sql) (<= (count sql) 32768) (not (str/includes? sql "\u0000")))
     (throw (ex-info "Invalid SQL" {})))
-  (let [code (-> sql (str/replace #"'[^']*'" "?") str/trim (str/replace #";$" ""))]
+  (let [code (-> sql str/trim (str/replace #";$" ""))]
     (when (or (not (or (re-find #"(?i)^(select|with|values)\b" code)
                        (and write? (re-find #"(?i)^(insert|update|create\s+(table|(?:unique\s+)?index))\b" code))))
               (re-find #"(?i);|--|/\*|\b(delete|drop|attach|detach|pragma|vacuum|trigger|virtual|alter|load_extension|readfile|writefile|fts3_tokenizer)\b" code))

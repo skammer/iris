@@ -58,8 +58,10 @@
   (dotimes [_ 2] (execute "insert into t values(?) on conflict do nothing" "театр"))
   (is (thrown? Exception (execute "with recursive c(n) as (values(1) union all select n+1 from c where n<102) insert into t select n from c returning k")))
   (doseq [s ["attach ':memory:' as x" "drop table t" "delete from t" "pragma journal_mode=off"
-             "with c as (select 1) delete from t" "select 1; select 2" "select load_extension('foo')"]]
+             "with c as (select 1) delete from t" "select 1; select 2" "select load_extension('foo')"
+             "with \"a'b\" as (select 1) delete from t where k='x'"]]
     (is (thrown? Exception (execute s))))
+  (is (= [[";delete"]] (:rows (call "sql_query" :sql "select ?" :params [";delete"]))))
   (is (thrown? Exception (query "update t set k='x'")))
   (is (thrown? Exception (query "with c as (select 1) update t set k='x'")))
   (is (= [["театр"]] (query "select * from t")))
