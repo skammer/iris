@@ -34,7 +34,8 @@ def prepare(db, old, config, dest, resources):
         for folder in ["scripts", "projects", "workflows", "data", "reports", "downloads", "prompts"]:
             (stage / folder).mkdir()
         for f in resources.glob("*.md"):
-            shutil.copyfile(f, stage / "prompts" / f.name)
+            if f.name != "SKILL.md":
+                shutil.copyfile(f, stage / "prompts" / f.name)
         sources = {}
         for f in sorted(old.rglob("*.md")):
             rel = f.relative_to(old)
