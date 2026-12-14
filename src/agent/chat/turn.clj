@@ -632,6 +632,9 @@
                              :permission-profile (:permission-profile env)}
                             (select-keys env [:allowed-tools :allowed-actions :tool-bundle]))
         tool-context (cond-> tool-context
+                       (:scheduled-scope context)
+                       (assoc-in [:scheduled-scope :used] (atom #{}))
+
                        answer-channel
                        (assoc :park-user-answer!
                               (fn [input execution]

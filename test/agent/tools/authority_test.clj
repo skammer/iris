@@ -1,5 +1,6 @@
 (ns agent.tools.authority-test
   (:require [agent.persistence.sqlite :as sqlite]
+            [agent.persistence.sqlite.requests :as requests]
             [agent.security :as security]
             [agent.tools.approvals :as approvals]
             [agent.tools.authority :as authority]
@@ -56,15 +57,17 @@
                :commands [["/usr/bin/printf" "%s" :reference :text]]
                :files {(str file) (security/sha256-hex "")}}
         reg (assoc-in (registry nil) [:authority :grants "job"] grant)
-        ctx {:cron-run-id "r" :scheduled-scope (authority/run-scope run)}
+        scope #(assoc (authority/run-scope %) :used (atom #{}))
+        ctx {:cron-run-id "r" :scheduled-scope (scope run)}
         cmd "/usr/bin/printf %s t '$(printf injected)'"]
     (try
+      (is (string? (requests/input-hash {:context {:scheduled-scope (authority/run-scope run)}})))
       (doseq [r [(assoc run :trigger :manual) (assoc run :job-id "other")
                  (assoc run :job-revision 4) (assoc-in run [:snapshot :prompt] "other")]]
-        (is (= :cron-action-not-authorized (attempt reg cmd (assoc ctx :scheduled-scope (authority/run-scope r))))))
+        (is (= :cron-action-not-authorized (attempt reg cmd (assoc ctx :scheduled-scope (scope r))))))
       (is (= :cron-action-not-authorized (attempt reg (str cmd "; true") ctx)))
       (is (= "t$(printf injected)" (attempt reg cmd ctx)))
       (is (= :cron-action-not-authorized (attempt reg cmd ctx)))
       (spit file "changed")
-      (is (= :cron-action-not-authorized (attempt reg cmd (assoc ctx :scheduled-scope (authority/run-scope run)))))
+      (is (= :cron-action-not-authorized (attempt reg cmd (assoc ctx :scheduled-scope (scope run)))))
       (finally (io/delete-file file true)))))

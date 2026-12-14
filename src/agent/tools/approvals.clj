@@ -361,6 +361,8 @@
               (and (:strict-effect? context) (not (:wait approval))
                    (or (:session-id context) (:telegram-chat-id context)
                        (not= (:user context) (:requested-by approval))
+                       (not= (security/canonical-wire-json input)
+                             (security/canonical-wire-json (:input approval)))
                        (not (approval-store/consume-direct! store approval-id))))
               (denied-block "Approval already used or outside its original scope")
 
