@@ -208,7 +208,7 @@
                                      #(record! (merge contract (select-keys % [:provider :model :provider-type]))))))))
 
 (defn- context-pack-fn
-  [system {:keys [model compaction-config provider-config record-invocation! tool-context]}]
+  [system {:keys [model compaction-config provider-config record-invocation! tool-context max-steps]}]
   (let [meter (:workspace-meter tool-context)
         start (System/nanoTime)
         primary (or (-> provider-config :candidates first :client) provider-config)
@@ -253,7 +253,10 @@
                            :summarizer-fn (partial summarize-context! provider-config model config session-id
                                                   record-invocation! (or step 0))))]
         (when meter
-          (reset! meter {:step step :estimated-tokens (:tokens-after packed)
+          (reset! meter {:step step :step-limit max-steps
+                         :usage (select-keys (:prior-usage ctx)
+                                             [:tokens :prompt-tokens :completion-tokens :cached-tokens :cost-usd])
+                         :estimated-tokens (:tokens-after packed)
                          :window (or (:max-context-tokens effective) hard-limit)
                          :budgets (:budgets packed) :elapsed-ms (quot (- (System/nanoTime) start) 1000000)}))
         (if hard-limit
@@ -491,6 +494,7 @@
    :provider-config provider-config
    :chat-profile chat-profile
    :result-tool? (= :cron (:permission-profile env))
+   :private-worker? (:private-worker? tool-context)
    :user-answer-enabled? (boolean (:park-user-answer! tool-context))
    :telemetry (:telemetry system)
    :observer (:observer system)

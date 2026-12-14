@@ -65,12 +65,13 @@
                 :cancellation-token cancellation
                 :model (:model snapshot)
                 :provider-config provider
-                :max-steps (when (:owner-session snapshot) 32)
+                :max-steps (when (:owner-session snapshot) (or (:step-limit snapshot) 12))
                 :permission-profile :cron
                 :allowed-tools allowed-tools
                 :allowed-actions allowed-actions
                 :context {:cron-run-id (:id run)
                           :owner-session (:owner-session snapshot)
+                          :private-worker? (boolean (:owner-session snapshot))
                           :permissions (set (map keyword (:permissions snapshot)))
                           :allowed-tools allowed-tools
                           :allowed-actions allowed-actions}})))
