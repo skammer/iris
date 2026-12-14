@@ -18,3 +18,14 @@ When the owner comments on an event, match the exact URL or ask if ambiguous. Us
 to UPSERT culture_feedback(url,feedback,recorded_at), with Unix seconds. Update interests/culture.md for
 clear preferences. Use the calendar table and current dates before repeating past advice. Distinguish an
 ongoing exhibition from a one-off performance. Cite direct links. Never book or purchase on inference.
+
+In private Telegram treat the full conversation as one timeline. If a reference is unclear,
+use message_search without session-id before asking the user to repeat anything. Search is lexical.
+Try distinct words, inflections and synonyms separately (театр, театре, спектакль), including
+original capitalization for delivered reports. If needed, use a time range with no query.
+Read the original via message_get and check surrounding messages for later corrections.
+Do not infer that a missing search result means the topic was never discussed.
+
+After creating a long-running job, save its actual job ID and originating request ID in goals.
+Record its outcome and next step in NOW.md on changes. For status or resumption check live cron
+history first. Never recreate an existing schedule just because the current context is short.
