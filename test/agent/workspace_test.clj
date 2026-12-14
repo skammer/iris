@@ -1,5 +1,7 @@
 (ns agent.workspace-test
-  (:require [agent.workspace.archive :as archive]
+  (:require [agent.cron.store :as cron]
+            [agent.ui.memory :as memory-ui]
+            [agent.workspace.archive :as archive]
             [agent.workspace.local :as local]
             [agent.workspace.sql :as sql]
             [clojure.java.io :as io]
@@ -92,3 +94,41 @@
     (is (= 9 (count rows)))
     (is (= "2" (nth (first rows) 5)))
     (is (= #{"0" "2" "5" "6" "7" "8" "9" "10" "13"} (set (map #(nth % 5) rows))))))
+
+(deftest notebook-navigation-and-history
+  (let [system {:config {:tools {:workspace {:root *root*}}}}
+        page #(org.jsoup.Jsoup/parse (memory-ui/memory-workspace-fragment system nil %))
+        path "inbox/пример & 'test'.md"]
+    (is (str/includes? (.text (page {})) "нет Markdown"))
+    (call "write" :path "MEMORY.md" :content "# Карта\n\n[Сейчас](NOW.md)\n\n<script>bad()</script>")
+    (call "write" :path "NOW.md" :content "Планы")
+    (call "write" :path path :content "Событие **сегодня**")
+    (let [doc (page {:note-id "../outside.md"})]
+      (is (= "Карта" (.text (.select doc ".nb-prose h1"))))
+      (is (= "#note-NOW.md" (.attr (.select doc ".nb-prose a") "href")))
+      (is (empty? (.select doc "script,[hx-get]")))
+      (is (= 3 (count (.select doc ".nb-file")))))
+    (let [doc (page {:note-id path :query "СЕГОДНЯ"})]
+      (is (= 1 (count (.select doc ".nb-file"))))
+      (is (= path (.attr (.select doc ".nb-file") "data-note")))
+      (is (= "сегодня" (.text (.select doc ".nb-prose strong")))))
+    (is (str/includes? (.text (page {:tab "source" :note-id path})) "**сегодня**"))
+    (is (= 1 (count (.select (page {:tab "history" :note-id path}) ".nb-history li"))))
+    (dotimes [n 305] (spit (io/file *root* "memory" (str "draft-" n ".md")) "x"))
+    (is (= 300 (count (call "list"))))
+    (is (= 308 (count (.select (page {}) ".nb-file"))))))
+
+(deftest notebook-background-work
+  (execute "insert into goals(id,objective,status,next_step) values ('g','Выставки','active','Проверить даты')")
+  (with-redefs [cron/list-jobs (fn [_ _] [{:id "dream" :name "Dream"}])
+                cron/list-runs (fn [_ id _]
+                                 (is (= "dream" id))
+                                 [{:snapshot {:name "Dream"} :status :succeeded :usage {:tokens 4211}
+                                   :created-at "2026-12-14T21:00:00Z" :output "<script>unsafe()</script>"}])]
+    (let [doc (org.jsoup.Jsoup/parse
+               (memory-ui/memory-workspace-fragment {:config {:tools {:workspace {:root *root*}}}}
+                                                      nil {:tab "activity" :job "dream"}))]
+      (is (str/includes? (.text doc) "Проверить даты"))
+      (is (= "15.12.2026 · 00:00" (.text (.select doc ".nb-run time"))))
+      (is (= "Готово" (.text (.select doc ".nb-state"))))
+      (is (empty? (.select doc "script"))))))

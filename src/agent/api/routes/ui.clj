@@ -67,8 +67,10 @@
 
 (def ^:private memory-query
   [:map
+   [:job {:optional true} :string]
    [:limit {:optional true} :string]
    [:tab {:optional true} :string]
+   [:q {:optional true} :string]
    [:note_id {:optional true} :string]])
 
 (def ^:private cron-query

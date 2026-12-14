@@ -66,7 +66,13 @@
                            (some #(when (str/includes? (str/lower-case %) needle)
                                     [path (subs % 0 (min 500 (count %)))])
                                  (str/split-lines (read-note file)))))))))
-         sort (take 300) vec)))
+         sort)))
+
+(defn catalogue
+  "Full local UI catalogue. Tool responses remain bounded."
+  [root query]
+  (listing (check-path (io/file root "memory"))
+           {:action (if (seq query) "search" "list") :include-drafts true :query query}))
 
 (defn- save! [memory file path content]
   (when (or (str/blank? content) (> (alength (.getBytes ^String content "UTF-8")) sql/max-bytes))
@@ -113,7 +119,7 @@
 (defn request [root {:keys [action path] :as req}]
   (let [memory (check-path (io/file root "memory"))]
     (if (#{"list" "search"} action)
-      (listing memory req)
+      (vec (take 300 (listing memory req)))
       (let [file (note memory path)]
         (case action
           "read" (read-note file)
