@@ -394,6 +394,13 @@
                  after-tools)
         tokens-after (:total packed)]
     {:messages (:messages packed)
+     :section-tokens (reduce-kv
+                      (fn [acc i message]
+                        (if-let [source (get-in message [:metadata :prompt-section :source])]
+                          (let [label (if (map? source) (or (:name source) (:type source)) source)]
+                            (update acc (str label) (fnil + 0) (nth (:costs packed) i)))
+                          acc))
+                      {} (:messages packed))
      :budgets (budget-report cfg packed system-cost tool-cost)
      :decisions (:decisions packed)
      :tokens-before tokens-before

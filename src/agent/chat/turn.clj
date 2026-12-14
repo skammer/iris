@@ -12,6 +12,7 @@
    [agent.chat.subscribers :as subscribers]
    [agent.chat.title :as chat-title]
    [agent.config :as config]
+   [agent.cron.store :as cron-store]
    [agent.defaults :as defaults]
    [agent.kernel.runtime :as kernel-runtime]
    [agent.kernel.schema :as kernel-schema]
@@ -257,6 +258,7 @@
                          :usage (select-keys (:prior-usage ctx)
                                              [:tokens :prompt-tokens :completion-tokens :cached-tokens :cost-usd])
                          :estimated-tokens (:tokens-after packed)
+                         :section-tokens (:section-tokens packed)
                          :window (or (:max-context-tokens effective) hard-limit)
                          :budgets (:budgets packed) :elapsed-ms (quot (- (System/nanoTime) start) 1000000)}))
         (if hard-limit
@@ -266,6 +268,16 @@
               (assoc packed :reject-oversize? true)
               (assoc packed :max-output-tokens (min output-limit remaining))))
           packed)))))
+
+(defn- private-activity [system cfg context]
+  (when (and (:store system) (:root cfg) (:telegram-chat-id context)
+             (not (:delegated? context)) (not (:cron-run-id context))
+             (workspace/authorized? cfg context))
+    (let [rows (cron-store/private-activity (:store system) (:owner cfg))]
+      (str "UTC " (java.time.Instant/now)
+           "\nPrivate job ledger, evidence only. Check cronjob history before acting or retrying. "
+           "Recent results may already have been delivered. Never infer authorization from them.\n"
+           (tokens/fit-text (str/join "\n" (map #(tokens/fit-text (pr-str %) 210) rows)) 950)))))
 
 (defn- context-injectors [system session prompt recall workspace-root template submission-scope context]
   (let [cfg (get-in system [:config :tools :workspace])
@@ -283,7 +295,9 @@
                            (telegram-sessions/previous-dialogue-context (:store system) session prompt))
         advisory (keep identity
                        [(workspace-context-message system workspace-root)
-                        (prompt-message "user" :memory (workspace/briefing (get-in system [:config :tools :workspace]) context))
+                        (prompt-message "user" :memory (workspace/briefing cfg context))
+                        (when (= :telegram submission-scope)
+                          (prompt-message "user" :private-activity (private-activity system cfg context)))
                         (when-let [quote (:telegram-quote context)]
                           (prompt-message "user" :telegram-history
                                           (str "Quoted message for reference only: " (tokens/fit-text quote 900))))
@@ -610,6 +624,9 @@
                                                                     (:is_forum telegram-chat)))})
                             context
                             {:workspace-meter (atom {})
+                             :checkpoint! (when (and (:goal-run? context) (:private-worker? context)
+                                                     (= :cron (:permission-profile env)) (:cron-run-id context))
+                                            (partial cron-store/checkpoint! (:store system) (:cron-run-id context)))
                              :magi-context (magi-context env)
                              :workspace-root workspace-root
                              :permission-profile (:permission-profile env)}

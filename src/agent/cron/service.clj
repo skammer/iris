@@ -81,6 +81,10 @@
                              (filter #(= :messaging (:category %)))
                              (map :name)
                              set)
+        private-tools (case profile-key
+                        :iris-research #{:workspace :web_search :web_extract :skills_list :skills_read}
+                        :iris-dream #{:workspace :message_search :message_get :skills_list :skills_read}
+                        nil)
         forbidden (into #{:cronjob :cron_notify} messaging-tools)]
     (when-not profile
       (throw (ex-info "unknown cron tool profile"
@@ -88,6 +92,7 @@
     {:tool-profile profile-key
      :permissions (vec (:permissions profile))
      :allowed-tools (->> (:allowed-tools profile)
+                         (filter #(or (nil? private-tools) (private-tools %)))
                          (remove forbidden)
                          vec)
      :allowed-actions (:allowed-actions profile)}))
@@ -207,7 +212,10 @@
   ([service id-or-name] (run-now! service id-or-name nil))
   ([service id-or-name completion-target]
    (let [job (job! service id-or-name)
-         _ (when-not (contains? #{:active :paused} (:status job))
+         retry? (and (= :completed (:status job)) (get-in job [:origin :goal])
+                     (= :iris-research (:tool-profile job))
+                     (#{:cancelled :abandoned :failed} (:status (first (list-runs service (:id job) 1)))))
+         _ (when-not (or retry? (contains? #{:active :paused} (:status job)))
              (throw (ex-info "only active or paused cron jobs can run"
                              {:type :job-not-runnable :id (:id job) :status (:status job)})))
          owner (when (running? service) (:owner-id service))
@@ -287,7 +295,8 @@
   (when (and service (:enabled (:config service)) (compare-and-set! (:running? service) false true))
     (runner/recover-settled-output! (:store service) (:config service))
     (store/abandon-stale! (:store service)
-                          (str (.minusSeconds (now) (long (:run-timeout-seconds (:config service))))))
+                          (str (.minusSeconds (now) (long (:run-timeout-seconds (:config service)))))
+                          (:owner-id service))
     (let [workers (Executors/newFixedThreadPool (int (:max-concurrency (:config service))))
           scheduler (Executors/newSingleThreadScheduledExecutor)
           delivery-scheduler (Executors/newSingleThreadScheduledExecutor)
@@ -295,6 +304,13 @@
       (reset! (:workers service) workers)
       (reset! (:scheduler service) scheduler)
       (reset! (:delivery-scheduler service) delivery-scheduler)
+      ;; Runs from a crashed scheduler may still be inside their timeout at startup.
+      (.schedule ^ScheduledExecutorService scheduler
+                 ^Runnable #(when (running? service)
+                              (store/abandon-stale! (:store service)
+                                                    (str (.minusSeconds (now) (long (:run-timeout-seconds (:config service)))))
+                                                    (:owner-id service)))
+                 (inc (long (:run-timeout-seconds (:config service)))) TimeUnit/SECONDS)
       (.scheduleWithFixedDelay ^ScheduledExecutorService scheduler
                                ^Runnable #(tick! service) 0 interval TimeUnit/SECONDS)
       (.scheduleWithFixedDelay

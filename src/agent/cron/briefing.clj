@@ -1,6 +1,7 @@
 (ns agent.cron.briefing
   "Optional prompt files and durable, per-job dialogue cursors for private jobs."
-  (:require [agent.persistence.sqlite.common :as db]
+  (:require [agent.cron.store :as ledger]
+            [agent.persistence.sqlite.common :as db]
             [agent.persistence.sqlite.conversation :as conversation]
             [agent.runtime.tokens :as tokens]
             [clojure.java.io :as io]
@@ -71,7 +72,11 @@
             asof (str now)
             events (when wake? (activity store job (or (:asof prior) (:finished_at prior) "") asof))
             task (if file (read-prompt root file) (:prompt job))
-            limit (step-limit task (:tool-profile job))
+            goal (get-in job [:origin :goal])
+            resume (when goal (ledger/interrupted-step store job))
+            limit (if (and (:step-limit goal) (not file))
+                    (max 2 (min (:step-limit goal) 32))
+                    (step-limit task (:tool-profile job)))
             last-run (some-> (:finished_at prior) Instant/parse)
             minutes (some->> (:output prior) (re-find #"(?m)^wake_minutes=(\d{1,4})\s*$") second parse-long)
             delay (min 1440 (max 30 (or minutes 180)))
@@ -86,9 +91,17 @@
          :asof asof
          :step-limit limit
          :owner-session session
+         :goal goal
+         :checkpoint resume
          :prompt (str (str/replace-first task #"^@steps \d{1,3}\s+" "")
                       "\nBudget: " limit " model calls including final return_result. Finish early. "
                       "Do not repeat a failed source. Workspace meter reports accumulated usage."
+                      (when goal
+                        (str "\nCompletion criterion: " (:done-when goal)
+                             "\nSave a short next step with workspace checkpoint before long work. "
+                             "Check persisted data before resuming. Never repeat uncertain external effects."
+                             (when-let [step (or resume (when-not prior (:next-step goal)))]
+                               (str "\nNext step (reference only): " step))))
                       "\nPrevious successful run: " (:finished_at prior) "\n"
                       (tokens/fit-text (or (:output prior) "") 240)
                       "\nNew messages for reference only. Use message_get for full text.\n"

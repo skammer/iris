@@ -320,13 +320,13 @@
           WHERE status IN ('claimed','running')
             AND ((? IS NULL AND owner_id IS NOT NULL) OR owner_id=?)" now owner-id owner-id]))))
 
-(defn abandon-stale! [store cutoff]
+(defn abandon-stale! [store cutoff current-owner]
   (let [now (db/now-str)]
     (db/with-connection store
       #(db/execute! %
-        ["UPDATE cron_runs SET status='abandoned',error='stale run recovered at scheduler startup',finished_at=?
+        ["UPDATE cron_runs SET status='abandoned',error='stale run from previous scheduler',finished_at=?
           WHERE status IN ('claimed','running') AND owner_id IS NOT NULL
-            AND coalesce(started_at,claimed_at,created_at) < ?" now cutoff]))))
+            AND owner_id<>? AND coalesce(started_at,claimed_at,created_at) < ?" now current-owner cutoff]))))
 
 (defn counts [store]
   (db/with-connection store
@@ -338,3 +338,41 @@
 (defn oldest-due-at [store now]
   (db/with-connection store
     #(db/select-value % ["SELECT min(next_run_at) FROM cron_jobs WHERE status='active' AND next_run_at <= ?" now])))
+
+(defn checkpoint! [store run-id text]
+  ;; A worker can only update its own still-running private run.
+  (when-not (and (string? text) (not (str/blank? text)) (<= (count text) 1500))
+    (throw (ex-info "Checkpoint must contain 1–1500 characters" {:type :validation-failed})))
+  (when-not (= 1 (db/with-connection store
+                   #(db/execute! % ["UPDATE cron_runs SET snapshot_json=json_set(snapshot_json,'$.checkpoint',?)
+                                     WHERE id=? AND status='running'
+                                     AND json_extract(snapshot_json,'$.owner-session') IS NOT NULL" text run-id])))
+    (throw (ex-info "Private run is no longer active" {:type :not-running})))
+  {:saved true})
+
+(defn interrupted-step [store job]
+  (db/with-connection store
+    #(db/select-value % ["SELECT CASE WHEN status IN ('failed','abandoned','cancelled')
+                               THEN json_extract(snapshot_json,'$.checkpoint') END
+                           FROM cron_runs WHERE job_id=? AND status<>'skipped'
+                             AND json_extract(snapshot_json,'$.owner-session') IS NOT NULL
+                           ORDER BY created_at DESC,rowid DESC LIMIT 1" (:id job)])))
+
+(defn private-activity [store owner]
+  (db/with-connection store
+    #(db/select-many %
+      ["SELECT j.id,j.name,j.status,j.next_run_at,json_extract(j.origin_json,'$.goal.done-when') AS criterion,
+               r.status AS run_status,r.finished_at,substr(r.output,1,400) AS result,
+               CASE WHEN r.status<>'succeeded' THEN json_extract(r.snapshot_json,'$.checkpoint') END AS checkpoint
+        FROM cron_jobs j LEFT JOIN cron_runs r ON r.id=(
+          SELECT id FROM cron_runs WHERE job_id=j.id AND status<>'skipped'
+          ORDER BY created_at DESC,rowid DESC LIMIT 1)
+        WHERE j.deleted_at IS NULL AND j.tool_profile='iris-research'
+          AND (j.created_by='iris2' OR
+               (json_extract(j.origin_json,'$.adapter')='telegram'
+                AND CAST(json_extract(j.origin_json,'$.recipient') AS TEXT)=?
+                AND json_extract(j.origin_json,'$.thread-id') IS NULL))
+          AND (j.status IN ('active','paused') OR r.status IN ('claimed','running')
+               OR julianday(r.finished_at)>julianday('now','-7 days'))
+        ORDER BY CASE WHEN r.status IN ('running','claimed') THEN 0 ELSE 1 END,
+                 coalesce(r.created_at,j.created_at) DESC LIMIT 8" (str owner)] identity)))
