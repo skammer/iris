@@ -259,7 +259,7 @@
   (let [iris-context (iris-context-messages system)
         mode-messages (prompts/apply-mode [] (:active-mode session))
         telegram-history (when (= :telegram submission-scope)
-                           (telegram-sessions/previous-dialogue-context (:store system) session))
+                           (telegram-sessions/previous-dialogue-context (:store system) session prompt))
         advisory (keep identity
                        [(workspace-context-message system workspace-root)
                         (skill-context-message system prompt)

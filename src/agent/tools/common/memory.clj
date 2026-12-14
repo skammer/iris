@@ -4,6 +4,7 @@
    [agent.memory.recall :as recall]
    [agent.memory.user-profile :as user-profile]
    [agent.persistence.sqlite :as sqlite]
+   [agent.persistence.sqlite.conversation :as conversation]
    [agent.skills :as skills]
    [agent.tools.core :as tools]
    [clojure.string :as str]
@@ -39,7 +40,8 @@
   (let [query (:query input)
         since (parse-instant! :since (:since input))
         until (parse-instant! :until (:until input))]
-    (when (and (str/blank? (or query "")) (nil? since) (nil? until))
+    (when (and (str/blank? (or query "")) (nil? since) (nil? until)
+               (nil? (:before-id input)) (nil? (:after-id input)))
       (throw (tools/validation-error
               "query may be blank only when since or until is provided"
               {:query query :since (:since input) :until (:until input)})))
@@ -475,24 +477,28 @@
                                                         provider
                                                         user-profile-service)))))
 
+(defn- conversation? [store context session-id all-sessions]
+  (and (:telegram-chat-id context) (not all-sessions) (:session-id context)
+       (or (nil? session-id)
+           (conversation/member? store (:session-id context) session-id))))
+
 (defn- message-scope! [context session-id all-sessions]
-  (let [global? (or all-sessions (and (:cron-run-id context) (nil? session-id)))
-        target (when-not global? (or session-id (:session-id context)))]
-    (when (and (:telegram-chat-id context)
-               (not (and target (or (= target (:session-id context))
-                                    (= target (:telegram-previous-session-id context))))))
-      (ensure-permission! context :message-read-all))
-    target))
+  (when (:telegram-chat-id context)
+    (ensure-permission! context :message-read-all))
+  (when-not (or all-sessions (and (:cron-run-id context) (nil? session-id)))
+    (or session-id (:session-id context))))
 
 (defn create-message-search-tool [memory-service]
   (tools/create-tool
    {:description
     (tools/create-tool-description
      :message_search
-     "Search persisted user and assistant text. Search defaults to the current session; set all-sessions=true for cross-session search. Cron runs default to all sessions. Use session-kind=chat to exclude cron transcripts. since is inclusive; until is exclusive. Blank query lists messages in the time range. Results include message/session metadata and trimmed content. Excludes tool payloads."
+     "Search persisted user and assistant text. Telegram defaults to the entire current conversation across rotations. Omit session-id. Use before-id or after-id to page through Telegram dialogue. Other chats default to the current session. Cron runs default to all sessions. Use session-kind=chat to exclude cron transcripts. since is inclusive; until is exclusive. Blank query lists messages in the time range. Results include message/session metadata and trimmed content. Excludes tool payloads."
      :category :memory
      :input-schema [:map {:closed true}
                     [:query {:optional true} [:maybe :string]]
+                    [:before-id {:optional true} :int]
+                    [:after-id {:optional true} :int]
                     [:limit {:optional true} [:maybe :int]]
                     [:session-id {:optional true} [:maybe :string]]
                     [:all-sessions {:optional true} [:maybe :boolean]]
@@ -505,17 +511,18 @@
      :source :builtin)
     :validate-fn validate-message-search-input
     :execute-fn
-    (fn [{:keys [query limit session-id all-sessions session-kind since until]} context]
+    (fn [{:keys [query limit session-id all-sessions before-id after-id] :as input} context]
       (ensure-permission! context :memory-read)
-      (let [session-id* (message-scope! context session-id all-sessions)
-            rows (sqlite/search-messages (:store memory-service)
-                                         query
-                                         (cond-> {:limit (message-search-limit limit)
-                                                  :include-tool-results? false
-                                                  :session-kind session-kind
-                                                  :since since
-                                                  :until until}
-                                           session-id* (assoc :session-id session-id*)))]
+      (let [store (:store memory-service)
+            opts (assoc input :limit (message-search-limit limit))
+            rows (if (conversation? store context session-id all-sessions)
+                   (conversation/dialogue store (:session-id context) opts)
+                   (do
+                     (when (or before-id after-id)
+                       (throw (tools/validation-error "Message cursors require a Telegram conversation" {})))
+                     (sqlite/search-messages store query
+                                             (assoc opts :include-tool-results? false
+                                                    :session-id (message-scope! context session-id all-sessions)))))]
         (format/message-search-text query rows)))}))
 
 (defn create-message-get-tool [memory-service]
@@ -523,7 +530,7 @@
    {:description
     (tools/create-tool-description
      :message_get
-     "Get complete persisted user or assistant message content by message_search result ID. Content is not trimmed by this tool. Excludes tool payloads. Set all-sessions=true for cross-session IDs; cron runs default to all sessions."
+     "Get complete persisted user or assistant message content by message_search result ID. Content is not trimmed by this tool. Excludes tool payloads. Telegram includes earlier sessions of this conversation automatically; cron runs default to all sessions."
      :category :memory
      :input-schema [:map {:closed true}
                     [:id :int]
@@ -536,8 +543,9 @@
     :execute-fn
     (fn [{:keys [id session-id all-sessions]} context]
       (ensure-permission! context :memory-read)
-      (let [session-id* (message-scope! context session-id all-sessions)]
+      (let [store (:store memory-service)]
         (format/message-get-text
-         (sqlite/get-search-message (:store memory-service) id
-                                    (cond-> {}
-                                      session-id* (assoc :session-id session-id*))))))}))
+         (if (conversation? store context session-id all-sessions)
+           (first (conversation/dialogue store (:session-id context) {:id id :session-id session-id}))
+           (sqlite/get-search-message store id
+                                      {:session-id (message-scope! context session-id all-sessions)})))))}))

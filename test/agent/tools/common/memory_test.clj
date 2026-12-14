@@ -451,8 +451,10 @@
           (is (thrown? clojure.lang.ExceptionInfo (tools/execute-tool registry* :message_get input ctx)))
           (is (thrown? clojure.lang.ExceptionInfo
                        (tools/execute-tool registry* :message_search {:all-sessions true} ctx)))
-          (is (= full-get (tools/execute-tool registry* :message_get input
-                                              (assoc ctx :telegram-previous-session-id (:id chat-session)))))
+          (is (thrown? clojure.lang.ExceptionInfo
+                       (tools/execute-tool registry* :message_get input
+                                           (assoc ctx :telegram-previous-session-id (:id chat-session))))
+              "An unverified context field cannot authorize a different conversation")
           (is (= full-get (tools/execute-tool registry* :message_get input
                                               (update ctx :permissions conj :message-read-all)))))
         (is (= "Message not found" scoped-get))

@@ -48,7 +48,8 @@ Memory has separate read and durable-write paths.
 
 - `memory_recall`: first broad lookup for relevant prior facts.
 - `vault_search`: search approved indexed vault notes.
-- `message_search`: search persisted chat messages.
+- `message_search` finds persisted messages. In Telegram omit `session-id` to search the conversation across rotations. Use a time range or page around a matching message with `before-id` and `after-id`.
+- `message_get` reads the original visible text by message ID. Check it before relying on an abbreviated search result.
 - `memory_extract_session`: explicit session consolidation only, when user asks to save or extract memory.
 
 Background idle extraction may create candidate vault notes after a configured
