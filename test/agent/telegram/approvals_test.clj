@@ -259,7 +259,7 @@
         (is (= :processed (telegram/process-update!
                            system config opts
                            (callback-update-for 1 100 7 55 (str "ta:run:" (:id approval))))))
-        (is (= ["Cron run queued · run-2026-12-07\nIris will post the result or status here."] @sent)))
+        (is (= ["Запустил в фоне."] @sent)))
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))
