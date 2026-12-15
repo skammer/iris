@@ -15,7 +15,8 @@
    [clojure.string :as str]))
 
 (def ^:private callback-prefix "ta")
-(def ^:private input-preview-chars 1800)
+(def ^:private legacy-details-limit 2950)
+(def ^:private rich-card-limit 32000)
 
 (defn- callback-data [action approval-id]
   (str callback-prefix ":" (name action) ":" approval-id))
@@ -39,27 +40,25 @@
 (defn- approval-details [approval]
   (str "approval_id: " (:id approval) "\n"
        "input:\n"
-       (truncate (json/generate-string (:input approval) {:pretty true})
-                 input-preview-chars)))
+       (json/generate-string (:input approval) {:pretty true})))
 
-(defn- complete-preview? [approval]
-  (and (<= (count (json/generate-string (:input approval) {:pretty true})) input-preview-chars)
-       (<= (count (tool-display/escape-html (approval-details approval))) 3000)))
+(defn- complete-legacy? [approval]
+  (<= (count (tool-display/escape-html (approval-details approval))) legacy-details-limit))
 
-(defn- card-heading [approval]
+(defn- card-heading [approval complete?]
   (str "Tool approval required\n"
        "Tool: " (tool-display/escape-html (:tool-name approval)) "\n"
        "Reason: " (tool-display/escape-html-truncated (approval-reason approval) 300) "\n"
-       (when-not (complete-preview? approval)
-         "Аргументы показаны не полностью. Проверьте и подтвердите вызов в Web UI.\n")
+       (when-not complete?
+         "Полный запрос слишком длинный для Telegram. Подтвердить можно только в Web UI → Tools → Tool Approvals.\n")
        (when-let [{:keys [decision reason]} (:magi-review approval)]
          (str "MAGI · " (tool-display/escape-html (name decision))
               " — " (tool-display/escape-html-truncated reason 600) "\n"))))
 
 (defn card-html [approval]
-  (str (card-heading approval)
+  (str (card-heading approval (complete-legacy? approval))
        "<blockquote expandable>details\n\n<code>"
-       (tool-display/escape-html-truncated (approval-details approval) 3000)
+       (tool-display/escape-html-truncated (approval-details approval) legacy-details-limit)
        "</code></blockquote>"))
 
 (defn- rich-buttons-html
@@ -84,16 +83,25 @@
          "\">Deny</tg-button>"
          "</tg-button-row>")))
 
+(defn- rich-card [approval status complete?]
+   (let [details (if complete? (approval-details approval) (truncate (approval-details approval) 2000))
+         ;; A command can itself contain a fenced Markdown document.
+         fence (apply str (repeat (inc (reduce max 2 (map count (re-seq #"`+" details)))) "`"))]
+     (str (card-heading approval complete?)
+          "\n<details><summary>Аргументы</summary>\n\n"
+          fence "\n" details "\n" fence "\n\n</details>\n\n"
+          (rich-buttons-html (:id approval) status complete?))))
+
+(defn- full-rich-card [approval]
+  (let [card (rich-card approval nil true)]
+    (when (<= (count card) rich-card-limit) card)))
+
 (defn rich-card-html
   ([approval] (rich-card-html approval nil))
   ([approval status]
-   (let [details (approval-details approval)
-         ;; A command can itself contain a fenced Markdown document.
-         fence (apply str (repeat (inc (reduce max 2 (map count (re-seq #"`+" details)))) "`"))]
-     (str (card-heading approval)
-          "\n<details><summary>Аргументы</summary>\n\n"
-          fence "\n" details "\n" fence "\n\n</details>\n\n"
-          (rich-buttons-html (:id approval) status (complete-preview? approval))))))
+   (if-let [full (full-rich-card approval)]
+     (if status (rich-card approval status true) full)
+     (rich-card approval status false))))
 
 (defn keyboard [approval-id]
   {:inline_keyboard [[{:text "Approve & run"
@@ -103,7 +111,7 @@
 
 (defn- card-keyboard [approval]
   (cond-> (keyboard (:id approval))
-    (not (complete-preview? approval)) (update-in [:inline_keyboard 0] subvec 1)))
+    (not (complete-legacy? approval)) (update-in [:inline_keyboard 0] subvec 1)))
 
 (defn send-card!
   [system config opts chat-id approval]
@@ -244,7 +252,11 @@
       (not= :waiting (:phase wait))
       (ack! (if (= :approval-denied (:error-type wait)) "Already denied." "Already handled."))
 
-      (and (= action :run) (not (complete-preview? (tool-approvals/get-request store approval-id))))
+      (and (= action :run)
+           (let [approval (tool-approvals/get-request store approval-id)]
+             (not (if (get-in callback-query [:message :rich_message])
+                    (full-rich-card approval)
+                    (complete-legacy? approval)))))
       (ack! "Проверьте полные аргументы в Web UI.")
 
       (= action :deny)

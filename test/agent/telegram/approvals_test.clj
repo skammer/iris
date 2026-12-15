@@ -47,10 +47,22 @@
     (is (str/includes? card "echo ==config== *abc* ```"))
     (is (str/includes? card "\n````\n\n</details>"))))
 
+(deftest approval-budget-depends-on-delivered-format
+  (doseq [size [2050 8000]]
+    (let [prompt (str (apply str (repeat size "я")) "КОНЕЦ")
+          approval {:id "edit" :tool-name "cronjob" :input {:action "update" :prompt prompt}}
+          html (telegram-approvals/rich-card-html approval)]
+      (is (str/includes? html prompt))
+      (is (str/includes? html "ta:run:edit"))
+      (is (str/includes? html "ta:deny:edit"))
+      (is (= (< size 2900) (str/includes? (telegram-approvals/card-html approval) "КОНЕЦ")))
+      (is (= (if (< size 2900) 2 1)
+             (count (first (:inline_keyboard (#'telegram-approvals/card-keyboard approval)))))))))
+
 (deftest truncated-input-cannot-be-authorized-from-preview
   (doseq [ch ["a" "<"]]
     (let [html (telegram-approvals/rich-card-html
-                {:id "long" :input {:command (apply str (repeat (if (= ch "a") 2000 900) ch))}})]
+                {:id "long" :input {:command (apply str (repeat 33000 ch))}})]
       (is (str/includes? html "Web UI"))
       (is (str/includes? html "ta:deny:long"))
       (is (not (str/includes? html "ta:run:long"))))))
