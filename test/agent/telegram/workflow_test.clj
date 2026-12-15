@@ -290,3 +290,29 @@
             (outbox/settle! store (:id answer) :sent {})
             (is (nil? (outbox/claim! store "401"))))
           (is (= 2 (count @model))))))))
+
+(deftest model-progress-updates-one-draft-before-tool-finishes
+  (let [drafts (atom [])
+        sent (atom [])
+        updated (promise)
+        status "<tg-thinking>Сверяю показания</tg-thinking>"]
+    (with-workflow
+      [(assoc (call "one") :content "<progress>Сверяю показания</progress>private") "Готово"]
+      (fn [& _]
+        (is (true? (deref updated 3000 false)))
+        {:exit 0})
+      (fn [{:keys [system config opts model]}]
+        (telegram/process-update!
+         (assoc-in system [:config :tools :yolo?] true)
+         (assoc config :rich-messages? true)
+         (assoc opts
+                :send-rich-message-draft-fn (fn [_ id text]
+                                              (swap! drafts conj [id text])
+                                              (when (= status text) (deliver updated true)))
+                :send-rich-message-fn (fn [_ text] (swap! sent conj text))
+                :send-rich-message-with-reply-markup-fn (fn [_ text _] (swap! sent conj text)))
+         (update-for 1 100 7 "сверь показания"))
+        (is (str/includes? (pr-str (get-in (first @model) [:request :messages])) "<progress>"))
+        (is (= 1 (count (set (map first @drafts)))))
+        (is (= status (second (last @drafts))))
+        (is (= ["Готово"] @sent))))))

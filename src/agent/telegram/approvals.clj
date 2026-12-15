@@ -46,7 +46,7 @@
   (and (<= (count (json/generate-string (:input approval) {:pretty true})) input-preview-chars)
        (<= (count (tool-display/escape-html (approval-details approval))) 3000)))
 
-(defn card-html [approval]
+(defn- card-heading [approval]
   (str "Tool approval required\n"
        "Tool: " (tool-display/escape-html (:tool-name approval)) "\n"
        "Reason: " (tool-display/escape-html-truncated (approval-reason approval) 300) "\n"
@@ -54,10 +54,13 @@
          "Аргументы показаны не полностью. Проверьте и подтвердите вызов в Web UI.\n")
        (when-let [{:keys [decision reason]} (:magi-review approval)]
          (str "MAGI · " (tool-display/escape-html (name decision))
-              " — " (tool-display/escape-html-truncated reason 600) "\n"))
-       "<blockquote expandable>details\n\n"
+              " — " (tool-display/escape-html-truncated reason 600) "\n"))))
+
+(defn card-html [approval]
+  (str (card-heading approval)
+       "<blockquote expandable>details\n\n<code>"
        (tool-display/escape-html-truncated (approval-details approval) 3000)
-       "</blockquote>"))
+       "</code></blockquote>"))
 
 (defn- rich-buttons-html
   [approval-id status complete?]
@@ -84,8 +87,13 @@
 (defn rich-card-html
   ([approval] (rich-card-html approval nil))
   ([approval status]
-   (str (card-html approval) "\n\n"
-        (rich-buttons-html (:id approval) status (complete-preview? approval)))))
+   (let [details (approval-details approval)
+         ;; A command can itself contain a fenced Markdown document.
+         fence (apply str (repeat (inc (reduce max 2 (map count (re-seq #"`+" details)))) "`"))]
+     (str (card-heading approval)
+          "\n<details><summary>Аргументы</summary>\n\n"
+          fence "\n" details "\n" fence "\n\n</details>\n\n"
+          (rich-buttons-html (:id approval) status (complete-preview? approval))))))
 
 (defn keyboard [approval-id]
   {:inline_keyboard [[{:text "Approve & run"
@@ -244,7 +252,7 @@
         (settle! :denied)
         (ack! (if already? "Already denied." "Denied."))
         (when-not already?
-          (notify! "Tool denied.")
+          (when-not (get-in callback-query [:message :rich_message]) (notify! "Tool denied."))
           (next!)))
 
       :else
@@ -277,8 +285,11 @@
                 success? (= :succeeded (:phase execution))]
             (settle! (if success? :completed :failed))
             (when-not @stopped?
-              (notify! (if (and success? (= :cronjob tool-name) (= :telegram (:completion result)))
-                         (:content result)
-                         (status-text tool-name execution result)))
+              (cond
+                (and success? (= :cronjob tool-name) (= :telegram (:completion result)))
+                (notify! (:content result))
+
+                (or (not success?) (and (some? (:exit result)) (not= 0 (:exit result))))
+                (notify! (status-text tool-name execution result)))
               (next!))))))
     :processed))

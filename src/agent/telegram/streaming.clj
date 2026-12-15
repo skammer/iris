@@ -11,6 +11,14 @@
   (when (= "private" (:type chat))
     (atom (.nextInt (java.util.concurrent.ThreadLocalRandom/current) 1 2147483647))))
 
+(defn progress-state []
+  {:text (atom "Думаю…") :changed (java.util.concurrent.ArrayBlockingQueue. 1)})
+
+(defn update-progress! [{:keys [text changed]} status]
+  (when (and text (seq status) (not= status @text))
+    (reset! text status)
+    (.offer ^java.util.concurrent.ArrayBlockingQueue changed true)))
+
 (defn start-typing-indicator!
   [safe! system config opts chat-id draft]
   (let [token (:bot-token config)
@@ -18,17 +26,24 @@
         preview! (or (:send-rich-message-draft-fn opts)
                      #(api/send-rich-message-draft! token %1 %2 %3
                                                     {:can-stop? true :keep-on-stop? false}))
+        {:keys [text changed]} (or (:progress opts) (progress-state))
         running? (atom true)
         worker (future
                  (loop [rich? (and draft (rich/enabled? config))]
                    (when (and @running? (not @(:stopped? opts)))
                      (let [shown? (and rich?
                                        (safe! system chat-id :draft-update
-                                              #(do (preview! chat-id @draft "<tg-thinking>Думаю…</tg-thinking>")
+                                              #(do (preview! chat-id @draft (rich/compose-draft @text nil))
                                                    true)))]
                        (when (and (not shown?) @running? (not @(:stopped? opts)))
                          (safe! system chat-id :typing #(typing! chat-id "typing")))
-                       (Thread/sleep (long (if shown? progress-refresh-ms typing-refresh-ms)))
+                       (if shown?
+                         (when (.poll ^java.util.concurrent.ArrayBlockingQueue changed
+                                      (long progress-refresh-ms) java.util.concurrent.TimeUnit/MILLISECONDS)
+                           ;; Coalesce updates during fast tool rounds.
+                           (Thread/sleep 600)
+                           (.clear ^java.util.concurrent.ArrayBlockingQueue changed))
+                         (Thread/sleep (long typing-refresh-ms)))
                        (recur shown?)))))]
     (fn []
       (reset! running? false)

@@ -40,6 +40,13 @@
     (is (str/includes? pending "style=\"danger\""))
     (is (str/includes? completed "type=\"disabled\" style=\"success\""))))
 
+(deftest rich-card-keeps-command-markers-literal
+  (let [card (telegram-approvals/rich-card-html
+              {:id "a" :tool-name "bash" :input {:command "echo ==config== *abc* ```"}})]
+    (is (str/includes? card "\n````\napproval_id: a"))
+    (is (str/includes? card "echo ==config== *abc* ```"))
+    (is (str/includes? card "\n````\n\n</details>"))))
+
 (deftest truncated-input-cannot-be-authorized-from-preview
   (doseq [ch ["a" "<"]]
     (let [html (telegram-approvals/rich-card-html
@@ -155,8 +162,7 @@
       (is (= "approved" (:status (tool-approvals/get-request store (:id approval)))))
       (is (= [{:callback-id "callback-1" :body {:text "Running."}}] @answers))
       (is (= [{:chat-id 100 :message-id 55 :reply-markup nil}] @edits))
-      (is (= [{:chat-id 100 :text "bash status: ok"}
-              {:chat-id 100 :text "agent continued"}]
+      (is (= [{:chat-id 100 :text "agent continued"}]
              @sent))
       (is (not-any? #(str/includes? (str (:content %)) "Approved tool result") @continuation-messages))
       (is (= (:requested-by approval) @continuation-session-id))
@@ -230,7 +236,7 @@
         (is (= :processed
                (telegram/process-update! system config opts
                                          (callback-update-for 1 100 7 55 (str "ta:run:" (:id first-approval)))))))
-      (is (= [{:chat-id 100 :text "bash status: ok"}] @sent))
+      (is (empty? @sent))
       (is (= 1 (count @html-sent)))
       (is (str/includes? (:text (first @html-sent)) "Tool approval required"))
       (is (str/includes? (:text (first @html-sent)) (:id nested-approval)))

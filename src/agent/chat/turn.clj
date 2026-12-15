@@ -290,6 +290,13 @@
                                                        (get-in % [:metadata :prompt-section :source :name])))
                        (:root cfg) (remove #(= :learned-profile (get-in % [:metadata :prompt-section :source]))))
         policy (prompt-message "system" :autonomy (workspace/instructions cfg context))
+        progress (when (= :telegram submission-scope)
+                   (prompt-message "system" :telegram-progress
+                                   (str "For multi-step work, start the assistant text alongside tool calls with "
+                                        "<progress>Сверяю показания за вчера</progress> using your own short status "
+                                        "in the user's language. This updates one temporary indicator. Change it when "
+                                        "the task moves to a new stage. Use plain words only, up to 96 characters. "
+                                        "No reasoning, technical details, private data or tool names. Omit from final answers.")))
         mode-messages (prompts/apply-mode [] (:active-mode session))
         telegram-history (when (= :telegram submission-scope)
                            (telegram-sessions/previous-dialogue-context (:store system) session prompt))
@@ -312,7 +319,7 @@
                           (prompt-message "user" :memory (:content (chat-memory/memory-message recall))))])
         ;; Keep all operator and mode instructions ahead of attributed evidence.
         messages (into (into (filterv #(= "system" (:role %)) iris-context) mode-messages)
-                       (concat (when policy [policy]) (remove #(= "system" (:role %)) iris-context) advisory))]
+                       (concat (keep identity [policy progress]) (remove #(= "system" (:role %)) iris-context) advisory))]
     [(constantly messages)]))
 
 (defn- prepare-turn-env

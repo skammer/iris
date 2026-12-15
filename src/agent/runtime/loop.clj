@@ -510,6 +510,13 @@
                        (range) calls tool-names)}
       (execute! step))))
 
+(defn public-progress [response]
+  ;; Only an explicit status on a tool turn is public. Never use reasoning or raw deltas.
+  (when (and (seq (:tool-calls response)) (string? (:content response)))
+    (some-> (re-find #"^\s*<progress>([\p{L}\p{M}\p{N} ,.!?…:()—–-]{1,96})</progress>"
+                     (:content response))
+            second str/trim not-empty)))
+
 (defn- execute-turn!
   [{:keys [env event-sink base request-id doom-loop-config* execute-step-fn cancellation-token
            chat-profile* approval-fn tool-output-max-chars delta-emitted? emit-delta!
@@ -523,7 +530,9 @@
         (discard-pending-deltas!)
         (doom-loop-terminal! env doom-check doom-loop-config* step-no
                              final-messages trace usage*))
-      (let [executed (execute-tool-round! execute-step-fn executable-step (:tool-calls llm-response) user-answer-enabled?)
+      (let [_ (when-let [status (public-progress llm-response)]
+                (runtime-events/emit! event-sink :message-update base {:kind :progress :status-text status}))
+            executed (execute-tool-round! execute-step-fn executable-step (:tool-calls llm-response) user-answer-enabled?)
             cancelled? (cancel/cancelled? cancellation-token)
             receipts (:receipts executed)
             wait (when user-answer-enabled?

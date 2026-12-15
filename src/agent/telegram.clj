@@ -261,6 +261,10 @@
                               event))
                     payload (:payload event)]
                 (when (and (not @stopped?) event
+                           (session-event? event session-id "message-update")
+                           (#{:progress "progress"} (:kind payload)))
+                  (tg-streaming/update-progress! (:progress opts) (:status-text payload)))
+                (when (and (not @stopped?) event
                            (session-event? event session-id "tool-execution-end")
                            (not (get-in payload [:receipt :result :user-answer-wait])))
                   (when (and (= "telegram_ask"
@@ -323,7 +327,7 @@
     (when send!
       ;; Some providers put a reasoning prefix in the final text itself.
       (let [text (str/replace (or (:content result) "")
-                              #"(?is)^(?:\s*<(think|thinking|tg-thinking)>.*?(?:</\1>|$)\s*)+" "")]
+                              #"(?is)^(?:\s*<(think|thinking|tg-thinking|progress)>.*?(?:</\1>|$)\s*)+" "")]
         (when-not (str/blank? text) (send! chat-id text))))))
 
 (defn- run-turn!
@@ -362,6 +366,7 @@
                       (fn [cid text] (tg-api/send-message! token cid text)))))
         stop-typing! (atom nil)
         draft (tg-streaming/draft-id chat)
+        opts (assoc opts :progress (tg-streaming/progress-state))
         active {:request-id request-id :chat-id chat-id :session-id session-id :stopped? stopped?
                 :draft-id draft}
         start! (bound-fn []
