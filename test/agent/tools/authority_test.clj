@@ -71,3 +71,36 @@
       (spit file "changed")
       (is (= :cron-action-not-authorized (attempt reg cmd (assoc ctx :scheduled-scope (scope run)))))
       (finally (io/delete-file file true)))))
+
+(deftest scheduled-scalar-arguments
+  (let [file (java.io.File/createTempFile "authority" ".txt")
+        policy {:grants {"sensors" {:revision 8 :prompt "hash"
+                                    :commands [["read" :reference :number :number-or-null]]
+                                    :files {(str file) (security/sha256-hex "")}}}}
+        scope {:job "sensors" :revision 8 :prompt "hash" :reference "2026-12-15T06:00:00Z"}
+        parse #(authority/scheduled-argv policy (assoc scope :used (atom #{})) %)]
+    (try
+      (is (= ["read" (:reference scope) "-1.2" "null"]
+             (parse "read \"2026-12-15T06:00:00Z\" '-1.2' null")))
+      (is (= ["read" (:reference scope) "1" "2"]
+             (parse "read '2026-12-15T06:00:00Z' 1 \"2\"")))
+      (doseq [cmd ["read \"yesterday\" 1 null" "read 2026-12-15T06:00:00Z null 1"
+                   "read 2026-12-15T06:00:00Z 1 $(id)" "read 2026-12-15T06:00:00Z 1 2;"]]
+        (is (nil? (parse cmd))))
+      (finally (io/delete-file file true)))))
+
+(deftest local-admin-is-opt-in-and-owner-chat-only
+  (let [policy {:owner 42 :owner-admin? true}
+        ctx {:permission-profile :chat :telegram-chat-id 42 :yolo? true}
+        protected? #(authority/protected? policy {:source :builtin :name %1} {} :act (merge ctx %2))]
+    (doseq [tool [:bash :write :edit :system_reload]]
+      (is (not (protected? tool {})))
+      (is (authority/protected? {:owner 42} {:source :builtin :name tool} {} :act ctx)))
+    (doseq [scope [{:delegated? true} {:private-worker? true} {:telegram-chat-id 41}
+                   {:telegram-thread-id 123} {:telegram-topic-scoped? true} {:yolo? false}
+                   {:permission-profile :api} {:cron-run-id "x"} {:approval-id "past"}]]
+      (is (protected? :bash scope)))
+    (doseq [tool [:http :telegram_send_document :cronjob :homeassistant :vetka]]
+      (is (protected? tool {})))
+    (is (authority/protected? policy {:source :mcp :name :bash} {} :act ctx))
+    (is (= "ok" (attempt (assoc (registry nil) :authority policy) "printf ok" ctx)))))

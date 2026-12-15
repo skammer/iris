@@ -127,6 +127,14 @@ the operator. A positive review still requires a human decision in Web UI
 **Tools → Tool Approvals** or on the Telegram card. YOLO skips the prompt
 while retaining permission checks, explicit denials and cron restrictions.
 
+With an Iris workspace, protected calls still need confirmation under YOLO.
+On a trusted isolated host, `:tools :workspace :owner-admin? true` together
+with `:tools :yolo? true` exempts built-in bash, write, edit and system_reload
+in the owner's direct Telegram chat only. Off by default. Topics, workers,
+cron and delegated calls stay restricted. The shell can use all service
+account privileges, including network access, so this setting removes technical
+enforcement of outbound approval for effects performed through shell commands.
+
 Telegram message lookup requires `:memory-read` and is limited to the current
 session and its immediate predecessor after automatic rotation. Add
 `:message-read-all` to the chat profile only for trusted cross-session access.

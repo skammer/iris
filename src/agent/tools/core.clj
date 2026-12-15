@@ -416,7 +416,9 @@
         cron?
         (throw (tool-error :cron-action-not-authorized
                            (str "Cron cannot execute " (name tool-name)
-                                " without a rule authorizing this action before the run")
+                                " without a rule authorizing this action before the run"
+                                (when (and strict? (= :bash tool-name))
+                                  ". Check cron-grants.edn for scheduled trigger, job revision, prompt and file hashes, exact arguments and prior use. This is not a Unix permission error."))
                            {:tool-name tool-name}))
 
         (and strict? (or (:delegated? context) (:private-worker? context)
