@@ -123,6 +123,16 @@
                       {:type :revision-conflict :id id :expected-revision expected-revision})))
     (get-job store id)))
 
+(defn update-prompt! [store id revision prompt origin]
+  ;; Persist the grant binding in the same write. Never reschedule a pending occurrence.
+  (db/with-connection store
+    (fn [conn]
+      (or (select-job conn "UPDATE cron_jobs SET prompt=?, origin_json=?, revision=revision+1, updated_at=?
+                            WHERE id=? AND revision=? AND deleted_at IS NULL RETURNING *"
+                      [prompt (json origin) (db/now-str) id revision])
+          (throw (ex-info "cron job revision conflict"
+                          {:type :revision-conflict :id id :expected-revision revision}))))))
+
 (defn set-job-status! [store id expected-revision status next-run-at]
   (let [now (db/now-str)
         deleted-at (when (= :deleted status) now)

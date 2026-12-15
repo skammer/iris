@@ -16,6 +16,8 @@
    [agent.persistence.sqlite :as sqlite]
    [agent.persistence.sqlite.requests :as requests]
    [agent.persistence.sqlite.telegram-outbox :as telegram-outbox]
+   [agent.security :as security]
+   [agent.tools.authority :as authority]
    [agent.tools.common.cron :as cron-tool]
    [agent.tools.core :as tools]
    [agent.ui.cron :as ui-cron]
@@ -560,3 +562,49 @@
               (is (thrown? Exception (cron-service/run-now! service id)))
               (is (str/includes? (#'chat-turn/private-activity system cfg context) "Verified dates"))))))
       (finally (sqlite/close-store! store) (io/delete-file path true)))))
+
+(deftest direct-owner-prompt-edit-preserves-only-bound-commands
+  (let [{:keys [path store]} (temp-store)
+        service (:cron-service (test-system store))
+        job (cron-service/create-job! service
+                                      {:name "Sensor" :prompt "first"
+                                       :schedule {:kind :cron :expression "0 9 * * *"}} {})
+        id (:id job)
+        script (java.io.File/createTempFile "sensor" ".txt")
+        policy {:owner 42 :owner-admin? true
+                :grants {id {:revision 1 :prompt (security/sha256-hex "first")
+                             :files {(str script) (security/sha256-hex "")}
+                             :commands [["read" :reference]]}}}
+        reg (-> (tools/create-registry)
+                (assoc :authority policy)
+                (tools/register-tool (cron-tool/create-cronjob-tool service)))
+        input {:action "update" :id id :revision 1 :prompt "second" :purpose "refresh"}
+        context {:user "chat" :telegram-chat-id 42 :permission-profile :chat :yolo? true
+                 :permissions #{:cron-manage :cron-read}}
+        edit #(tools/execute-tool reg :cronjob % context)
+        scope (fn [j] (assoc (authority/run-scope
+                              {:trigger :scheduled :job-id id :job-revision (:revision j)
+                               :scheduled-for "t" :snapshot (#'cron-service/snapshot service j)})
+                             :used (atom #{})))]
+    (try
+      (swap! (:system-ref service) #(-> % (assoc :tool-registry reg)
+                                          (assoc-in [:config :tools :workspace :owner] 42)))
+      (doseq [extra [{:schedule {}} {:notification {}} {:tool-profile "other"} {:name "new"} {:action :run}]]
+        (is (not (authority/owner-prompt-edit? policy context (merge (assoc input :action :update) extra)))))
+      (doseq [extra [{:delegated? true} {:telegram-thread-id 1} {:telegram-chat-id 43} {:cron-run-id "x"}]]
+        (is (not (authority/owner-prompt-edit? policy (merge context extra) (assoc input :action :update)))))
+      (let [saved (edit input)
+            _ (is (= 2 (:revision saved)))
+            _ (is (= (:next-run-at job) (:next-run-at saved)))
+            _ (is (thrown? clojure.lang.ExceptionInfo (edit input)))
+            next-job (edit (assoc input :revision 2 :prompt "third"))
+            current (cron-service/get-job service id)]
+        (is (= "third" (:prompt current)))
+        (is (= 3 (:revision next-job)))
+        (is (= ["read" "t"] (authority/scheduled-argv policy (scope current) "read t")))
+        (is (nil? (authority/scheduled-argv policy (scope current) "other t")))
+        (is (nil? (authority/scheduled-argv policy (scope (assoc current :prompt "changed")) "read t")))
+        (is (nil? (authority/scheduled-argv policy (scope (update current :revision inc)) "read t")))
+        (is (nil? (authority/scheduled-argv (assoc-in policy [:grants id :commands] [["other" :reference]])
+                                            (scope current) "other t"))))
+      (finally (sqlite/close-store! store) (io/delete-file path true) (io/delete-file script true)))))

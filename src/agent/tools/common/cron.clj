@@ -81,6 +81,7 @@
     (tools/create-tool-description
      :cronjob
      (str "Create, inspect, update, pause, resume, run, cancel, or delete persistent scheduled agent jobs. "
+          "For a prompt-only edit, send only action=update, id, revision, prompt and optional purpose. Omit unchanged settings. "
           "Run starts a background task and returns its run ID. In Telegram the task announces its result or status in this conversation. "
           "A successful run action ends the current turn with an acknowledgement. "
           "For private iris-research creation set done-when to a verifiable criterion, next-step to the first step, and step-limit to 2–32 model calls per run. "
@@ -151,6 +152,7 @@
           (throw (tools/permission-error #{:workspace} (:permissions context)))))
       (when (and (cron/workspace-owner service) (:telegram-chat-id context)
                  (#{:create :update} action)
+                 (not (cron/owner-prompt-edit? service context input))
                  (not (#{:iris-dream :iris-research}
                        (keyword (or (:tool-profile input)
                                     (when id (:tool-profile (require-job! service id))))))))
@@ -175,7 +177,9 @@
                                                     :done-when :next-step :step-limit)
                                     {:created-by (or (:user context) "agent")
                                      :origin (cond-> (origin context) goal? (assoc :goal goal))}))
-        :update (cron/update-job! service id revision (dissoc (relative-at input) :action :id :revision :limit :status))
+        :update (if (cron/owner-prompt-edit? service context input)
+                  (cron/update-owner-prompt! service context input)
+                  (cron/update-job! service id revision (dissoc (relative-at input) :action :id :revision :limit :status)))
         :pause (cron/set-status! service id :paused revision)
         :resume (cron/set-status! service id :active revision)
         :run (let [target (origin context)

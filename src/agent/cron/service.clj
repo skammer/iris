@@ -11,6 +11,7 @@
    [agent.llm.registry :as llm-registry]
    [agent.llm.service :as llm-service]
    [agent.logging :as logging]
+   [agent.tools.authority :as authority]
    [agent.tools.core :as tools]
    [clojure.string :as str])
   (:import
@@ -169,6 +170,29 @@
       :claimed (store/finish-run! (:store service) (:id run) :cancelled {:notification-status :suppressed})
       {:active false})))
 
+(defn owner-prompt-edit? [service context input]
+  (authority/owner-prompt-edit? (get-in (some-> service :system-ref deref) [:tool-registry :authority])
+                               context input))
+
+(defn update-owner-prompt! [service context {:keys [id revision prompt] :as input}]
+  (let [policy (get-in (current-system service) [:tool-registry :authority])
+        job (job! service id)
+        target (get-in job [:notification :target])
+        text (required-text! :prompt prompt)]
+    (when-not (and (authority/owner-prompt-edit? policy context input)
+                   (or (nil? target)
+                       (and (= :telegram (keyword (:adapter target)))
+                            (= (str (:owner policy)) (str (:recipient target)))
+                            (not (:thread-id target)))))
+      (throw (ex-info "Only private job prompts can be edited directly" {:type :tool-blocked})))
+    (when-not (= revision (:revision job))
+      (throw (ex-info "cron job revision conflict" {:type :revision-conflict :id id})))
+    (let [binding (authority/prompt-binding policy job text)
+          origin (cond-> (:origin job) binding (assoc :prompt-binding binding))
+          saved (store/update-prompt! (:store service) (:id job) revision text origin)]
+      (event! service :cron.job.updated (:id saved) {:revision (:revision saved) :prompt-only true})
+      saved)))
+
 (defn update-job! [service id-or-name expected-revision changes]
   (let [existing (job! service id-or-name)
         _ (when-not expected-revision
@@ -199,7 +223,8 @@
         notification (:notification job)
         allowed (cond-> (:allowed-tools profile)
                   (= :agent (some-> notification :policy keyword)) (conj :cron_notify))]
-    (merge {:job-id (:id job) :job-revision (:revision job) :name (:name job)
+    (merge (select-keys (:origin job) [:prompt-binding])
+                   {:job-id (:id job) :job-revision (:revision job) :name (:name job)
                     :prompt (:prompt job) :schedule (:schedule job) :timezone (:timezone job)
                     :notification notification}
                    model profile {:allowed-tools allowed

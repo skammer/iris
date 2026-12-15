@@ -25,10 +25,17 @@
        (not-any? context [:telegram-thread-id :telegram-topic-scoped? :delegated?
                           :private-worker? :cron-run-id :approval-id])))
 
+(defn owner-prompt-edit? [policy context input]
+  (and (owner-admin? policy context)
+       (= :update (:action input))
+       (every? #{:action :id :revision :prompt :purpose} (keys input))
+       (string? (:id input)) (pos-int? (:revision input)) (string? (:prompt input))))
+
 (defn protected? [{:keys [owner] :as policy} {:keys [source name]} input op context]
   (not (and (= :builtin source)
             (or (autonomous name)
                 (and (#{:bash :write :edit :system_reload} name) (owner-admin? policy context))
+                (and (= :cronjob name) (owner-prompt-edit? policy context input))
                 (and (#{:homeassistant :cronjob} name) (= :read op))
                 (and (= :cronjob name) (= :create (:action input))
                      (#{:iris-research :iris-dream} (keyword (:tool-profile input))))
@@ -36,10 +43,30 @@
                 (and (= :telegram_ask name) owner (= owner (:telegram-chat-id context))
                      (not (:telegram-thread-id context)) (not (:delegated? context)))))))
 
+(defn- grant-hash [{:keys [revision prompt files commands]}]
+  ;; EDN distinguishes literal arguments from keyword placeholders.
+  (security/sha256-hex (pr-str [revision prompt (into (sorted-map) files) commands])))
+
+(defn- binding-for [grant revision prompt]
+  {:grant-hash (grant-hash grant)
+   :revision revision :prompt (security/sha256-hex prompt)})
+
+(defn prompt-binding
+  "Carry only a currently matching grant through an owner-authorized text edit."
+  [policy {:keys [id revision prompt origin]} new-prompt]
+  (when-let [grant (get-in policy [:grants id])]
+    (when-not (or (and (= revision (:revision grant))
+                       (= (security/sha256-hex prompt) (:prompt grant)))
+                  (= (:prompt-binding origin) (binding-for grant revision prompt)))
+      (throw (ex-info "Cron command grant is already stale. Review it before editing this job."
+                      {:type :validation-failed :id id})))
+    (binding-for grant (inc revision) new-prompt)))
+
 (defn run-scope [{:keys [job-id job-revision trigger scheduled-for snapshot]}]
   (when (= :scheduled trigger)
-    {:job job-id :revision job-revision :reference (str scheduled-for)
-     :prompt (security/sha256-hex (:prompt snapshot))}))
+    (cond-> {:job job-id :revision job-revision :reference (str scheduled-for)
+             :prompt (security/sha256-hex (:prompt snapshot))}
+      (:prompt-binding snapshot) (assoc :prompt-binding (:prompt-binding snapshot)))))
 
 (defn- argument [spec token reference]
   ;; Normalize only scalar data. Never evaluate shell quoting or expand variables.
@@ -61,9 +88,14 @@
 
 (defn scheduled-argv
   "No shell expansion. A matching template can run at most once in a scheduled run."
-  [{:keys [grants]} {:keys [job revision prompt reference used]} command]
+  [{:keys [grants]} {:keys [job revision prompt reference used prompt-binding]} command]
   (let [{:keys [files commands] :as grant} (get grants job)]
-    (when (and grant used (= revision (:revision grant)) (= prompt (:prompt grant))
+    (when (and grant used
+               (or (and (= revision (:revision grant)) (= prompt (:prompt grant)))
+                   (and prompt-binding
+                        (= revision (:revision prompt-binding))
+                        (= prompt (:prompt prompt-binding))
+                        (= (:grant-hash prompt-binding) (grant-hash grant))))
                (seq files) (string? command)
                (every? (fn [[path digest]]
                          (and (.isFile (io/file path)) (= digest (security/sha256-hex (slurp path)))))
