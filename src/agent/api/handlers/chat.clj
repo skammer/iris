@@ -5,6 +5,7 @@
    [agent.api.responses :as responses]
    [agent.api.serializers :as ser]
    [agent.api.streaming :as streaming]
+   [agent.board.store :as board]
    [agent.broker.core :as broker]
    [agent.chat :as chat]
    [agent.config :as config]
@@ -270,6 +271,7 @@
   (let [body (h/read-json-body request)
         session-id (:session_id body)]
     (h/ensure-session-exists! system session-id)
+    (board/cancel-team! (:store system) session-id)
     (responses/json-response 200
                              {:data (chat/cancel-session! system session-id)})))
 

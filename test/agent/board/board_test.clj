@@ -1,13 +1,13 @@
 (ns agent.board.board-test
   (:require [agent.board.jobs :as jobs]
-            [agent.runtime.loop :as runtime]
-            [agent.ui.sessions :as ui]
             [agent.board.store :as board]
             [agent.board.worker :as worker]
             [agent.chat.queue :as queue]
             [agent.chat.test-support :as support]
             [agent.persistence.sqlite :as sqlite]
+            [agent.runtime.loop :as runtime]
             [agent.system :as system]
+            [agent.ui.sessions :as ui]
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is]]))
 
@@ -115,3 +115,80 @@
     (is (= "🧑‍💻 Проверяю…" (runtime/public-progress (assoc call :content "<progress>🧑‍💻 Проверяю…</progress>private"))))
     (is (nil? (runtime/public-progress {:content "<progress>secret</progress>"})))
     (is (nil? (runtime/public-progress (assoc (support/tool-call-response :read {}) :content "<progress><b>secret</b></progress>"))))))
+
+(deftest wait-sees-an-early-report-and-keeps-user-history-clean
+  (let [path (support/temp-db-path)
+        responses (atom [(support/tool-call-response :spawn_agent {:agent "reader" :task "check"})
+                         "Started." "Early report." (support/tool-call-response :wait_for {}) "Summary."])
+        requests (atom [])
+        sys (support/test-system path (support/->PlannerProvider responses requests) identity)
+        store (:store sys)
+        sid (:id (sqlite/create-session! store "test"))
+        run #(queue/run! sys {:session-id sid :submission-scope :web :messages [{:role "user" :content %}]})]
+    (try
+      (is (= "Started." (:content (run "delegate"))))
+      (is (eventually sys #(= "completed" (:state (first (:tasks (board/snapshot store sid)))))))
+      (is (= :agent-wait (:stop-reason (run "collect"))))
+      (is (eventually sys #(= "Summary." (:content (last (sqlite/list-messages store sid))))))
+      (is (= ["delegate" "collect"] (mapv :content (filter #(= "user" (:role %)) (sqlite/list-messages store sid)))))
+      (is (re-find #"Early report" (pr-str (get-in (last @requests) [:request :messages]))))
+      (finally (system/close-system! sys) (io/delete-file path true)))))
+
+(deftest cancellation-fences-inflight-writes
+  (let [path (support/temp-db-path)
+        store (sqlite/create-store {:path path})
+        root (:id (sqlite/create-session! store "parent"))
+        ctx {:session-id root :request-id "r" :tool-step 1 :tool-call-id "spawn"}]
+    (try
+      (board/invoke! store nil :spawn_agent {:agent "agent" :task "research"} ctx)
+      (let [job (first (jobs/pending! store (System/currentTimeMillis)))]
+        (is (board/cancel-team! store root))
+        (is (thrown? Exception (board/invoke! store nil :send_message {:to "@parent" :text "stale"}
+                                             (assoc ctx :session-id (:sid job) :request-id (:request job) :delegated? true))))
+        (jobs/finish! store job {:content "late" :stop-reason :completed})
+        (is (= "cancelled" (:state (first (:tasks (board/snapshot store root))))))
+        (is (empty? (jobs/pending! store (System/currentTimeMillis)))))
+      (finally (sqlite/close-store! store) (io/delete-file path true)))))
+
+(deftest question-resumes-both-sessions-on-real-scheduler
+  (let [path (support/temp-db-path)
+        responses (atom [(support/tool-call-response :spawn_agent {:agent "reader" :task "check"})
+                         (support/tool-call-response :wait_for {})
+                         (support/tool-call-response :send_message {:to "@parent" :kind "question" :text "Which year?"})
+                         (support/tool-call-response :wait_for {})
+                         (support/tool-call-response :send_message {:to "@reader" :kind "answer" :text "2025"})
+                         (support/tool-call-response :wait_for {})
+                         "2025 evidence" "Team summary"])
+        requests (atom [])
+        sys (support/test-system path (support/->PlannerProvider responses requests) identity)
+        store (:store sys)
+        sid (:id (sqlite/create-session! store "test"))]
+    (try
+      (reset! (:system-ref sys) sys)
+      (is (= :agent-wait (:stop-reason (queue/run! sys {:session-id sid :submission-scope :web
+                                                         :messages [{:role "user" :content "research 2025"}]}))))
+      (worker/start! sys)
+      (is (loop [left 160]
+            (or (= "Team summary" (:content (last (sqlite/list-messages store sid))))
+                (when (pos? left) (Thread/sleep 100) (recur (dec left))))))
+      (is (= ["result" "answer" "question" "task"] (mapv :kind (:posts (board/snapshot store sid)))))
+      (is (empty? @responses))
+      (is (= 8 (count (filter #(= :invoke (:mode %)) @requests))))
+      (finally (system/close-system! sys) (io/delete-file path true)))))
+
+(deftest expired-lease-and-dependency-failure
+  (let [path (support/temp-db-path)
+        store (sqlite/create-store {:path path})
+        root (:id (sqlite/create-session! store "parent"))
+        ctx {:session-id root :request-id "r" :tool-step 1 :tool-call-id "first"}]
+    (try
+      (let [a (board/invoke! store nil :spawn_agent {:agent "first" :task "collect"} ctx)]
+        (board/invoke! store nil :spawn_agent {:agent "second" :task "review" :needs [(:task-id a)]}
+                       (assoc ctx :tool-call-id "second"))
+        (let [job (first (jobs/pending! store 1))]
+          (is (thrown? Exception (board/invoke! store nil :send_message {:to "@parent" :text "expired"}
+                                               (assoc ctx :session-id (:sid job) :request-id (:request job) :delegated? true))))
+          (worker/tick! {:store store})
+          (is (empty? (jobs/pending! store (System/currentTimeMillis))))
+          (is (= ["failed" "failed"] (mapv :state (:tasks (board/snapshot store root)))))))
+      (finally (sqlite/close-store! store) (io/delete-file path true)))))

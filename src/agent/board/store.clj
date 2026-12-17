@@ -85,6 +85,8 @@
                  {:keys [agent task needs to kind text thread after seconds action id]}]
   (let [h (address (or agent to))
         parent? (= sid root)]
+    (when (and (= op :task) (= action "cancel"))
+      (check! (pos-int? id) "Provide a task ID."))
     (when (#{:spawn_agent :stop_agent :task} op) (check! parent? "Only the parent manages tasks."))
     (when thread (check! (one c "SELECT id FROM board_tasks WHERE root=? AND id=?" root thread) "Unknown task thread."))
     (case op
@@ -127,7 +129,22 @@
                  (+ (System/currentTimeMillis) (* 1000 (or seconds 600))) sid)
           {:parked true}))))
 
-(defn invoke! [store route op input {:keys [session-id request-id tool-step tool-call-id delegated?]}]
+(defn cancel-team!
+  "Cancel outstanding work without deleting the discussion. Fence workers before signalling them."
+  [store root]
+  (when (and root (:datasource store))
+    (db/with-transaction store
+      (fn [c]
+        (when (one c "SELECT sid FROM board_members WHERE root=?" root)
+          (let [n (exec! c "UPDATE board_tasks SET state='cancelled' WHERE root=?
+                            AND state IN ('ready','waiting','claimed','blocked')" root)
+                waits (exec! c "UPDATE board_members SET waiting=NULL WHERE root=? AND waiting IS NOT NULL" root)
+                jobs (exec! c "UPDATE board_jobs SET until_ms=0 WHERE sid IN (SELECT sid FROM board_members WHERE root=?)" root)]
+            (exec! c "UPDATE board_members SET cursor=coalesce((SELECT max(id) FROM board_posts WHERE root=?),0)
+                      WHERE root=? AND sid<>root" root root)
+            (pos? (+ n waits jobs))))))))
+
+(defn invoke! [store route op input {:keys [session-id request-id tool-step tool-call-id delegated? board-run?]}]
   (db/with-transaction store
     (fn [c]
       (when-not delegated?
@@ -136,10 +153,12 @@
       (let [{:keys [root stopped] :as actor} (member c session-id)
             key (pr-str [request-id tool-step tool-call-id op])]
         (check! (and actor (zero? stopped) (= (boolean delegated?) (not= root session-id))) "Invalid board scope.")
-        (when delegated?
+        (when (or delegated? board-run?)
           (check! (one c "SELECT j.sid FROM board_jobs j LEFT JOIN board_tasks t ON t.id=j.task
                          WHERE j.sid=? AND j.request=? AND j.until_ms>? AND (j.task IS NULL OR t.state='claimed')"
                        session-id request-id (System/currentTimeMillis)) "Agent lease expired."))
+        (when (and (not delegated?) (not board-run?) (= op :wait_for))
+          (exec! c "UPDATE board_members SET route=? WHERE sid=?" (db/json-string route) session-id))
         (if-let [old (:response (one c "SELECT response FROM board_calls WHERE root=? AND call_key=?" root key))]
           (db/parse-json-string old)
           (let [result (command! c actor request-id op input)]

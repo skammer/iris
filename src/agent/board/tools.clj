@@ -37,7 +37,7 @@
                (= :chat (:permission-profile env))
                (or background?
                    (and (not (:tool-bundle env)) (nil? (:allowed-tools env))
-                        (not-any? (or context {}) [:cron-run-id :private-worker? :delegated? :approval-id])
+                        (not-any? (or context {}) [:permissions :cron-run-id :private-worker? :delegated? :approval-id])
                         (or (= :web submission-scope)
                             (and (= :telegram submission-scope) (= "private" (:type chat))
                                  (not (:thread-id chat)) (or (nil? owner) (= owner (:id chat))))))))

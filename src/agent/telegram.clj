@@ -3,6 +3,7 @@
    streams chat turns back to Telegram, handles approvals/media/commands, and
    exposes adapter lifecycle and health."
   (:require
+   [agent.board.store :as board]
    [agent.broker.core :as broker]
    [agent.chat :as chat]
    [agent.chat.history :as chat-history]
@@ -598,8 +599,9 @@
                                      :session-id (:session-id mapping)}})))
           (cond
             (stop-command? text)
-            (let [result (stop-chat! system opts key (:session-id mapping))]
-              (send! chat-id (:content result))
+            (let [result (stop-chat! system opts key (:session-id mapping))
+                  team? (board/cancel-team! (:store system) (:session-id mapping))]
+              (send! chat-id (if team? "Останавливаю задачи агентов." (:content result)))
               :processed)
 
             (and (not (str/blank? text))

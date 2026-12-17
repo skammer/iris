@@ -1,5 +1,6 @@
 # Iris Documentation
 
+- [Research agents](agent-board.md) covers delegation, messages, waits and recovery.
 - [Configuration](configuration.md): files, precedence, providers, tools,
   permissions, cron profiles, reloads, secrets, and troubleshooting.
 - [Cron jobs](cron-jobs.md): schedules, prompts, skills,

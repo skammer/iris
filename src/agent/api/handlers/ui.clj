@@ -4,6 +4,7 @@
    [agent.api.helpers :as h]
    [agent.api.responses :as responses]
    [agent.api.streaming :as streaming]
+   [agent.board.store :as board]
    [agent.broker.core :as broker]
    [agent.chat :as chat]
    [agent.defaults :as defaults]
@@ -555,6 +556,7 @@
   (let [{:keys [session_id client_id]} (h/read-form-body request)]
     (h/ensure-session-exists! system session_id)
     (set-history-session! system client_id nil)
+    (board/cancel-team! (:store system) session_id)
     (chat/cancel-session! system session_id)
     (responses/html-response 200
                              (str (ui/session-messages-fragment system session_id)

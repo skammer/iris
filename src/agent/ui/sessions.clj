@@ -173,6 +173,12 @@
         [:summary (str "Agents · " (dec (count agents)) "  /  "
                        (count (filter #(= "running" (:state %)) agents)) " running")]
         [:div.team-body
+         (when (and (= session-id (:sid (first agents)))
+                    (or (some #(contains? #{"waiting" "running"} (:state %)) agents)
+                        (some #(contains? #{"ready" "claimed" "blocked" "waiting"} (:state %)) tasks)))
+           [:button {:type "button"
+                     "data-on:click" "@post('/ui/chat/stop', {contentType: 'form', selector: '#chat-form'})"}
+            "Stop chat and agents"])
          (for [{:keys [handle sid state unread]} agents]
            [:div [:a {:href (ui-routes/route-path {:tab :chat :session-id sid})} (str "@" handle)]
             (str " · " state (when (pos? unread) (str " · " unread " unread")))])

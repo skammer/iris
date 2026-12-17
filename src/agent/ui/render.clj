@@ -387,6 +387,11 @@
                     (strip-think-tags content)
                     content)]
      (cond
+       (and (= role "user") (:board-request metadata))
+       [:article.message
+        [:details [:summary "Agent assignment and incoming messages"]
+         [:div.code content]]]
+
        (= role "tool")
        (orphan-tool-entry system msg)
 

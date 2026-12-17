@@ -14,6 +14,7 @@
 (defn- options [{:keys [sid root request prompt]}]
   {:session-id sid :request-id request
    :messages [{:role "user" :content prompt}]
+   :persist-user? (not= sid root)
    :user-message-metadata {:board-request request}
    :context {:board-run? true :board-root root :delegated? (not= sid root)}
    :chat-profile {:tool-routing? false :subagents? false}
@@ -33,7 +34,7 @@
 (defn- process! [{:keys [store] :as system} {:keys [sid root request until_ms stopped state] :as job} now]
   (let [{:keys [phase result attempt-id]} (requests/get-request store request)]
     (cond
-      (or (pos? stopped) (= "cancelled" state))
+      (or (pos? stopped) (zero? until_ms) (= "cancelled" state))
       (do (queue/cancel-request! system sid request)
           (jobs/finish! store job {:stop-reason :cancelled}))
 
@@ -45,6 +46,7 @@
 
       (or (>= now until_ms) (and (= :interrupted phase) attempt-id))
       (do (queue/cancel-request! system sid request)
+          (when (= sid root) (notify! system job "Время ожидания истекло. Статус — /agents."))
           (jobs/finish! store job {:stop-reason :interrupted}))
 
       (or (nil? phase) (= :interrupted phase))

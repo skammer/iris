@@ -120,6 +120,7 @@
          "/start" "Ready. Send message to chat."
          "/help" (help-text)
          "/reset" (do
+                    (board/cancel-team! (:store system) session-id)
                     (telegram-sessions/reset-session! (:store system) chat)
                     "Session reset.")
          "/memory" (memory-status system session-id)
