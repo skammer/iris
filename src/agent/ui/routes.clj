@@ -6,13 +6,13 @@
 (def ^:no-doc tabs
   [{:key :overview :label "Overview" :tone "sky"}
    {:key :chat :label "Chat" :tone "black"}
-   {:key :agents :label "Agents" :tone "mint"}
+   {:key :agents :label "Agents" :tone "apricot"}
    {:key :cron :label "Cron" :tone "violet"}
    {:key :tools :label "Tools" :tone "graphite"}
    {:key :memory :label "Memory" :tone "mint"}
    {:key :magi :label "MAGI" :tone "yellow"}
    {:key :logs :label "Logs" :tone "red"}
-   {:key :settings :label "Settings" :tone "graphite"}])
+   {:key :settings :label "Settings" :tone "indigo"}])
 
 (defn ^:no-doc normalize-tab [value]
   (let [tab (some-> value name str/lower-case keyword)]

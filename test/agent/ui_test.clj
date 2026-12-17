@@ -10,6 +10,7 @@
    [agent.ui :as ui]
    [agent.ui.catalog :as ui-catalog]
    [agent.ui.render :as ui-render]
+   [agent.ui.routes :as routes]
    [clojure.string :as str]
    [clojure.test :refer [deftest is ]])
   (:import
@@ -160,6 +161,9 @@
     (is (not (str/includes? html "tool-approvals/request")))
     (is (not (str/includes? html "fs-tool-form")))
     (is (not (str/includes? html "shell-tool-form")))))
+
+(deftest primary-tabs-use-distinct-colors
+  (is (apply distinct? (map :tone routes/tabs))))
 
 (deftest route-fragment-patches-nav-and-workspace-only
   (with-redefs [tool-approvals/list-review-records (constantly [])]

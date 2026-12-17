@@ -135,6 +135,10 @@
   --card-sky-ink: #104f92;
   --card-violet: #dfb7e8;
   --card-violet-ink: #56227c;
+  --card-apricot: #ffc18e;
+  --card-apricot-ink: #512509;
+  --card-indigo: #39478b;
+  --card-indigo-ink: #f7f6ff;
   --card-graphite: #38494f;
   --card-graphite-ink: #f7f4ed;
   --card-mint: #cce9cb;
@@ -377,6 +381,8 @@ chat-stream {
 
 .workspace-content--sky { --workspace-bg: var(--card-sky); --workspace-ink: var(--card-sky-ink); }
 .workspace-content--violet { --workspace-bg: var(--card-violet); --workspace-ink: var(--card-violet-ink); }
+.workspace-content--apricot { --workspace-bg: var(--card-apricot); --workspace-ink: var(--card-apricot-ink); }
+.workspace-content--indigo { --workspace-bg: var(--card-indigo); --workspace-ink: var(--card-indigo-ink); }
 .workspace-content--graphite { --workspace-bg: var(--card-graphite); --workspace-ink: var(--card-graphite-ink); }
 .workspace-content--mint { --workspace-bg: var(--card-mint); --workspace-ink: var(--card-mint-ink); }
 .workspace-content--black { --workspace-bg: var(--card-black); --workspace-ink: var(--card-black-ink); }
@@ -385,6 +391,12 @@ chat-stream {
 
 .workspace-content--sky,
 .workspace-content--violet,
+.workspace-content--apricot,
+.workspace-content--indigo {
+  --text-secondary: color-mix(in srgb, var(--workspace-ink) 82%, var(--workspace-bg));
+}
+
+.workspace-content--apricot,
 .workspace-content--mint,
 .workspace-content--yellow {
   --success: #2f7d46;

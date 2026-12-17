@@ -85,6 +85,8 @@
 .ui-card-tab:active { transform: scale(0.97); }
 .ui-card-tab:focus-visible { outline: 0; filter: drop-shadow(0 0 2px var(--text-display)); }
 .ui-card-tab--violet { --tab-bg: var(--card-violet); --tab-ink: var(--card-violet-ink); }
+.ui-card-tab--apricot { --tab-bg: var(--card-apricot); --tab-ink: var(--card-apricot-ink); }
+.ui-card-tab--indigo { --tab-bg: var(--card-indigo); --tab-ink: var(--card-indigo-ink); }
 .ui-card-tab--graphite { --tab-bg: var(--card-graphite); --tab-ink: var(--card-graphite-ink); }
 .ui-card-tab--mint { --tab-bg: var(--card-mint); --tab-ink: var(--card-mint-ink); }
 .ui-card-tab--black { --tab-bg: var(--card-black); --tab-ink: var(--card-black-ink); }
