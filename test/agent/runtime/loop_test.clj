@@ -745,6 +745,43 @@
     (is (= 2 @calls))
     (is (= :doom-loop (:stop-reason result)))))
 
+(deftest doom-loop-stops-repeated-search-batches-despite-tavily-telemetry-test
+  (let [n (atom 0)
+        {:keys [result]}
+        (run-loop
+         {:max-steps 16
+          :planner-fn (fn [_ _]
+                        (let [i (mod @n 5)]
+                          (tool-batch-step (str @n) :web_search
+                                           [{:query (str "wax " i)} {:query (str "wick " i)}])))
+          :execute-step-fn
+          (fn [step]
+            (swap! n inc)
+            (update (execute-step step) :receipts
+                    #(mapv (fn [{:keys [input tool-call-id] :as receipt}]
+                             (assoc receipt :result {:results [{:title (:query input)}]
+                                                     :request-id tool-call-id
+                                                     :response-time @n}))
+                           %)))})]
+    (is (= :doom-loop (:stop-reason result)))
+    (is (= 14 @n))))
+
+(deftest doom-loop-web-content-changes-count-as-progress-test
+  (doseq [[tool input field] [[:web_search {:query "wax"} :results]
+                              [:web_extract {:url "https://example.org"} :content]]]
+    (let [n (atom 0)
+          {:keys [result]}
+          (run-loop {:max-steps 5
+                     :planner-fn (fn [_ _] (tool-step (str @n) tool input))
+                     :execute-step-fn
+                     (fn [step]
+                       (swap! n inc)
+                       (assoc-in (execute-step step) [:receipts 0 :result]
+                                 {field (if (= 1 @n) "old" "new")
+                                  :request-id (str @n) :response-time @n}))})]
+      (is (= 3 @n))
+      (is (= :doom-loop (:stop-reason result))))))
+
 (deftest doom-loop-http-transport-headers-do-not-count-as-progress-test
   (let [calls (atom 0)
         {:keys [result]}
