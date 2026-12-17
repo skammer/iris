@@ -426,7 +426,7 @@ chat-stream {
 .workspace-content--violet,
 .workspace-content--apricot,
 .workspace-content--indigo {
-  --text-secondary: color-mix(in srgb, var(--workspace-ink) 82%, var(--workspace-bg));
+  --text-secondary: color-mix(in srgb, var(--workspace-ink) 86%, var(--workspace-bg));
 }
 .workspace-content--apricot,
 .workspace-content--mint,
