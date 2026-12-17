@@ -112,7 +112,7 @@
                                      name))]
     (slurp resource)))
 
-(defn- default-file-content [name]
+(defn default-file-content [name]
   (or (resource-template-content name)
       (throw (ex-info (str "Missing classpath template for config file: " name)
                       {:type :missing-config-template
@@ -141,7 +141,18 @@
     dir))
 
 (defn- validate-config! [cfg]
-  (let [errors (validation/config-validation-errors cfg)]
+  (let [agents (get-in cfg [:chat :agents] {})
+        errors (cond-> (validation/config-validation-errors cfg)
+                 (not (and (map? agents)
+                           (or (not (contains? agents :provider))
+                               (contains? (get-in cfg [:llm :providers]) (:provider agents)))
+                           (or (not (contains? agents :model))
+                               (and (string? (:model agents)) (not (str/blank? (:model agents)))))
+                           (every? (fn [[k maximum]]
+                                     (let [n (get agents k 1)] (and (pos-int? n) (<= n maximum))))
+                                   {:max-agents 64 :max-pending 1000 :max-steps 256 :max-turns 10000
+                                    :max-tokens 1000000000 :lease-seconds 86400 :wait-seconds 3600})))
+                 (conj {:path [:chat :agents] :message "Invalid agent limits"}))]
     (when (seq errors)
       (doseq [error errors]
         (error! "iris config invalid" error))
@@ -154,10 +165,13 @@
     (when (.exists file)
       file)))
 
+(def ^:dynamic *preview-files* {})
+
 (defn- load-edn-file [path]
   (when-let [file (existing-file path)]
-    (with-open [reader (java.io.PushbackReader. (io/reader file))]
-      (edn/read reader))))
+    (or (when (seq *preview-files*) (get *preview-files* (.getCanonicalPath file)))
+        (with-open [reader (java.io.PushbackReader. (io/reader file))]
+          (edn/read reader)))))
 
 (defn- normalize-iris-namespaced-config
   [cfg]
@@ -302,7 +316,7 @@
            {:seen #{} :sources []}
            sources)))
 
-(defn- config-sources [explicit-path]
+(defn config-sources [explicit-path]
   (let [global-file (io/file (global-config-dir) config-file-name)
         local-file (io/file (local-config-dir) config-file-name)
         explicit-file (when (nonblank explicit-path) (io/file explicit-path))]
@@ -420,7 +434,7 @@
           (with-out-str
             (pprint/pprint cfg)))))
 
-(defn- read-complete-edn [text]
+(defn read-complete-edn [text]
   (let [reader (java.io.PushbackReader.
                 (java.io.StringReader. text))
         value (edn/read {:eof ::eof} reader)]

@@ -1,5 +1,6 @@
 (ns agent.board.tools
-  (:require [agent.board.store :as board]
+  (:require [malli.core :as malli]
+            [agent.board.store :as board]
             [agent.chat.service :as service]
             [agent.tools.core :as tools]))
 
@@ -27,6 +28,13 @@
            [:task {:optional true} body] needs [:id {:optional true} :int]]]
    :stop_agent ["Cancel an agent and its pending work." [[:agent handle]]]})
 
+(defn operator-input [op input]
+  (let [[_ fields] (get (merge shared management) op)]
+    (board/check! (and (#{:spawn_agent :stop_agent :task :send_message} op)
+                       (malli/validate (into [:map {:closed true}] fields) input))
+                  "Check agent, task, message and dependencies.")
+    input))
+
 (defn available [system opts env]
   (let [{:keys [submission-scope context session-id telegram-handoff-route]} opts
         owner (get-in system [:config :tools :workspace :owner])
@@ -53,7 +61,8 @@
                              :operation (if (#{:list_agents :read_thread} op) :read :act)
                              :input-schema (into [:map {:closed true}] fields))
                :execute-fn (fn [input context]
-                             (let [result (board/invoke! (:store system) route op input context)]
+                             (let [result (binding [board/*limits* (board/limits (:config system))]
+                                            (board/invoke! (:store system) route op input context))]
                                (when (#{:spawn_agent :send_message :task :stop_agent} op)
                                  (service/emit-session-state! system (or (:board-root context) (:session-id context)) :board))
                                result))})))

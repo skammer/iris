@@ -1,8 +1,10 @@
 (ns agent.board.worker
-  (:require [agent.board.jobs :as jobs]
+  (:require [agent.board.store :as board]
+            [agent.board.jobs :as jobs]
             [agent.chat.queue :as queue]
             [agent.chat.service :as service]
             [agent.logging :as logging]
+            [agent.llm.service :as llm]
             [agent.persistence.sqlite.common :as db]
             [agent.persistence.sqlite.requests :as requests]
             [agent.telegram.access :as access]
@@ -20,7 +22,7 @@
    :chat-profile {:tool-routing? false :subagents? false}
    :allowed-tools #{:web_search :web_extract :tool_result_read}
    :skip-loop-command? true :require-idle? true :skip-title? true :skip-memory? true
-   :on-resume-unstarted! (constantly nil) :max-steps 12})
+   :on-resume-unstarted! (constantly nil) :max-steps (:max-steps board/*limits*)})
 
 (defn- notify! [{:keys [store config]} {:keys [route sid request]} text]
   (when-let [{:keys [chat user-id] :as target} (db/parse-json-string route)]
@@ -50,17 +52,29 @@
           (jobs/finish! store job {:stop-reason :interrupted}))
 
       (or (nil? phase) (= :interrupted phase))
-      (queue/submit-turn! system (options job)))
+      (let [config (:config system)
+            overrides (select-keys (get-in config [:chat :agents]) [:provider :model])
+            llm-cfg (:llm config)]
+        (queue/submit-turn!
+         system (cond-> (options job)
+                  (and (not= root sid) (seq overrides))
+                  (merge (let [{:keys [provider model]} (llm/resolve-provider-selection llm-cfg overrides)]
+                           {:provider-key provider :model model
+                            :provider-config (llm/create-llm-provider-with-override llm-cfg overrides)}))))))
     (when-not (#{:active :admitted} phase)
       (service/emit-session-state! system root :board))))
 
-(defn tick! [system]
+(defn- run-tick! [system]
   (let [now (System/currentTimeMillis)]
     (doseq [job (jobs/pending! (:store system) now)]
       (try (process! system job now)
            (catch Exception e
              (when-not (#{:session-busy :chat-draining :chat-overloaded} (:type (ex-data e)))
                (logging/log-error! :board/job-failed e (select-keys job [:request]))))))))
+
+(defn tick! [system]
+  (binding [board/*limits* (board/limits (:config system))]
+    (run-tick! system)))
 
 (defn start! [{:keys [chat-service system-ref] :as system}]
   (when-let [scheduler (:board-scheduler chat-service)]

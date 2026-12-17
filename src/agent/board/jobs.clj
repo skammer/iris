@@ -46,7 +46,7 @@
   (let [{:keys [root sid]} actor]
     (when-let [{:keys [task] :as plan} (plan c actor now)]
       (let [{:keys [turns tokens]} (one c "SELECT sum(turns) turns,sum(tokens) tokens FROM board_members WHERE root=?" root)]
-        (if (and (not= root sid) (or (>= turns 48) (>= tokens 500000)))
+        (if (and (not= root sid) (or (>= turns (:max-turns board/*limits*)) (>= tokens (:max-tokens board/*limits*))))
           (do (exec! c "UPDATE board_members SET waiting=NULL,stopped=1 WHERE root=? AND sid<>root" root)
               (exec! c "UPDATE board_tasks SET state='failed',result='Team budget exhausted' WHERE root=? AND state IN ('ready','waiting','blocked','claimed')" root)
               (post! c root "system" "root" "blocked" nil "Team budget exhausted."))
@@ -54,7 +54,7 @@
                 request (str "board/" (db/uuid-str))]
             (when task (exec! c "UPDATE board_tasks SET state='claimed' WHERE id=?" (:id task)))
             (exec! c "INSERT INTO board_jobs(sid,request,task,prompt,until_ms) VALUES(?,?,?,?,?)"
-                   sid request (:id task) (prompt c actor plan posts) (+ now 900000))
+                   sid request (:id task) (prompt c actor plan posts) (+ now (* 1000 (:lease-seconds board/*limits*))))
             (board/advance! c sid posts)
             (exec! c "UPDATE board_members SET waiting=NULL,turns=turns+1 WHERE sid=?" sid)))))))
 

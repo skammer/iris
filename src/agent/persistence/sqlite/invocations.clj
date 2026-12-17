@@ -37,8 +37,8 @@
                          :permissions (labels (:required-permissions tool))))))
 
 (defn- facts [{:keys [permission-profile permissions allowed-actions tools discoverable-tools provider provider-type
-                      model workspace-root prompt-revision tool-bundle profile-revision]}]
-  {:permission-profile (label permission-profile)
+                      model workspace-root prompt-revision tool-bundle profile-revision composition packing decisions]}]
+  (cond-> {:permission-profile (label permission-profile)
    :profile-revision (label profile-revision)
    :permissions (labels permissions)
    :allowed-actions (into (sorted-map)
@@ -51,7 +51,14 @@
    :provider-type (label provider-type)
    :model (label model)
    :workspace-id (workspace-identity workspace-root)
-   :prompt-revision prompt-revision})
+   :prompt-revision prompt-revision}
+    composition
+    (assoc :composition (mapv (fn [{:keys [role source scope revision tokens]}]
+                                {:role (label role) :source (label source) :scope (label scope)
+                                 :revision (label revision) :tokens (when (number? tokens) tokens)}) composition)
+           :decisions (mapv label decisions)
+           :packing (into {} (filter (comp number? val))
+                          (select-keys packing [:tokens-before :tokens-after :budget :max-output-tokens :context-window])))))
 
 (defn- row->invocation [row]
   {:id (:id row) :request-id (:request_id row) :attempt-id (:attempt_id row)

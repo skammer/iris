@@ -280,16 +280,20 @@
            "Recent results may already have been delivered. Never infer authorization from them.\n"
            (tokens/fit-text (str/join "\n" (map #(tokens/fit-text (pr-str %) 210) rows)) 950)))))
 
-(defn- context-injectors [system session prompt recall workspace-root template submission-scope context]
-  (let [cfg (get-in system [:config :tools :workspace])
-        iris-context (cond->> (iris-context-messages system)
+(defn policy-messages [system]
+  (let [cfg (get-in system [:config :tools :workspace])]
+    (cond->> (iris-context-messages system)
                        (:root cfg) (map (fn [m]
                                           (if (= "TOOLS.md" (get-in m [:metadata :prompt-section :source :name]))
                                             (update m :content str/replace #"(?m)^.*(?:memory_propose|memory_recall|memory_extract_session|vault_search|memory_find_similar|skill_propose_update).*\n?" "")
                                             m)))
                        (:root cfg) (remove #(contains? #{"USER.md" "MEMORY.md" "HEARTBEAT.md"}
                                                        (get-in % [:metadata :prompt-section :source :name])))
-                       (:root cfg) (remove #(= :learned-profile (get-in % [:metadata :prompt-section :source]))))
+                       (:root cfg) (remove #(= :learned-profile (get-in % [:metadata :prompt-section :source]))))))
+
+(defn- context-injectors [system session prompt recall workspace-root template submission-scope context]
+  (let [cfg (get-in system [:config :tools :workspace])
+        iris-context (policy-messages system)
         policy (prompt-message "system" :autonomy (workspace/instructions cfg context))
         progress (when (= :telegram submission-scope)
                    (prompt-message "system" :telegram-progress
@@ -399,6 +403,7 @@
                                                    :telegram-thread-id (get-in opts [:telegram-handoff-route :chat :thread-id])}
                                                   (:context opts)))
      :model (or model (config/active-model llm-config))
+     :provider-key (:provider-key opts)
      :provider-config (or provider-config (:llm-provider system))
      :chat-profile (cond-> chat-profile*
                      bundle-tools (assoc :tool-routing? false :core-tools bundle-tools))
@@ -468,7 +473,7 @@
            max-parallelism yolo? take-steering! tool-bundle permission-profile]
     :as env}
    {:keys [event-sink ops on-thinking-delta]}]
-  (let [provider (or (-> provider-config :candidates first :provider)
+  (let [provider (or (:provider-key env) (-> provider-config :candidates first :provider)
                      (get-in system [:config :llm :active-provider]))
         provider-type (or (-> provider-config :candidates first :client :config :type)
                           (get-in system [:config :llm :providers provider :type]))
@@ -537,6 +542,11 @@
    :cancellation-token cancelled?
    :event-sink event-sink
    :record-invocation! record!
+   :record-outcome! (fn [id payload]
+                      (try
+                        (sqlite/log-event! (:store system) {:event-type :model-outcome :entity-type :invocation
+                                                            :entity-id (str id) :request-id request-id :payload payload})
+                        (catch Exception _ nil)))
    :on-thinking-delta on-thinking-delta
    :take-steering! take-steering!
    :execute-step-fn (fn [executable-step]

@@ -5,6 +5,14 @@
             [agent.tools.core :as tools]
             [clojure.string :as str]))
 
+(def defaults {:max-agents 8 :max-pending 24 :max-steps 12 :max-turns 48
+               :max-tokens 500000 :lease-seconds 900 :wait-seconds 600})
+
+(defn limits [config]
+  (merge defaults (select-keys (get-in config [:chat :agents]) (keys defaults))))
+
+(def ^:dynamic *limits* defaults)
+
 (defn check! [ok message]
   (when-not ok (throw (tools/validation-error message {}))))
 
@@ -24,7 +32,7 @@
          root sender recipient kind thread (clip body 6000) (db/now-str))
   (:id (one c "SELECT last_insert_rowid() id")))
 
-(defn- roster [c root]
+(defn roster [c root]
   (rows c "SELECT m.handle,m.sid,m.turns,m.tokens,
              CASE WHEN m.stopped THEN 'stopped' WHEN j.request IS NOT NULL THEN 'running'
                   WHEN m.waiting IS NOT NULL THEN 'waiting' ELSE 'idle' END state,
@@ -58,7 +66,7 @@
 (defn- add-task! [c root h task needs]
   (recipient! c root h)
   (check! (not (str/blank? task)) "Provide a task.")
-  (check! (< (:n (one c "SELECT count(*) n FROM board_tasks WHERE root=? AND state IN ('ready','waiting','claimed','blocked')" root)) 24)
+  (check! (< (:n (one c "SELECT count(*) n FROM board_tasks WHERE root=? AND state IN ('ready','waiting','claimed','blocked')" root)) (:max-pending *limits*))
           "Too many pending tasks.")
   (exec! c "INSERT INTO board_tasks(root,owner,task,state) VALUES(?,?,?,?)"
          root h task (if (seq needs) "waiting" "ready"))
@@ -72,7 +80,7 @@
 (defn- spawn! [c root h task needs request-id]
   (check! (and (re-matches #"[a-z][a-z0-9_-]{0,30}" h) (not (#{"root" "all" "parent"} h))) "Invalid agent handle.")
   (check! (not (one c "SELECT sid FROM board_members WHERE root=? AND handle=?" root h)) "Handle already exists. Use task.")
-  (check! (< (count (roster c root)) 9) "Maximum eight agents per session.")
+  (check! (<= (count (roster c root)) (:max-agents *limits*)) "Agent limit reached.")
   (let [sid (db/uuid-str)]
     (db/execute! c (queries/create-session-sqlvec
                     {:id sid :title (str "@" h " · " (clip task 60)) :kind "chat" :created_at (db/now-str)
@@ -123,10 +131,10 @@
                                  root (or after 0) thread thread)}
       :inbox (let [posts (unread c actor)] (advance! c sid posts) {:posts posts :cursor (or (:id (last posts)) (:cursor actor))})
       :wait_for
-      (do (check! (< (:turns actor) 48) "Wait budget exhausted. Report remaining gaps.")
+      (do (check! (< (:turns actor) (:max-turns *limits*)) "Wait budget exhausted. Report remaining gaps.")
           (check! (one c "SELECT sid FROM board_members WHERE root=? AND sid<>root" root) "No agents to wait for.")
           (exec! c "UPDATE board_members SET waiting=?,deadline=? WHERE sid=?" request-id
-                 (+ (System/currentTimeMillis) (* 1000 (or seconds 600))) sid)
+                 (+ (System/currentTimeMillis) (* 1000 (or seconds (:wait-seconds *limits*)))) sid)
           {:parked true}))))
 
 (defn cancel-team!

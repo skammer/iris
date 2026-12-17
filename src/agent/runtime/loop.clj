@@ -4,6 +4,7 @@
    leaving persistence and transports to the chat layer."
   (:refer-clojure :exclude [run!])
   (:require
+   [agent.runtime.tokens :as token-count]
    [agent.defaults :as defaults]
    [agent.logging :as logging]
    [agent.llm.messages :as llm-messages]
@@ -282,6 +283,14 @@
 (defn- prompt-revision [system-prompt sections tools]
   (security/sha256-hex (security/canonical-json [system-prompt sections tools])))
 
+(defn- composition [messages]
+  (mapv (fn [{:keys [role content metadata]}]
+          (let [{:keys [source revision]} (:prompt-section metadata)]
+            {:role role :source (if (map? source) (:name source) source)
+             :scope (when (map? source) (:scope source))
+             :revision revision :tokens (token-count/estimate content)}))
+        messages))
+
 (defn- plan-attempt!
   [{:keys [planner-messages fallback-messages context-pack-fn planner-fn
            system-prompt tools model provider-config request-id session-id step-no
@@ -354,9 +363,24 @@
                                       {:kind :prompt-plan :step step-no :revision revision
                                        :sections sections :tools (mapv :name routed-tools)}))
             invocation {:phase :model :step step-no :prompt-revision revision
+                        :composition (composition (cond->> planner-visible-messages
+                                                    (seq system-prompt*) (cons {:role "system" :content system-prompt*
+                                                                                :metadata {:prompt-section {:source :system}}})))
+                        :packing (select-keys context-pack [:tokens-before :tokens-after :max-output-tokens])
+                        :decisions (mapv :action (:decisions context-pack))
                         :tools routed-tools :discoverable-tools (:discoverable-tools routed)}
-            _ (when record-invocation!
-                (record-invocation! invocation))
+            attempt (volatile! (when record-invocation! (record-invocation! invocation)))
+            started (volatile! (System/nanoTime))
+            first-token (atom nil)
+            elapsed #(quot (- (System/nanoTime) @started) 1000000)
+            outcome! (fn [status response]
+                       (when-let [record! (:record-outcome! ctx)]
+                         (when-let [id (:id @attempt)]
+                           (record! id {:status status :ttft-ms @first-token :duration-ms (elapsed)
+                                        :stop (some-> (:stop-reason response) str)
+                                        :usage (into {} (filter (comp number? val))
+                                                     (select-keys (:usage response) [:prompt-tokens :completion-tokens
+                                                                                    :cached-tokens :tokens]))}))))
             _ (cancel/throw-if-cancelled! cancellation-token)
             plan-opts (cond-> {:messages planner-visible-messages
                                :state state
@@ -373,22 +397,32 @@
                                :context-pack context-pack
                                :tool-choice (when (and (:force-tool-choice? chat-profile*) (seq routed-tools))
                                               "required")
-                               :on-content-delta on-content-delta
+                                :on-content-delta (when on-content-delta
+                                                   (fn [chunk]
+                                                     (when (seq chunk) (compare-and-set! first-token nil (elapsed)))
+                                                     (on-content-delta chunk)))
                                :on-thinking-delta (when stream?* emit-thinking!)}
                         record-invocation!
                         (assoc :on-fallback-attempt
                                (fn [{:keys [messages] :as candidate}]
-                                 (record-invocation!
-                                  (merge invocation
-                                         (select-keys candidate [:provider :model :provider-type])
-                                         {:phase :model-fallback
-                                          :prompt-revision (prompt-revision system-prompt* (prompt-sections messages)
-                                                                            wire-tools)}))))
+                                 (outcome! :fallback nil)
+                                 (vreset! attempt
+                                          (record-invocation!
+                                           (merge (dissoc invocation :packing :decisions)
+                                                  (select-keys candidate [:provider :model :provider-type])
+                                                  {:phase :model-fallback :composition (composition messages)
+                                                   :prompt-revision (prompt-revision system-prompt* (prompt-sections messages)
+                                                                                     wire-tools)})))
+                                 (reset! first-token nil)
+                                 (vreset! started (System/nanoTime))))
                         (:max-output-tokens context-pack)
                         (assoc :max-tokens (:max-output-tokens context-pack)))
             step (try
-                   (planner-fn provider-config plan-opts)
+                   (let [result (planner-fn provider-config plan-opts)]
+                     (outcome! :completed (:llm-response result))
+                     result)
                    (catch Exception e
+                     (outcome! :failed nil)
                      (if (= :context-overflow (:type (ex-data e)))
                        (throw (ex-info (.getMessage e) (assoc (ex-data e) :tokens (:tokens-after context-pack)) e))
                        (throw e))))]
