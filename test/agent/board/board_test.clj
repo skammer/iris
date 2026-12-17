@@ -1,5 +1,7 @@
 (ns agent.board.board-test
-  (:require [agent.board.jobs :as jobs]
+  (:require [agent.api.handlers.inspect :as inspect]
+            [cheshire.core :as json]
+            [agent.board.jobs :as jobs]
             [agent.board.store :as board]
             [agent.board.worker :as worker]
             [agent.chat.queue :as queue]
@@ -35,6 +37,14 @@
         (is (= "completed" (:state (first (:tasks snap)))))
         (is (= ["result" "task"] (mapv :kind (:posts snap))))
         (is (= 4 (count calls)))
+        (let [response (inspect/handle sys {:headers {"x-iris-ui" "1"}
+                                            :body-params {:session sid :activity true}})
+              attempts (:calls (json/parse-string (:body response) true))]
+          (is (= 4 (count attempts)))
+          (is (= #{"reader" "root"} (set (map :handle attempts))))
+          (is (every? #(seq (get-in % [:contract :composition])) attempts))
+          (is (every? #(number? (get-in % [:outcome :duration-ms])) attempts))
+          (is (not (re-find #"verified evidence" (pr-str attempts)))))
         (is (contains? (names 2) "send_message"))
         (is (not-any? (names 2) ["spawn_agent" "bash" "cronjob" "write"]))
         (is (re-find #"verified evidence" (pr-str (get-in (last calls) [:request :messages])))))

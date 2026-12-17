@@ -39,12 +39,14 @@
    (let [store (:store system)
          selected-session (some->> active-session-id not-empty
                                    (sqlite/get-session store))
-         active-kind (if (= :cron (:kind selected-session)) :cron :chat)
-         counts (sqlite/session-kind-counts store)
+         active-kind (cond (= :cron (:kind selected-session)) :cron
+                           (get-in selected-session [:metadata :board-handle]) :agent
+                           :else :chat)
+         counts (merge {:agent 0} (sqlite/session-kind-counts store true))
          offset (session-list-offset (:offset opts) (get counts active-kind))
          sessions-by-kind (into {}
-                                (for [kind [:chat :cron]]
-                                  [kind (sqlite/list-sessions store {:kind kind
+                                (for [kind [:chat :agent :cron]]
+                                  [kind (sqlite/list-sessions store {:kind kind :sidebar? true
                                                                     :limit (if (= kind active-kind) 50 1)
                                                                     :offset (if (= kind active-kind) offset 0)})]))
          page-sessions (get sessions-by-kind active-kind)
@@ -94,7 +96,7 @@
        [:div.session-sidebar-heading
         [:h2 "Sessions"]
         [:div.session-kind-tabs {:role "tablist" :aria-label "Session type"}
-         (for [[kind label] [[:chat "Chats"] [:cron "Ephemeral"]]
+         (for [[kind label] [[:chat "Chats"] [:agent "Agents"] [:cron "Cron"]]
                :let [target-id (some-> (get sessions-by-kind kind) first :id)
                      active? (= kind active-kind)]]
            [:button.session-kind-tab
@@ -138,7 +140,7 @@
 (defn- session-target [system session-id]
   (let [store (:store system)]
     (or (some->> session-id not-empty (sqlite/get-session store))
-        (first (sqlite/list-sessions store {:kind :chat :limit 1})))))
+        (first (sqlite/list-sessions store {:kind :chat :sidebar? true :limit 1})))))
 
 (defn session-route-path [system session-id]
   (if-let [session (session-target system session-id)]
@@ -245,6 +247,7 @@
                             (when (:working? state) " | working")
                             (when (pos? (:queued-count state))
                               (str " | queued " (:queued-count state))))]]
+          [:iris-inspector {:id (str "inspector-" (:id session)) :data-ignore-morph true :data-session (:id session) :data-parent (get-in session [:metadata :parent-session-id])}]
           (team-node system (:id session))
           [:div.chat-transcript
            (ui-render/trusted-fragment (session-messages-fragment system (:id session)))

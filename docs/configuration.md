@@ -15,9 +15,10 @@ Merge order, lowest to highest precedence:
 
 1. built-in `resources/config/default.edn`
 2. global `~/.config/iris/config.edn` and its includes
-3. project-local `./.iris/config.edn` and its includes
-4. explicit `--config PATH` and its includes
-5. supported environment variables
+3. optional global `iris2.edn` and its includes
+4. project-local `./.iris/config.edn` and its includes
+5. explicit `--config PATH` and its includes
+6. supported environment variables
 
 Maps deep-merge. Scalars, vectors, lists, and sets replace the earlier value.
 Later include files override earlier includes; the including file overrides all
@@ -329,6 +330,49 @@ cannot redirect them.
 
 Full cron usage: `~/.config/iris/docs/cron-jobs.md` after deployment, or
 `obsidian/guides/cron-jobs.md` in the repository.
+
+## Web settings and agent inspection
+
+Open `/settings` with the usual Iris login. The editor also requires
+`IRIS_ADMIN_KEY`. If unset, opening Settings creates a random owner-only
+`admin.key` in the global config directory. Unlock with its contents.
+Use Lock when finished. Switching tabs keeps the editor in memory.
+
+The file list covers the loaded EDN chain, global and project Markdown,
+and configured workspace prompts and memory. The global config form shows
+inherited values. Editing one creates an override in that file. Later files
+and environment variables can still override it. Effective config and Owner
+prompt preview the files on disk. Reload separately to apply runtime changes.
+
+EDN is normalized on save, including removal of comments. Include paths and
+masked credentials must be edited outside the web editor. Markdown is shown
+verbatim to the administrator. Changes are checked against the loaded revision,
+backed up under `.changes` in the global directory and replaced atomically.
+History restores a draft for review. Keep backups private, since they include
+the original file contents.
+
+In Chat, open Team to start a discussion from the current parent. Questions
+wake idle agents. Informational posts are quiet. Retry creates a new task.
+Activity merges recent messages and model calls across the team. Context
+shows calls for the selected session. Composition estimates and streamed
+time to first content are available for newly recorded calls only.
+
+Default board limits can be overridden independently under `:chat`:
+
+```clojure
+{:chat {:board? true
+        :agents {:max-agents 8
+                 :max-pending 24
+                 :max-steps 12
+                 :max-turns 48
+                 :max-tokens 500000
+                 :lease-seconds 900
+                 :wait-seconds 600}}}
+```
+
+Optional `:provider` (configured keyword) and `:model` (string) inside
+`:agents` change the child worker selection. The parent keeps its own model.
+Turns and tokens are shared across the team. Child agents cannot spawn.
 
 ## Commands and reloads
 

@@ -1,0 +1,69 @@
+.op {
+  display:flex;
+  flex-direction:column;
+  min-width:0;
+  min-height:0;
+  gap:8px;
+  color:var(--text-primary);
+  font-size:13px;
+  overflow-wrap:anywhere;
+}
+iris-agents.op, iris-settings.op { height:100%; overflow:hidden; padding:10px; }
+iris-inspector.op { flex:none; padding:4px 12px; }
+iris-inspector.expanded { flex:1; }
+iris-inspector.expanded ~ :is(.chat-transcript,iris-chat-composer,#session-team,.tool-detail-sidebar) { display:none !important; }
+.op .op-line { display:flex; flex-wrap:wrap; align-items:center; gap:6px; min-width:0; }
+.op :is(button,input,select,textarea) {
+  font:inherit;
+  color:inherit;
+  text-transform:none;
+  letter-spacing:normal;
+  background:var(--surface);
+  min-width:0;
+  max-width:100%;
+  border:1px solid var(--border-visible);
+  border-radius:5px;
+  padding:6px 9px;
+}
+.op input {width:11em}
+.op select {max-width:min(100%,36em)}
+.op button {cursor:pointer; min-height:30px; white-space:normal; text-align:left; height:auto}
+.op button:hover,.op summary:hover { background:var(--surface-raised) }
+.op button.chosen,.op button[data-op=save] { background:var(--text-display); color:var(--surface) }
+.op a {color:inherit; text-decoration:underline; text-underline-offset:3px}
+.op-nav a:last-child {margin-left:auto}
+.op :is(small,.op-muted) {color:var(--text-secondary); font-size:12px}
+.op :is(.op-feed,.op-editor,.op-files,.op-main) { flex:1; overflow:auto; min-width:0; min-height:0; scrollbar-gutter:stable; }
+.op :is(summary,article,.op-field) { padding:10px 4px; border-bottom:1px solid var(--border); }
+.op summary { cursor:pointer; }
+.op details[open] { background:var(--surface-raised); padding:0 10px 10px; }
+.op details .op-line { margin-top:8px }
+.op pre { white-space:pre-wrap; overflow-wrap:anywhere; color:inherit; font:inherit; line-height:1.55; }
+.op-tag { background:var(--surface-raised); padding:3px 6px; border:1px solid var(--border); border-radius:4px; }
+.op-cut { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; margin:6px 0 0 20px; }
+.op :is(.op-actions,[role=status]):empty {display:none}
+.op [role=status] { border-left:3px solid currentColor; padding:6px 10px; }
+.op-actions textarea {flex:1 1 240px}
+.op-layout {display:grid; grid-template-columns: minmax(175px,22%) 1fr; min-height:0; flex:1; gap:14px}
+.op-files button {display:block; width:100%; margin-bottom:3px; border-color:transparent; overflow-wrap:anywhere}
+.op .op-main {display:flex; flex-direction:column; gap:8px}
+.op-editor textarea { width:100%;height:100%;resize:none; line-height:1.55; padding:15px; }
+.op .op-field:not([hidden]) {display:grid; grid-template-columns:1fr 1fr; gap:6px; align-items:center}
+.op-field input {width:100%}
+.op-lock { margin:auto; max-width:400px; line-height:1.6 }
+.op-lock input {width:70%;margin-right:8px}
+.op .change-0 {background:#d54b4933}
+.op .change-1 {background:#3cbd8133}
+.op h3 { margin:12px 0 6px; font-size:13px; }
+.op h2 { font-size:18px; }
+.op-main > :not(.op-editor) {flex:none}
+@media (max-width:760px) {
+  .op-layout { grid-template-columns:100%;grid-template-rows:auto 1fr; }
+  .op-files {display:flex; gap:4px;align-items:center;}
+  .op-files :is(button,h3) { flex:none;width:auto;white-space:nowrap;margin:0 }
+  .op .op-line {gap:4px}
+  .op button {padding:5px 6px; font-size:12px}
+  iris-inspector.op {padding:3px 5px}
+  .op-nav a:last-child {margin-left:0}
+  .op .op-actions {max-height:34%;overflow:auto}
+}

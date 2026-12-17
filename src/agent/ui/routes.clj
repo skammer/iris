@@ -6,11 +6,13 @@
 (def ^:no-doc tabs
   [{:key :overview :label "Overview" :tone "sky"}
    {:key :chat :label "Chat" :tone "black"}
+   {:key :agents :label "Agents" :tone "mint"}
    {:key :cron :label "Cron" :tone "violet"}
    {:key :tools :label "Tools" :tone "graphite"}
    {:key :memory :label "Memory" :tone "mint"}
    {:key :magi :label "MAGI" :tone "yellow"}
-   {:key :logs :label "Logs" :tone "red"}])
+   {:key :logs :label "Logs" :tone "red"}
+   {:key :settings :label "Settings" :tone "graphite"}])
 
 (defn ^:no-doc normalize-tab [value]
   (let [tab (some-> value name str/lower-case keyword)]
@@ -20,6 +22,8 @@
   (case (normalize-tab tab)
     :overview "/overview"
     :chat (if session-id (str "/chat/" session-id) "/chat")
+    :agents "/agents"
+    :settings "/settings"
     :cron "/cron"
     :tools "/tools"
     :memory "/memory"
@@ -34,6 +38,8 @@
     (case segment
       "overview" {:tab :overview}
       "chat" (cond-> {:tab :chat} id (assoc :session-id id))
+      "agents" {:tab :agents}
+      "settings" {:tab :settings}
       "cron" {:tab :cron}
       "tools" {:tab :tools}
       "memory" {:tab :memory}

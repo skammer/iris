@@ -18,6 +18,8 @@
    [agent.api.handlers.tool-approvals :as tool-approvals]
    [agent.api.handlers.tools :as tools]
    [agent.api.handlers.ui :as ui]
+   [agent.api.handlers.inspect :as inspect]
+   [agent.api.handlers.settings :as settings]
    [agent.api.handlers.workflows :as workflows]
    [agent.api.helpers :as h]
    [agent.api.middleware :as middleware]
@@ -66,6 +68,9 @@
 
    :ui-index (fn [r] (responses/html-response 200 (ui-views/index-page (:uri r))))
    :ui-catalog (fn [_] (responses/html-response 200 (ui-catalog/page)))
+   :ui-inspect (fn [r] (inspect/handle (sys) r))
+   :ui-board-live (fn [r] (ui/board-live (sys) r))
+   :ui-settings (fn [r] (settings/handle (sys) r))
    :ui-shell (fn [r] (ui/shell (sys) r))
    :ui-route (fn [r] (ui/route (sys) r))
    :ui-dashboard (fn [r] (ui/dashboard (sys) r))

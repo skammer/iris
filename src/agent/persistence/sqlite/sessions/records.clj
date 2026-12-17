@@ -33,21 +33,23 @@
 
 (defn list-sessions
   ([store] (list-sessions store {}))
-  ([store {:keys [kind limit offset] :or {kind :chat offset 0}}]
+  ([store {:keys [kind limit offset sidebar?] :or {kind :chat offset 0}}]
   (common/with-connection
     store
     (fn [conn]
       (mapv row->session
-            (common/select-many conn (queries/list-sessions-sqlvec {:kind (name kind)
+            (common/select-many conn (queries/list-sessions-sqlvec {:sidebar (if sidebar? 1 0) :kind (name kind)
                                                           :limit (if (some? limit) (common/bounded-limit limit 50 1000) -1)
                                                           :offset (max 0 (long offset))}) identity))))))
 
-(defn session-kind-counts [store]
+(defn session-kind-counts
+  ([store] (session-kind-counts store false))
+  ([store sidebar?]
   (common/with-connection store
     (fn [conn]
       (into {:chat 0 :cron 0}
             (map (fn [{:keys [kind n]}] [(keyword kind) (long n)]))
-            (common/select-many conn (queries/session-kind-counts-sqlvec) identity)))))
+            (common/select-many conn (queries/session-kind-counts-sqlvec {:sidebar (if sidebar? 1 0)}) identity))))))
 
 (defn session-project-ids [store prefix]
   (let [prefix (subs (str prefix) 0 (min 64 (count (str prefix))))]

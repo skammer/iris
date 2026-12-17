@@ -5,7 +5,8 @@ values (:id, :title, :kind, :metadata_json, :created_at)
 -- :name list-sessions :? :*
 select id, title, active_mode, kind, metadata_json, created_at
 from sessions
-where kind = :kind
+where case when :sidebar = 1 and exists (select 1 from board_members b where b.sid=sessions.id and b.sid<>b.root)
+     then 'agent' else kind end = :kind
 order by coalesce((select max(messages.created_at)
                    from messages
                    where messages.session_id = sessions.id),
@@ -14,7 +15,8 @@ order by coalesce((select max(messages.created_at)
 limit :limit offset :offset
 
 -- :name session-kind-counts :? :*
-select kind, count(*) as n from sessions group by kind
+select case when :sidebar = 1 and exists (select 1 from board_members b where b.sid=sessions.id and b.sid<>b.root)
+     then 'agent' else kind end as kind, count(*) as n from sessions group by 1
 
 -- :name session-project-ids :? :*
 select distinct json_extract(metadata_json, '$."project-id"') as project_id

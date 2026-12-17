@@ -1,3 +1,5 @@
+import "./operator.js";
+import "./settings.js";
 import "./cron.js";
 import "./navigation.js";
 import "./tabs.js";

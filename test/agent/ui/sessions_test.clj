@@ -128,7 +128,7 @@
           (is (str/includes? chat-html "Persistent chat"))
           (is (not (str/includes? chat-html "Ephemeral cron")))
           (is (str/includes? chat-html ">Chats 1</span>"))
-          (is (str/includes? chat-html ">Ephemeral 1</span>"))
+          (is (str/includes? chat-html ">Cron 1</span>"))
           (is (str/includes? chat-html "aria-selected=\"true\"")))
         (testing "ephemeral view"
           (is (str/includes? cron-html "Ephemeral cron"))
@@ -154,7 +154,7 @@
           (is (str/includes? html "Cron transcript"))
           (is (str/includes? html "Cron output"))
           (is (not (str/includes? html "Wrong persistent chat")))
-          (is (str/includes? route-html "Ephemeral"))
+          (is (str/includes? route-html ">Cron 1</span>"))
           (is (str/includes? route-html "Cron transcript"))
           (is (str/includes? route-html "Cron output"))
           (is (= (str "/chat/" (:id cron-session))

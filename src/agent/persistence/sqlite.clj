@@ -89,7 +89,7 @@
   ([store] (sessions/list-sessions store))
   ([store opts] (sessions/list-sessions store opts)))
 
-(defn session-kind-counts [store] (sessions/session-kind-counts store))
+(def session-kind-counts sessions/session-kind-counts)
 
 (defn session-project-ids [store prefix] (sessions/session-project-ids store prefix))
 

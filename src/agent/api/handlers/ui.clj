@@ -609,3 +609,22 @@
            (when (streaming/take! ctx ch)
              (streaming/send-datastar-patch! ctx (ui/events-fragment system))
             (recur))))))))
+
+(defn board-live [system request]
+  (let [sid (get-in request [:parameters :query :session_id])]
+    (h/ensure-session-exists! system sid)
+    (streaming/managed-response
+     request {:name :board-live :metrics (:sse-metrics system)}
+     (fn [ctx]
+       (let [sub (streaming/subscribe! ctx (or (:event-bus system) (:broker system))
+                                       (broker/session-events-subject sid)
+                                       {:buffer-size 8 :buffer-strategy :sliding :slow-client :drop-new})
+             ch (:channel sub)]
+         (streaming/send-sse-text! ctx "data: ready\n\n")
+         (loop []
+           (when (streaming/open? ctx)
+             (let [[v port] (async/alts!! [ch (async/timeout 15000)])]
+               (when (or v (not= port ch))
+                 (streaming/send-sse-text! ctx "data: refresh\n\n")
+                 (Thread/sleep 600)
+                 (recur))))))))))

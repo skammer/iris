@@ -106,6 +106,8 @@
                [:span "Sessions"] [:span {:aria-hidden "true"} "⌄"]]
               (ui-render/trusted-fragment (sessions-fragment system session-id))
               (ui-render/trusted-fragment (session-detail-fragment system session-id))])
+      :agents (ui-render/render [:iris-agents.panel])
+      :settings (ui-render/render [:iris-settings.panel])
       :cron (ui-render/render-many
              [:section.workspace-grid.single
               (ui-render/trusted-fragment (ui-cron/fragment system))])

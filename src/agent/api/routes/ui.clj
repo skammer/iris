@@ -111,7 +111,10 @@
    [:tool_call_id schemas/NonBlankString]])
 
 (def routes
-  [["/ui/shell" {:get {:handler/id :ui-shell
+  [["/ui/inspect" {:post {:handler/id :ui-inspect}}]
+   ["/ui/board-live" {:get {:handler/id :ui-board-live :parameters {:query [:map [:session_id :string]]}}}]
+   ["/ui/settings" {:post {:handler/id :ui-settings}}]
+   ["/ui/shell" {:get {:handler/id :ui-shell
                        :parameters {:query shell-query}}}]
    ["/ui/route" {:get {:handler/id :ui-route
                        :parameters {:query shell-query}}}]

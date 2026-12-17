@@ -173,7 +173,7 @@
       (is (not (str/includes? html "shell-header")))
       (is (str/includes? html "/ui/route?tab=chat"))
       (is (.hasClass nav "ui-card-tabs--horizontal"))
-      (is (= 7 (.size (.select nav ".ui-card-tab[role=tab]"))))
+      (is (= 9 (.size (.select nav ".ui-card-tab[role=tab]"))))
       (is (.hasClass (.first (.select nav "#shell-tab-chat"))
                      "ui-card-tab--black"))
       (is (= "shell-tab-tools" (.id selected)))
