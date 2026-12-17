@@ -533,6 +533,7 @@
    :max-steps max-steps
    :stream? stream-content?
    :doom-loop-config doom-loop-config
+   :doom-loop-hits (get-in system [:chat-service :doom-loop-hits])
    :cancellation-token cancelled?
    :event-sink event-sink
    :record-invocation! record!

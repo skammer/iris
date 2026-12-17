@@ -56,6 +56,7 @@
       :loop-executor (bounded-executor 4 16 "iris-chat-loop" manager-lock pending-workers)
       :limits limits
       :loop-state (loop-support/create-service)
+      :doom-loop-hits (atom {})
       :streaming-state (atom {})
       :session-runtimes (atom {})
       :loop-workers (atom {})

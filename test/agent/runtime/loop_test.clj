@@ -5,6 +5,8 @@
    [agent.kernel.schema :as kernel-schema]
    [agent.llm.messages :as llm-messages]
    [agent.mcp.result :as mcp-result]
+   [agent.logging :as logging]
+   [agent.runtime.doom-loop :as doom-loop]
    [agent.runtime.loop :as runtime-loop]
    [agent.runtime.messages :as runtime-messages]
    [agent.runtime.tools :as runtime-tools]
@@ -793,3 +795,60 @@
                                                  :headers {"Date" (str (swap! calls inc))}}))})]
     (is (= 2 @calls))
     (is (= :doom-loop (:stop-reason result)))))
+
+(deftest doom-loop-window-expires-per-session-test
+  (let [hits (atom {})]
+    (is (= [1 2 1 2 1]
+           (mapv #(apply doom-loop/register-hit! hits %)
+                 [["a" 0] ["a" 10] ["b" 20] ["a" 600000] ["a" 1200000]])))
+    (is (= {"a" [1200000]} @hits))))
+
+(deftest doom-loop-recovery-across-requests-test
+  (let [hits (atom {})
+        logs (atom [])
+        run (fn [id]
+              (let [plans (atom [])
+                    {:keys [result events]}
+                    (run-loop {:session-id id :doom-loop-hits hits :max-steps 5
+                               :tools [{:name :ls :description "List" :input-schema {:type "object"}}]
+                               :planner-fn (fn [_ opts]
+                                             (swap! plans conj opts)
+                                             (if (= 4 (count @plans))
+                                               (complete-step "answer")
+                                               (tool-step)))})]
+                [(some #(get-in % [:payload :action])
+                       (filter #(= :doom-loop-detected (get-in % [:payload :kind])) @events))
+                 (:content result) (mapv :name (:tools (last @plans)))
+                 (get-in (last (:messages (last @plans))) [:metadata :reason])]))]
+    (with-redefs [logging/log-error! (fn [event _ attrs] (swap! logs conj [event (:level attrs)]))]
+      (is (= [:retry "answer" [:ls] :doom-loop] (run "a")))
+      (is (= [:answer-only "answer" [] :doom-loop] (run "a")))
+      (is (= :retry (first (run "b"))))
+      (is (= :stop (first (run "a"))))
+      (is (= [[:agent.runtime/doom-loop :error]] @logs)))))
+
+(deftest doom-loop-never-executes-blocked-calls-test
+  (let [executed (atom 0)
+        {:keys [result events]}
+        (run-loop {:doom-loop-hits (atom {}) :max-steps 6
+                   :planner-fn (fn [_ _] (tool-step))
+                   :execute-step-fn (fn [step] (swap! executed inc) (execute-step step))})]
+    (is (= 2 @executed))
+    (is (= :doom-loop (:stop-reason result)))
+    (is (= [:retry :answer-only :stop]
+           (keep #(when (= :doom-loop-detected (get-in % [:payload :kind]))
+                    (get-in % [:payload :action])) @events)))))
+
+(deftest doom-loop-answer-only-keeps-cron-submission-test
+  (let [plans (atom [])
+        {:keys [result]}
+        (run-loop {:doom-loop-hits (atom {}) :max-steps 6 :result-tool? true
+                   :tools [{:name :ls :description "List" :input-schema {:type "object"}}]
+                   :planner-fn (fn [_ opts]
+                                 (swap! plans conj opts)
+                                 (if (= 5 (count @plans))
+                                   (tool-step "finish" :return_result {:md "verified"})
+                                   (tool-step)))})]
+    (is (= [:return_result] (mapv :name (:tools (last @plans)))))
+    (is (= "verified" (:content result)))
+    (is (:result-submitted? result))))

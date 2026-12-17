@@ -15,6 +15,20 @@
    :sequence-window-size 24
    :max-sequence-length 8})
 
+(def hit-window-ms (* 10 60 1000))
+
+(defn register-hit! [hits session-id now]
+  ;; Retain only the three timestamps needed for the rolling threshold.
+  (let [cutoff (- now hit-window-ms)
+        current (swap! hits
+                       (fn [sessions]
+                         (-> (reduce-kv (fn [m id times]
+                                          (let [recent (filterv #(> % cutoff) times)]
+                                            (if (seq recent) (assoc m id recent) m)))
+                                        {} sessions)
+                             (update session-id #(vec (take-last 3 (conj (or % []) now)))))))]
+    (count (get current session-id))))
+
 (defn normalize-config
   [config]
   (merge default-config (or config {})))

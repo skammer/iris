@@ -5,6 +5,7 @@
   (:refer-clojure :exclude [run!])
   (:require
    [agent.defaults :as defaults]
+   [agent.logging :as logging]
    [agent.llm.messages :as llm-messages]
    [agent.mcp.result :as mcp-result]
    [agent.planner :as planner]
@@ -146,11 +147,25 @@
                    trace usage :max-tokens stream?
                    {:error? true}))
 
-(defn- doom-loop-terminal! [{:keys [sink base request-id stream?]} doom-check config step-no final-messages trace usage]
-  (let [call (:call doom-check)
+(defn- handle-doom-loop!
+  [{:keys [env doom-loop-config* doom-loop-hits session-id result-tool?]}
+   {:keys [step-no final-messages trace answer-only?] :as turn}
+   {:keys [usage* planner-visible-messages]} doom-check]
+  (let [{:keys [sink base request-id stream?]} env
+        hits (when (and doom-loop-hits session-id)
+               (doom-loop/register-hit! doom-loop-hits session-id (System/currentTimeMillis)))
+        action (cond
+                 (or answer-only? (nil? hits) (>= hits 3)) :stop
+                 (= hits 2) :answer-only
+                 :else :retry)
+        config doom-loop-config*
+        call (:call doom-check)
         {:keys [status error-type exit http-status] :as last-result} (:last-result doom-check)
         sequence? (= :repeated-sequence (:detection doom-check))
-        content (str (if sequence? "Stopped: repeated tool-call sequence detected." runtime-messages/doom-loop-content)
+        content (str (case (:detection doom-check)
+                       :tools-disabled "Stopped: tool call attempted during final answer."
+                       :repeated-sequence "Stopped: repeated tool-call sequence detected."
+                       runtime-messages/doom-loop-content)
                      (when-let [tool-name (:tool-name call)] (str " Tool: " tool-name "."))
                      (when status (str " Last result: " (name status)
                                        (when error-type (str " (" (name error-type) ")"))
@@ -158,6 +173,7 @@
                                        (when (some? http-status) (str ", HTTP " http-status))
                                        ".")))
         payload (cond-> {:kind :doom-loop-detected
+                         :action action :session-hits hits :window-ms doom-loop/hit-window-ms
                          :detection (:detection doom-check)
                          :count (:count doom-check)
                          :threshold (if sequence?
@@ -173,15 +189,35 @@
                   sequence? (assoc :sequence-length (:sequence-length doom-check)
                                    :sequence (:sequence doom-check)))]
     (runtime-events/emit! sink :tool-execution-update base payload)
-    (runtime-events/emit-terminal-message! sink base content {:stop-reason :doom-loop :metadata payload})
-    (runtime-events/emit! sink :agent-end base {:steps (inc step-no)
-                                                :stop-reason :doom-loop
-                                                :stream stream?})
-    (terminal-result content request-id
-                     (conj final-messages {:role "assistant" :content content})
-                     trace usage :doom-loop stream?
-                     {:guardrail? true
-                      :doom-loop payload})))
+    (let [attrs (merge base (select-keys payload [:action :session-hits :tool-name :detection :sequence-length]))]
+      (if (= :stop action)
+        (logging/log-error! :agent.runtime/doom-loop (ex-info content {:type :doom-loop}) (assoc attrs :level :error))
+        (logging/log! :agent.runtime/doom-loop attrs)))
+    (if (= :stop action)
+      (do
+        (runtime-events/emit-terminal-message! sink base content {:stop-reason :doom-loop :metadata payload})
+        (runtime-events/emit! sink :agent-end base {:steps (inc step-no)
+                                                    :stop-reason :doom-loop
+                                                    :stream stream?})
+        (terminal-result content request-id
+                         (conj final-messages {:role "assistant" :content content})
+                         trace usage* :doom-loop stream?
+                         {:guardrail? true
+                          :doom-loop payload}))
+      (let [prompt (str "Blocked the entire batch before execution. "
+                        (if sequence?
+                          (str "Repeated a " (:sequence-length doom-check) "-step tool sequence")
+                          "Repeated an identical call")
+                        " involving " (:tool-name call) " without progress. "
+                        (if (= action :answer-only)
+                          (str "No more tool work. Give the final answer now using existing evidence, "
+                               "and state any gaps." (when result-tool? " Submit via return_result."))
+                          "Do not repeat it. Answer from existing evidence or use a different approach."))]
+        (runtime-events/emit! sink :turn-end base {:step step-no :receipts [] :blocked? true})
+        {:next-turn (assoc (turn-policy/advance turn
+                            {:planner-messages planner-visible-messages :usage usage*
+                             :prompt (nudge/nudge-message {:reason :doom-loop :content prompt})})
+                           :answer-only? (= action :answer-only))}))))
 
 (defn- completed-terminal!
   [{:keys [sink base request-id stream?]} content llm-response step-no final-messages trace usage]
@@ -532,16 +568,20 @@
 (defn- execute-turn!
   [{:keys [env event-sink base request-id doom-loop-config* execute-step-fn cancellation-token
            chat-profile* approval-fn tool-output-max-chars delta-emitted? emit-delta!
-           discard-pending-deltas! flush-pending-deltas! user-answer-enabled? mcp-tool-names]}
+           discard-pending-deltas! flush-pending-deltas! user-answer-enabled? mcp-tool-names] :as ctx}
    {:keys [step-no doom-loop-state trace final-messages nudge-state] :as turn}
-   {:keys [executable-step step* llm-response planner-visible-messages usage* allowed-tools]}]
-  (let [doom-check (doom-loop/check-step doom-loop-state doom-loop-config* executable-step mcp-tool-names)
+   {:keys [executable-step step* llm-response planner-visible-messages usage* allowed-tools] :as plan}]
+  (let [doom-check (if (and (:answer-only? turn)
+                            (or (seq (:tool-calls llm-response))
+                                (some #(= :tool-call (keyword (:type %))) (:directives executable-step))))
+                     {:detected? true :detection :tools-disabled
+                      :call (first (doom-loop/tool-calls executable-step mcp-tool-names))}
+                     (doom-loop/check-step doom-loop-state doom-loop-config* executable-step mcp-tool-names))
         doom-loop-state* (:state doom-check)]
     (if (:detected? doom-check)
       (do
         (discard-pending-deltas!)
-        (doom-loop-terminal! env doom-check doom-loop-config* step-no
-                             final-messages trace usage*))
+        (handle-doom-loop! ctx turn plan doom-check))
       (let [_ (when-let [status (public-progress llm-response)]
                 (runtime-events/emit! event-sink :message-update base {:kind :progress :status-text status}))
             executed (execute-tool-round! execute-step-fn executable-step (:tool-calls llm-response) user-answer-enabled?)
@@ -734,8 +774,12 @@
                   _ (reset! attempt-visible? false)
                   _ (discard-pending-deltas!)
                   _ (runtime-events/emit! event-sink :message-start base {:role "assistant" :step step-no})
+                  planning-ctx (cond-> (worker-step (merge ctx turn))
+                                 (:answer-only? turn)
+                                 (assoc :tools (if result-tool? [result-tool/tool] [])
+                                        :active-tools [] :chat-profile* nudge/default-profile))
                   {:keys [step planner-visible-messages allowed-tools discoverable-tools]}
-                  (plan-turn! (worker-step (merge ctx turn)))
+                  (plan-turn! planning-ctx)
                   _ (cancel/throw-if-cancelled! cancellation-token)
                   llm-response0 (:llm-response step)
                   step* (-> step (turn-policy/strip-respond-when-mixed llm-response0)
@@ -750,7 +794,7 @@
                                                (some (complement calls/complete-arguments?)
                                                      (:tool-calls llm-response))))
                   submission (when (and result-tool? (not max-token-terminal?)) (result-tool/check llm-response0))
-                  pre-verdict (nudge/check-before-exec chat-profile* nudge-state
+                  pre-verdict (nudge/check-before-exec (:chat-profile* planning-ctx) nudge-state
                                {:step executable-step :llm-response llm-response
                                 :allowed-tools allowed-tools :max-token? max-token?})
                   plan {:step step :step* step* :executable-step executable-step :allowed-tools allowed-tools
