@@ -47,7 +47,8 @@
      (doseq [[k v] limits]
        (when-not (and (integer? v) (pos? v))
          (throw (ex-info "Chat limits must be positive integers" {:type :validation-failed :key k :value v}))))
-     {:stream-flush-scheduler (Executors/newSingleThreadScheduledExecutor
+     {:board-scheduler (Executors/newSingleThreadScheduledExecutor (daemon-thread-factory "iris-board"))
+      :stream-flush-scheduler (Executors/newSingleThreadScheduledExecutor
                                (daemon-thread-factory "iris-chat-stream-flush"))
       :turn-executor (bounded-executor (:max-concurrent-turns limits) (:max-pending-turns limits)
                                       "iris-chat-turn" manager-lock pending-workers)
@@ -173,7 +174,7 @@
     pending))
 
 (defn- executors [service]
-  ((juxt :turn-executor :loop-executor :title-executor :stream-flush-scheduler) service))
+  ((juxt :turn-executor :loop-executor :title-executor :stream-flush-scheduler :board-scheduler) service))
 
 (defn await-termination! [service]
   (doseq [executor (executors service)]
@@ -201,6 +202,7 @@
         (deliver-stopped! item))
       (doseq [worker workers]
         (.cancel worker true))
+      (.shutdownNow (:board-scheduler service))
       (interrupt-pending! (:loop-executor service))
       (interrupt-pending! (:title-executor service))
       (when-let [scheduler (:stream-flush-scheduler service)]

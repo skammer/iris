@@ -10,7 +10,7 @@
    (java.nio.charset StandardCharsets)
    (java.security MessageDigest)))
 
-(def latest-schema-version 30)
+(def latest-schema-version 31)
 
 (def ^:private metadata-table "schema_migration_meta")
 
@@ -164,6 +164,11 @@
     :id "030-conversations"
     :name "conversations"
     :up-resource "agent/persistence/sqlite/migrations/030-conversations.up.sql"
+    :irreversible? true}
+   {:version 31
+    :id "031-agent-board"
+    :name "agent-board"
+    :up-resource "agent/persistence/sqlite/migrations/031-agent-board.up.sql"
     :irreversible? true}])
 
 (defn descriptor-by-version [version]

@@ -12,7 +12,8 @@
        :grants (when (.isFile file) (edn/read-string (slurp file)))})))
 
 (def ^:private autonomous
-  #{:ask_user :subagent :read :ls :find :grep :web_search :web_extract :tool_search :tool_result_read
+  #{:spawn_agent :list_agents :inbox :send_message :read_thread :wait_for :task :stop_agent
+    :ask_user :subagent :read :ls :find :grep :web_search :web_extract :tool_search :tool_result_read
     :workspace :scratchpad_read :scratchpad_replace :scratchpad_search
     :message_get :message_search :memory_recall :memory_find_similar :vault_search
     :skills_list :skills_read :todo_get :todo_list :todo_search :todo_write

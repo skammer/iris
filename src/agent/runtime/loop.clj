@@ -502,20 +502,32 @@
 
 (defn- execute-tool-round! [execute! step calls user-answer-enabled?]
   (let [tool-names (mapv calls/tool-name-of calls)]
-    (if (and user-answer-enabled? (> (count calls) 1) (some user-answer/tool-names tool-names))
+    (if (and (> (count calls) 1)
+             (or (some #{:wait_for} tool-names)
+                 (and user-answer-enabled? (some user-answer/tool-names tool-names))))
       {:receipts (mapv (fn [idx call tool-name]
                          {:status :error :tool-name tool-name :tool-call-id (calls/call-id idx call)
                           :input (calls/call-input call) :error-type :validation-failed
-                          :reason "Ask one question in a tool call by itself. Other calls in this batch did not execute."})
+                          :reason (if (some #{:wait_for} tool-names)
+                                    "Call wait_for alone. No calls in this batch executed."
+                                    "Ask one question in a tool call by itself. Other calls in this batch did not execute.")})
                        (range) calls tool-names)}
       (execute! step))))
 
 (defn public-progress [response]
-  ;; Only an explicit status on a tool turn is public. Never use reasoning or raw deltas.
-  (when (and (seq (:tool-calls response)) (string? (:content response)))
-    (some-> (re-find #"^\s*<progress>([\p{L}\p{M}\p{N} ,.!?…:()—–-]{1,96})</progress>"
-                     (:content response))
-            second str/trim not-empty)))
+  ;; Never preview raw deltas. Only an explicit safe status or a fixed label is public.
+  (when (seq (:tool-calls response))
+    (or (some-> (when (string? (:content response))
+                  (re-find #"^\s*<progress>([\p{L}\p{M}\p{N}\p{So}\x{200D}\x{1F3FB}-\x{1F3FF} ,.!?…:()—–-]{1,96})</progress>"
+                           (:content response)))
+                second str/trim not-empty)
+        (case (calls/tool-name-of (first (:tool-calls response)))
+          :spawn_agent "🧵 Запускаю агента…"
+          :send_message "💬 Обсуждаю с агентами…"
+          (:inbox :read_thread :list_agents) "📬 Проверяю ответы…"
+          :web_search "🔎 Ищу информацию…"
+          :web_extract "📖 Читаю источники…"
+          nil))))
 
 (defn- execute-turn!
   [{:keys [env event-sink base request-id doom-loop-config* execute-step-fn cancellation-token
@@ -535,6 +547,8 @@
             executed (execute-tool-round! execute-step-fn executable-step (:tool-calls llm-response) user-answer-enabled?)
             cancelled? (cancel/cancelled? cancellation-token)
             receipts (:receipts executed)
+            parked? (some #(and (= :ok (:status %)) (= :wait_for (keyword (:tool-name %)))
+                                (not (mcp-result/receipt? %)) (true? (get-in % [:result :parked]))) receipts)
             wait (when user-answer-enabled?
                    (some (fn [receipt]
                            (when (and (= :ok (:status receipt))
@@ -545,7 +559,7 @@
             post-verdict (nudge/check-after-exec chat-profile* nudge-state {:receipts receipts})
             trace-entry {:step step-no :directives (:directives step*) :receipts receipts}
             trace* (conj trace trace-entry)]
-        (case (cond cancelled? :cancelled wait :user-answer :else (turn-policy/post-action post-verdict))
+        (case (cond cancelled? :cancelled wait :user-answer parked? :park :else (turn-policy/post-action post-verdict))
           :cancelled
           (do
             (discard-pending-deltas!)
@@ -553,6 +567,15 @@
                                                 tool-output-max-chars)]
               (cancelled-terminal! env (cancel/cancelled-error) (into final-messages protocol)
                                    trace* usage*)))
+
+          :park
+          (do
+            (discard-pending-deltas!)
+            (runtime-events/emit! event-sink :turn-end base {:step step-no :receipts receipts})
+            (let [messages (into final-messages (persist-tool-round! event-sink base request-id llm-response
+                                                                    receipts tool-output-max-chars))]
+              (runtime-events/emit! event-sink :agent-end base {:steps (inc step-no) :stop-reason :agent-wait})
+              (terminal-result "" request-id messages trace* usage* :agent-wait (:stream? env))))
 
           :user-answer
           (do

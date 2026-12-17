@@ -1,6 +1,7 @@
 (ns agent.telegram.commands
   "Telegram slash command handling."
   (:require
+   [agent.board.store :as board]
    [agent.persistence.sqlite :as sqlite]
    [agent.prompts :as prompts]
    [agent.skills :as skills]
@@ -15,6 +16,7 @@
    ["stop" nil "Cancel the active response"]
    ["reset" nil "Start a new chat session"]
    ["memory" nil "Show memory status"]
+   ["agents" nil "Show agents, tasks and progress"]
    ["status" nil "Show session status"]
    ["prompt" "[name|off]" "Show or change the active prompt"]
    ["loop" "[prompt|status|stop|run|plan]" "Manage the session loop"]
@@ -45,6 +47,18 @@
         messages (sqlite/count-messages (:store system) session-id)]
     (str "Memory: " notes " vault notes, " chunks " chunks, "
          messages " session messages.")))
+
+(defn- agents-text [system sid]
+  (let [{:keys [agents tasks posts]} (board/snapshot (:store system) sid)]
+    (if (seq tasks)
+      (str/join "\n"
+                (concat (for [{:keys [handle state unread]} agents]
+                          (str "@" handle " · " state (when (pos? unread) (str " · +" unread))))
+                        (for [{:keys [id owner state task]} (take 8 tasks)]
+                          (str "#" id " @" owner " · " state " — " task))
+                        (for [{:keys [sender body]} (take 3 (filter #(= "progress" (:kind %)) posts))]
+                          (str "@" sender " — " body))))
+      "Нет задач агентов.")))
 
 (defn- status-text [system session-id]
   (str "OK. Session: " session-id
@@ -109,6 +123,7 @@
                     (telegram-sessions/reset-session! (:store system) chat)
                     "Session reset.")
          "/memory" (memory-status system session-id)
+         "/agents" (agents-text system session-id)
          "/status" (status-text system session-id)
          "/prompt" (prompt-command-response (:store system) session-id rest)
          "/skills" (skills-command-response system rest)

@@ -850,6 +850,12 @@ textarea {
   padding: 0;
   overflow: hidden;
 }
+#session-team { max-height: 36%; overflow: auto; flex: 0 0 auto; }
+#session-team details { padding: 7px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
+#session-team summary { cursor: pointer; font-weight: 600; }
+.team-body { overflow-wrap: anywhere; line-height: 1.5; }
+.team-body h4 { margin: 10px 0 4px; }
+.team-body > div { margin: 4px 0; }
 .chat-transcript {
   position: relative;
   display: flex;

@@ -1,6 +1,7 @@
 (ns agent.ui.sessions
   "Session navigation, chat forms and paginated transcript fragments."
   (:require
+   [agent.board.store :as board]
    [agent.chat :as chat]
    [agent.persistence.sqlite :as sqlite]
    [agent.persistence.sqlite.user-answer-waits :as waits]
@@ -164,8 +165,29 @@
       [:span.chat-spinner {:aria-hidden "true"}]
       [:span.chat-status__text text]]]))
 
+(defn- team-node [system session-id]
+  (let [{:keys [agents tasks posts]} (board/snapshot (:store system) session-id)]
+    [:div#session-team
+     (when (> (count agents) 1)
+       [:details
+        [:summary (str "Agents · " (dec (count agents)) "  /  "
+                       (count (filter #(= "running" (:state %)) agents)) " running")]
+        [:div.team-body
+         (for [{:keys [handle sid state unread]} agents]
+           [:div [:a {:href (ui-routes/route-path {:tab :chat :session-id sid})} (str "@" handle)]
+            (str " · " state (when (pos? unread) (str " · " unread " unread")))])
+         [:h4 "Tasks"]
+         (for [{:keys [id owner task state needs]} tasks]
+           [:div [:strong (str "#" id " @" owner " · " state)]
+            (when needs (str " · needs " needs)) " — " task])
+         [:h4 "Recent messages"]
+         (for [{:keys [sender recipient kind thread body]} (reverse posts)]
+           [:div [:strong (str "@" sender " → @" recipient " · " kind (when thread (str " #" thread)))]
+            " — " body])]])]))
+
 (defn session-status-fragment [system session-id]
-  (apply ui-render/render-many (chat-status-nodes (chat/session-state system session-id))))
+  (apply ui-render/render-many (conj (chat-status-nodes (chat/session-state system session-id))
+                                    (team-node system session-id))))
 
 (declare session-messages-fragment)
 
@@ -217,6 +239,7 @@
                             (when (:working? state) " | working")
                             (when (pos? (:queued-count state))
                               (str " | queued " (:queued-count state))))]]
+          (team-node system (:id session))
           [:div.chat-transcript
            (ui-render/trusted-fragment (session-messages-fragment system (:id session)))
            [:button.chat-scroll-bottom

@@ -4,6 +4,7 @@
    runtime config without forcing callers to know component wiring."
   (:require
    [agent.api :as api]
+   [agent.board.worker :as board-worker]
    [agent.api.ui-state :as ui-state]
    [agent.channels.core :as channel-adapters]
    [agent.chat :as chat]
@@ -332,4 +333,5 @@
        (when system-ref (reset! system-ref started))
        (start-background! started {:idle true :review true :cron true} own!)
        (restart-handoff/dispatch-pending! started)
+       (board-worker/start! started)
        started))))

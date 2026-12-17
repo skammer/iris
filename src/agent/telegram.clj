@@ -314,6 +314,7 @@
 
 (defn- deliver-result! [system config opts chat-id session-id result send!]
   (case (:stop-reason result)
+    :agent-wait (when send! (send! chat-id "🧵 Жду ответа агентов… Статус — /agents"))
     :approval-required
     (doseq [approval (or (seq (:approvals result))
                          (approval-waits/pending-for-request (:store system) session-id (:request-id result)))]

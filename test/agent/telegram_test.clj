@@ -95,7 +95,7 @@
              (mapv #(get-in % [1 :scope :type]) @menu-calls)))
       (doseq [[method {:keys [commands]}] @menu-calls]
         (is (= "setMyCommands" method))
-        (is (= ["start" "help" "stop" "reset" "memory" "status" "prompt"
+        (is (= ["start" "help" "stop" "reset" "memory" "agents" "status" "prompt"
                 "loop" "skills" "photo" "file"]
                (mapv :command commands))))
       (is (= [{:chat-id 100

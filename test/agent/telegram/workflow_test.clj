@@ -1,5 +1,6 @@
 (ns agent.telegram.workflow-test
   (:require [agent.chat :as chat]
+            [agent.board.worker :as board-worker]
             [agent.chat.service :as service]
             [agent.chat.test-support :as support]
             [agent.loop :as loop]
@@ -316,3 +317,25 @@
         (is (= 1 (count (set (map first @drafts)))))
         (is (= status (second (last @drafts))))
         (is (= ["Готово"] @sent))))))
+
+(deftest private-team-returns-once-through-original-chat
+  (with-workflow
+    [(support/tool-call-response :spawn_agent {:agent "reader" :task "verify"})
+     (support/tool-call-response :wait_for {})
+     "Evidence." "Report."]
+    (constantly nil)
+    (fn [{:keys [system store config send messages]}]
+      (let [sys (assoc-in system [:config :channel-adapters :telegram] config)]
+        (send (update-for 1 100 7 "delegate"))
+        (is (some #(str/includes? % "/agents") @messages))
+        (send (update-for 2 100 7 "/agents"))
+        (is (str/includes? (last @messages) "@reader"))
+        (let [reply (loop [left 160]
+                      (board-worker/tick! sys)
+                      (or (outbox/claim! store "401")
+                          (when (pos? left) (Thread/sleep 25) (recur (dec left)))))]
+          (is (= "Report." (:text (db/parse-json-string (:payload_json reply)))))
+          (is (= "100" (:chat_id reply)))
+          (when reply (outbox/settle! store (:id reply) :sent {}))
+          (board-worker/tick! sys)
+          (is (nil? (outbox/claim! store "401"))))))))
