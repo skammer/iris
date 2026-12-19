@@ -798,6 +798,43 @@
         (sqlite/close-store! (:store system))
         (io/delete-file path true)))))
 
+(deftest delegated-agent-edits-only-the-current-run
+  (let [path (harness/temp-db-path)
+        requests (atom [])
+        provider (chat-test/->PlannerProvider
+                  (atom [(tool-call-response "read-view" "context" {:action "read"})
+                         (tool-call-response "replace-view" "context"
+                                             {:action "replace" :revision 1
+                                              :blocks [{:note "Release held."} {:ref 3}]})
+                         (tool-call-response "meter" "context" {:action "meter"})
+                         "Done." "Fresh."]) requests)
+        system (test-system path provider
+                            #(-> % no-extractor (assoc-in [:chat :compaction :max-context-tokens] 64000)))
+        store (:store system)
+        sid (:id (sessions/create-session! system "working view"))
+        original (apply str (repeat 1000 "evidence "))
+        run! #(turn/run-turn! system {:session-id sid :messages [{:role "user" :content %}]
+                                      :allowed-tools #{} :context {:permissions #{} :delegated? true}})
+        texts #(mapv message-text (get-in (nth (invoke-requests @requests) %) [:request :messages]))]
+    (try
+      (sqlite/append-message! store sid "user" original)
+      (sqlite/append-message! store sid "assistant" "noted")
+      (is (= "Done." (:content (run! "continue"))))
+      (is (= 4 (count (invoke-requests @requests))))
+      (is (some #{original} (texts 1)))
+      (is (str/includes? (last (texts 2)) "replace applied"))
+      (doseq [i [2 3]]
+        (is (not-any? #{original} (texts i)))
+        (is (some #{"[Working note]\nRelease held."} (texts i)))
+        (is (some #{"continue"} (texts i))))
+      (is (some #(= original (:content %)) (sqlite/list-messages store sid)))
+      (is (= "Fresh." (:content (run! "new request"))))
+      (is (some #{original} (texts 4)))
+      (is (not-any? #{"[Working note]\nRelease held."} (texts 4)))
+      (finally
+        (sqlite/close-store! store)
+        (io/delete-file path true)))))
+
 (deftest delegated-agent-can-compact-even-after-a-smaller-provider-estimate
   (let [path (harness/temp-db-path)
         requests (atom [])

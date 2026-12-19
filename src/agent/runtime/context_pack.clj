@@ -31,7 +31,7 @@
     :thinking 0
     (tokens/estimate (dissoc block :raw :annotations :output-ref :status))))
 
-(defn- message-tokens [message]
+(defn message-tokens [message]
   (+ 5 (transduce (map block-tokens) + 0 (:content message))))
 
 (defn- messages-tokens [messages]
@@ -40,7 +40,7 @@
 (defn- tools-tokens [tools]
   (tokens/estimate (or tools [])))
 
-(defn- meter-note [{:keys [step step-limit usage elapsed-ms compaction] :as data} total window reserve]
+(defn- meter-note [{:keys [step step-limit usage elapsed-ms compaction edit] :as data} total window reserve]
   (let [{:keys [prompt-tokens cached-tokens completion-tokens cost-usd]} usage]
     (llm-messages/message->internal
      {:role "user"
@@ -50,6 +50,11 @@
                     " | remaining ~" (max 0 (- window total)) " after " reserve " output reserve"
                     (when compaction
                       (str " | compact " (name (:status compaction)) ", ~" (:saved-tokens compaction) " tokens freed"))
+                    (when edit
+                      (if (= :stale (:status edit))
+                        " | replace skipped (context changed, read again)"
+                        (let [n (:saved-tokens edit)]
+                          (str " | replace applied, ~" (abs n) " tokens " (if (neg? n) "added" "freed")))))
                     (when prompt-tokens (str " | total in " prompt-tokens))
                     (when cached-tokens (str " (cached " cached-tokens ")"))
                     (when completion-tokens (str " | out " completion-tokens))
@@ -366,6 +371,7 @@
                  trimmed)
         tokens-after (:total packed)]
     {:messages (:messages packed)
+     :message-costs (:costs packed)
      :meter-message (:meter-message packed)
      :raw-prompt-tokens (:raw-prompt-tokens packed)
      :calibrated? (:calibrated? packed)

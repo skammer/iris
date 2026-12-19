@@ -7,6 +7,7 @@
    [agent.mcp.result :as mcp-result]
    [agent.logging :as logging]
    [agent.runtime.context-pack :as pack]
+   [agent.runtime.context-view :as view]
    [agent.runtime.doom-loop :as doom-loop]
    [agent.runtime.loop :as runtime-loop]
    [agent.runtime.messages :as runtime-messages]
@@ -101,6 +102,50 @@
     (is (= :completed (:stop-reason result)))
     (is (= [:agent-start :turn-start :message-start :turn-end :message-update :message-end :agent-end]
            (mapv :event-type @events)))))
+
+(deftest working-view-is-accepted-only-by-a-successful-unstale-request
+  (doseq [mode [:ok :steering :error :overflow :refusal]]
+    (let [messages (llm-messages/messages->internal [{:role "user" :content "prior evidence"}
+                                                     {:role "user" :content "task"}])
+          state (atom {})
+          _ (view/accept! state {:messages messages} nil)
+          _ (view/read! state {})
+          _ (view/queue! state {:revision 1 :blocks [{:note "replacement"} {:ref 2}]})
+          calls (atom [])
+          steering (atom [nil [{:role "user" :content "new input"}]])
+          contracts (atom [])
+          texts #(mapv llm-messages/content-text %)
+          fallback (atom nil)
+          {:keys [events]} (run-loop
+                            {:messages messages :context-view state
+                             :record-invocation! #(do (swap! contracts conj %) nil)
+                             :take-steering! (when (= :steering mode)
+                                               #(first (first (swap-vals! steering rest))))
+                             :context-pack-fn (fn [{:keys [messages overflow-retry?]}]
+                                                {:messages messages :tokens-after (if overflow-retry? 10 100)
+                                                 :compaction {:summary "automatic"}})
+                             :planner-fn (fn [_ req]
+                                           (swap! calls conj (texts (:messages req)))
+                                           (case mode
+                                             :error (throw (ex-info "provider rejected" {}))
+                                             :refusal (assoc-in (complete-step "refused") [:llm-response :stop-reason] :refusal)
+                                             :overflow (if (= 1 (count @calls))
+                                                         (throw (ex-info "too long" {:type :context-overflow}))
+                                                         (complete-step "ok"))
+                                             (complete-step "ok")))
+                             :fallback-fn (fn [req] (reset! fallback (texts (:messages req))) {:content "recovered"})})]
+      (is (= (= :ok mode) (boolean (:edited? @state))) (name mode))
+      (is (nil? (:pending @state)))
+      (when (= :ok mode)
+        (is (not-any? #(= :context-compacted (get-in % [:payload :kind])) @events))
+        (is (= [1] (get-in @contracts [0 :edit :removed]))))
+      (if (= mode :steering)
+        (do (is (= [["prior evidence" "task" "new input"]] @calls))
+            (is (= :stale (get-in @contracts [0 :edit :status]))))
+        (is (= ["[Working note]\nreplacement" "task"] (first @calls))))
+      (when (= mode :error) (is (= ["prior evidence" "task"] @fallback)))
+      (when (= mode :overflow) (is (= ["prior evidence" "task"] (second @calls))))
+      (when (= mode :refusal) (is (= messages (:messages @state)))))))
 
 (deftest passes-session-id-to-planner-test
   (let [request* (atom nil)

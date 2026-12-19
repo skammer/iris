@@ -263,10 +263,11 @@
             effective (if (or compact? overflow-retry?)
                         (update config :destructive-threshold #(if compact? (max 2 (long (* 0.75 (:estimated-tokens previous 0)))) (min (or % 1.0) 0.65)))
                         config)
-            progress {:step step :step-limit max-steps
-                      :usage (select-keys (:prior-usage ctx)
-                                          [:tokens :prompt-tokens :completion-tokens :cached-tokens :cost-usd])
-                      :elapsed-ms (quot (- (System/nanoTime) start) 1000000)}
+            progress (cond-> {:step step :step-limit max-steps
+                              :usage (select-keys (:prior-usage ctx)
+                                                  [:tokens :prompt-tokens :completion-tokens :cached-tokens :cost-usd])
+                              :elapsed-ms (quot (- (System/nanoTime) start) 1000000)}
+                       (:edit ctx) (assoc :edit (select-keys (:edit ctx) [:revision :status :saved-tokens])))
             packed (context-pack/pack-context
                     (assoc ctx :config effective :hard-context-tokens hard-limit
                            :meter (when (pos? (or step 0)) progress)
@@ -563,6 +564,7 @@
    :session-id session-id
    :agent-id (or session-id "chat")
    :context-pack-fn pack!
+   :context-view (:context-view tool-context)
    :max-steps max-steps
    :stream? stream-content?
    :doom-loop-config doom-loop-config
@@ -686,6 +688,7 @@
                                                                     (:is_forum telegram-chat)))})
                             context
                             {:context-meter (atom {})
+                             :context-view (atom {})
                              :checkpoint! (when (and (:goal-run? context) (:private-worker? context)
                                                      (= :cron (:permission-profile env)) (:cron-run-id context))
                                             (partial cron-store/checkpoint! (:store system) (:cron-run-id context)))

@@ -13,6 +13,7 @@
    [agent.runtime.calls :as calls]
    [agent.runtime.cancel :as cancel]
    [agent.runtime.context-pack :as context-pack]
+   [agent.runtime.context-view :as context-view]
    [agent.runtime.turn-policy :as turn-policy]
    [agent.runtime.doom-loop :as doom-loop]
    [agent.runtime.events :as runtime-events]
@@ -288,8 +289,10 @@
 (defn- composition [messages]
   (mapv (fn [{:keys [role content metadata]}]
           (let [{:keys [source revision]} (:prompt-section metadata)]
-            {:role role :source (if (:runtime/meter metadata) :meter
-                                    (if (map? source) (:name source) source))
+            {:role role :source (cond (:runtime/meter metadata) :meter
+                                      (:runtime/context-note metadata) :working-note
+                                      (map? source) (:name source)
+                                      :else source)
              :scope (when (map? source) (:scope source))
              :revision revision :tokens (token-count/estimate content)}))
         messages))
@@ -306,9 +309,13 @@
            chat-profile* state telemetry observer trace agent-id* on-content-delta
            stream?* emit-thinking! event-sink base cancellation-token system-prompt-fn active-tools
            overflow-retry? prior-token-count last-prompt-revision take-steering! steering-repacked?
-           record-invocation! run-usage previous-request]
+           record-invocation! run-usage previous-request context-view skipped-edit]
     :as ctx}]
-  (let [{planner-messages* :messages repairs :repairs} (runtime-messages/normalize-chat-history planner-messages)
+  (let [{original :messages repairs :repairs} (runtime-messages/normalize-chat-history planner-messages)
+        proposal (context-view/consume! context-view original)
+        edit (or (:edit proposal) skipped-edit)
+        planner-messages* (or (:messages proposal) original)
+        _ (when (:messages proposal) (reset! fallback-messages original))
         _ (when (seq repairs)
             (runtime-events/emit! event-sink :message-update base {:kind :history-repaired :repairs repairs}))
         routed (tool-router/route-tools {:tools tools :profile chat-profile* :active-tools active-tools
@@ -318,6 +325,7 @@
         system-prompt* (if system-prompt-fn (system-prompt-fn routed-tools) system-prompt)
         wire-tools (planner/native-tool-definitions routed-tools)
         context-pack-raw (context-pack-fn {:messages planner-messages*
+                                           :edit edit
                                            :system-prompt system-prompt*
                                            :tools wire-tools
                                            :model model
@@ -336,7 +344,7 @@
                        (map? context-pack-raw) context-pack-raw
                        :else {:messages planner-messages*})
         planner-visible-messages (or (:messages context-pack) planner-messages*)
-        _ (reset! fallback-messages planner-visible-messages)
+        _ (when-not (:messages proposal) (reset! fallback-messages planner-visible-messages))
         _ (when (contains? context-pack :tokens-before)
             (runtime-events/emit! event-sink :message-update base
                                   {:kind :context-budget
@@ -355,7 +363,8 @@
         _ (cancel/throw-if-cancelled! cancellation-token)
         new-steering (when (and take-steering! (not steering-repacked?)) (seq (take-steering!)))]
     (if new-steering
-      (recur (assoc ctx :planner-messages (into planner-visible-messages new-steering)
+      (recur (assoc ctx :planner-messages (into @fallback-messages new-steering)
+                        :skipped-edit (when edit {:status :stale :revision (:revision edit)})
                         :steering-repacked? true))
       (let [_ (when (or (:reject-oversize? context-pack)
                         (and overflow-retry?
@@ -375,6 +384,7 @@
                                       {:kind :prompt-plan :step step-no :revision revision
                                        :sections sections :tools (mapv :name routed-tools)}))
             invocation {:phase :model :step step-no :prompt-revision revision
+                        :edit edit
                         :composition (composition (cond->> request-messages
                                                     (seq system-prompt*) (cons {:role "system" :content system-prompt*
                                                                                 :metadata {:prompt-section {:source :system}}})))
@@ -437,18 +447,22 @@
                        (throw (ex-info (.getMessage e) (assoc (ex-data e) :tokens (:tokens-after context-pack)) e))
                        (throw e))))
             response (:llm-response step)
-            accepted? (accepted-response? response)]
+            accepted? (and (accepted-response? response) (not (cancel/cancelled? cancellation-token)))]
         (outcome! (if accepted? :completed :failed) response)
         (vswap! run-usage usage+ (:usage response))
         (vreset! previous-request
                  (when accepted? (context-pack/usage-baseline context-pack response model system-prompt* wire-tools)))
         (cancel/throw-if-cancelled! cancellation-token)
+        (when accepted? (context-view/accept! context-view context-pack edit))
         ;; Publish only the candidate accepted by this attempt, before the
         ;; assistant message advances the persisted branch.
-        (when-let [compaction (and accepted? (:compaction context-pack))]
+        ;; A later automatic summary of an edited view is also turn-local.
+        (when-let [compaction (and accepted? (not (some-> context-view deref :edited?))
+                                   (:compaction context-pack))]
           (runtime-events/emit! event-sink :message-update base
                                 {:kind :context-compacted :step step-no :compaction compaction}))
-        {:step step :planner-visible-messages planner-visible-messages :allowed-tools allowed-tools
+        {:step step :planner-visible-messages (if accepted? planner-visible-messages @fallback-messages)
+         :allowed-tools allowed-tools
          :discoverable-tools (:discoverable-tools routed)}))))
 
 (defn- worker-step [ctx]

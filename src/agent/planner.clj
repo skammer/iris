@@ -15,6 +15,8 @@
   ([tools]
    (let [available (into #{} (map (comp keyword :name)) tools)
          sections (cond-> [(str/trim (planner-system-prompt))]
+                    (contains? available :context)
+                    (conj "Manage your working context when useful. Use context read then replace to keep exact evidence, reorder blocks or condense them into notes for this run. Preserve goals, constraints and result IDs. Editing an early block can invalidate the prompt cache from there onward.")
                     (contains? available :todo_write)
                     (conj "For multi-step work, maintain todo_write state before research.")
                     (every? available [:scratchpad_read :scratchpad_replace])

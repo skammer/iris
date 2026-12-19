@@ -230,6 +230,33 @@ Each agent, including a delegated worker, can call `context` with
 or access to workspace files, memory or databases. Owner-only `workspace`
 aliases remain available for older prompts.
 
+For selective editing, call `context` with `{"action":"read"}`. It returns
+a revision and up to 50 blocks with local refs, roles, tool names, pin flags
+and estimated token counts. A call batch and all its results share a ref.
+When `next_offset` is present, pass it as `offset` with the same `revision`
+to read the next page. A new read without a revision starts a fresh snapshot.
+
+Send the complete desired list for that snapshot in one call. For instance,
+if block 4 holds the current request, keep it and block 1, replacing blocks
+2 and 3 with a working note.
+
+```json
+{"action":"replace","revision":1,"blocks":[{"ref":1},{"note":"Build passed. Keep release on hold pending review."},{"ref":4}]}
+```
+
+Omitted blocks leave the working prompt for this run. Iris preserves the
+instruction prefix and newer tool exchanges automatically. Keep every pinned
+ref and only reorder within the gaps between pins. A note is assistant text.
+Use each ref at most once and keep any result IDs you still need. Changing
+an early block can invalidate the subsequent prompt cache.
+
+Iris checks for new user input or a changed prefix before applying the edit.
+On a stale snapshot, read again. A rejected request leaves the previous view
+intact. After a successful edit, further summaries stay local to the run.
+The next run loads the original history, including ordinary tool calls and
+receipts. Chat → Context shows removed refs, note positions and the estimated
+size change for those blocks. This excludes the cost of the editing calls.
+
 The default 80% warning is diagnostic. To request earlier compaction,
 call `context` with a checkpoint of your own.
 
