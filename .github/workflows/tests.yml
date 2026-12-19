@@ -8,6 +8,13 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check out the local Endive dependency
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: skammer/endive-clj
+          ref: 2f94e21e68a1dad05922900ba283838762fa062f
+          path: export/endive-clj
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -16,6 +23,8 @@ jobs:
         with:
           cli: '1.11.1.1347'
           clj-kondo: '2025.06.05'
+      - name: Resolve Clojure test dependencies
+        run: clojure -P -M:test
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

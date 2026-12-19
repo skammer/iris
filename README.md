@@ -188,6 +188,15 @@ Canonical runtime lives under `src`:
 Default classpath is `src` + `resources`. Use `agent.runtime.*`,
 `agent.runners.*`, and typed API handlers as source of truth.
 
+On a fresh clone, fetch the [Endive library](https://github.com/skammer/endive-clj)
+before running Iris or its tests. The following commands use the same revision as CI.
+
+```bash
+git clone https://github.com/skammer/endive-clj.git export/endive-clj
+git -C export/endive-clj checkout --detach 2f94e21e68a1dad05922900ba283838762fa062f
+clojure -P -M:test
+```
+
 Run CLI:
 
 ```bash
