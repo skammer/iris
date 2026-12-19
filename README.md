@@ -324,6 +324,9 @@ A2A compatibility notes:
 - Cancel is session-scoped because Iris chat cancellation is session-scoped; canceling one task cancels other non-terminal tasks in the same `contextId`.
 - `pageToken` is ignored; task listing returns the newest matching tasks from the local store.
 
+The filesystem and MAGI tests require `rg` and either `fd` or `fdfind`.
+On Ubuntu, install them with `sudo apt-get install ripgrep fd-find`.
+
 Run tests in isolated config/data directories:
 
 ```bash
