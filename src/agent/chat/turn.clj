@@ -40,6 +40,7 @@
    [agent.telegram.sessions :as telegram-sessions]
    [agent.tools.approvals :as tool-approvals]
    [agent.tools.bundles :as bundles]
+   [agent.tools.common.context :as context-tool]
    [agent.tools.core :as tools]
    [agent.tools.common.tool-results :as tool-results]
    [agent.tools.common.workspace :as workspace]
@@ -226,7 +227,7 @@
 
 (defn- context-pack-fn
   [system {:keys [model compaction-config provider-config record-invocation! record-outcome! tool-context max-steps]}]
-  (let [meter (:workspace-meter tool-context)
+  (let [meter (:context-meter tool-context)
         start (System/nanoTime)
         primary (or (-> provider-config :candidates first :client) provider-config)
         provider-key (or (-> provider-config :candidates first :provider)
@@ -638,7 +639,7 @@
                                   :agent-delegate)
                        (or (nil? (:subagent-permitted-tools env))
                            (contains? (:subagent-permitted-tools env) :subagent)))
-        system (cond-> system
+        system (cond-> (update system :tool-registry tools/register-tool (context-tool/create-tool))
                  board-tools (board/install board-tools (:telegram-handoff-route opts))
                  answer-channel (update :tool-registry tools/register-tool (user-answer/create-tool))
                  delegate? (update :tool-registry tools/register-tool
@@ -659,7 +660,8 @@
               board-tools (update-in [:chat-profile :core-tools] (fnil into bundles/coding-tools) (keys board-tools))
               (and board-tools allowed-tools) (update :allowed-tools into (keys board-tools))
               delegate? (assoc :allowed-tools (conj (set allowed-tools) :subagent))
-              delegate? (update-in [:chat-profile :core-tools] (fnil conj #{}) :subagent))
+              delegate? (update-in [:chat-profile :core-tools] (fnil conj #{}) :subagent)
+              allowed-tools (update :allowed-tools #(conj (set %) :context)))
         persisted (atom {})
         subscribers [{:operation :persistence
                       :required? true
@@ -683,7 +685,7 @@
                                :telegram-topic-scoped? (boolean (or (:thread-id telegram-chat)
                                                                     (:is_forum telegram-chat)))})
                             context
-                            {:workspace-meter (atom {})
+                            {:context-meter (atom {})
                              :checkpoint! (when (and (:goal-run? context) (:private-worker? context)
                                                      (= :cron (:permission-profile env)) (:cron-run-id context))
                                             (partial cron-store/checkpoint! (:store system) (:cron-run-id context)))

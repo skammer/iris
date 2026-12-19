@@ -218,12 +218,20 @@ files (regular files up to 128 KiB each).
 
 Starting with the second model call in a turn, Iris appends one temporary
 `[iris]` line to each request. The context estimate includes the line itself.
-Remaining space accounts for the output reserve. Cumulative usage, cache reads
-and cost depend on provider reporting. The line stays out of stored history.
-Use `workspace` action `meter` for the detailed breakdown when authorized.
+Remaining space accounts for the output reserve. For an unchanged model,
+system prompt, tool definitions and message prefix, Iris uses the last main
+request's reported prompt tokens plus estimated changes, including replacement
+of the meter. Otherwise it estimates the whole prompt. Cached tokens still
+occupy context. Cumulative usage and cost include summary calls, even discarded
+ones, when reported by the provider. The line stays out of stored history.
 
-The default 80% warning is diagnostic. Authorized agents may request earlier
-compaction with a checkpoint of their own, for example
+Each agent, including a delegated worker, can call `context` with
+`{"action":"meter"}` for its own breakdown. The tool has no session selector
+or access to workspace files, memory or databases. Owner-only `workspace`
+aliases remain available for older prompts.
+
+The default 80% warning is diagnostic. To request earlier compaction,
+call `context` with a checkpoint of your own.
 
 ```json
 {"action":"compact","summary":"Keep the release on hold. Tests passed. Check the latest report in message 87 before deciding."}
@@ -232,7 +240,9 @@ compaction with a checkpoint of their own, for example
 Iris considers the checkpoint on the next step without calling another model.
 Include constraints and unresolved work from earlier summaries. A request
 can be a no-op if there is no safe boundary or the result would grow the
-context. Omit `summary` to let Iris summarize automatically.
+context. Omit `summary` to let Iris summarize automatically. The next meter
+reports whether the request was applied or skipped and the estimated token
+savings.
 
 Automatic compaction at the window boundary aims to free a quarter of the
 window. The summary request includes original visible text and tool arguments.
@@ -243,8 +253,10 @@ and a quarter of the window. If necessary, an omission marker separates the
 opening and closing excerpts. A failed model call can fall back to a text extract.
 
 Iris keeps the current user request and latest tool group. Cuts covering
-completed steps inside the current turn are temporary. Earlier history can
-be summarized persistently on the same branch. Only if the prompt still
+completed steps inside the current turn and emergency text extracts are
+temporary. Iris commits a conversational summary only after successful
+generation on the same branch, before the assistant response is stored.
+Only if the prompt still
 overflows does Iris shorten older tool results and finally omit recalled notes.
 Saved tool references and original history remain available. A provider
 overflow can trigger a single tighter retry.

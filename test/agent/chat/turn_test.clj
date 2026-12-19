@@ -18,7 +18,7 @@
    [agent.telegram.sessions :as telegram-sessions]
    [agent.test.chat-harness :as harness]
    [agent.tools.common.memory :as memory-tools]
-   [agent.tools.common.workspace :as workspace]
+   [agent.tools.common.context :as context-tool]
    [agent.tools.core :as tools]
    [clojure.java.io :as io]
    [clojure.string :as str]
@@ -67,14 +67,12 @@
         provider (assoc (chat-test/->PlannerProvider (atom ["Evidence preserved."]) requests)
                         :config {:type :ollama :context-window window :max-output-tokens 8192})
         pack (#'turn/context-pack-fn {:config {:llm {:active-provider :ollama}}}
-              {:model "test" :provider-config provider :tool-context {:workspace-meter meter}
+              {:model "test" :provider-config provider :tool-context {:context-meter meter}
                :compaction-config {:max-context-tokens limit :reserve-output-tokens 256}})
-        registry (tools/register-tool (tools/create-registry) (workspace/workspace-tool {:owner 42}))]
+        registry (tools/register-tool (tools/create-registry) (context-tool/create-tool))]
     {:requests requests
      :pack #(pack {:model "test" :messages % :step 1})
-     :workspace #(tools/execute-tool registry :workspace %
-                                     {:permissions #{:memory-read} :telegram-chat-id 42
-                                      :workspace-meter meter})}))
+     :control #(tools/execute-tool registry :context % {:permissions #{} :context-meter meter})}))
 
 (defn- long-task [evidence]
   [{:role "user" :content "Original task"}
@@ -103,20 +101,24 @@
     (is (str/includes? (message-text (second (:messages packed))) "stored"))
     (is (= "Latest result" (message-text (last (:messages packed)))))))
 
-(deftest workspace-summary-is-consumed-once-without-an-extra-model-call
-  (let [{:keys [requests pack workspace]} (compaction-fixture 64000 64000)
+(deftest context-summary-is-consumed-once-without-an-extra-model-call
+  (let [{:keys [requests pack control]} (compaction-fixture 64000 64000)
         task (long-task (apply str (repeat 16000 "x")))
         checkpoint "Read evidence.md. Keep the existing deployment and verify the date."]
     (is (empty? (:decisions (pack task))))
     (doseq [bad ["  " (apply str (repeat 17000 "x"))]]
-      (is (thrown? clojure.lang.ExceptionInfo (workspace {:action "compact" :summary bad}))))
-    (is (= {:requested true} (workspace {:action "compact" :summary checkpoint})))
+      (is (thrown? clojure.lang.ExceptionInfo (control {:action "compact" :summary bad}))))
+    (is (= {:requested true} (control {:action "compact" :summary checkpoint})))
+    (is (not (contains? (control {:action "meter"}) :requested-summary)))
     (let [packed (pack task)]
       (is (= :agent (get-in packed [:decisions 0 :source])))
+      (is (str/includes? (message-text (:meter-message packed)) "compact applied"))
+      (is (pos? (get-in (control {:action "meter"}) [:compaction :saved-tokens])))
       (is (str/includes? (message-text (second (:messages packed))) checkpoint))
       (is (empty? (:decisions (pack task))))
       (is (empty? @requests)))
-    (workspace {:action "compact"})
+    (is (nil? (:compaction (control {:action "meter"}))))
+    (control {:action "compact"})
     (is (= :model (get-in (pack task) [:decisions 0 :source])))
     (is (= 1 (count @requests)))))
 
@@ -772,6 +774,30 @@
 (defn- offered-tool-names [request]
   (into #{} (map #(get-in % [:function :name])) (:tools request)))
 
+(deftest context-is-local-even-when-no-private-tools-are-available
+  (let [path (harness/temp-db-path)
+        requests (atom [])
+        provider (chat-test/->PlannerProvider
+                  (atom [(tool-call-response "context" {:action "compact" :summary "keep"})
+                         "Done."]) requests)
+        system (test-system path provider no-extractor)
+        sid (:id (sessions/create-session! system "isolated"))]
+    (try
+      (let [result (turn/run-turn! system {:session-id sid :messages [{:role "user" :content "hello"}]
+                                          :allowed-tools #{} :context {:permissions #{} :delegated? true}
+                                          :chat-profile {:tool-routing? true :tool-categories [:web]}})
+            planners (mapv :request (invoke-requests @requests))
+            second-call (:messages (second planners))]
+        (is (= "Done." (:content result)))
+        (is (= #{"context"} (offered-tool-names (first planners))))
+        (is (some #(str/includes? (message-text %) "requested") second-call))
+        (is (str/includes? (message-text (last second-call)) "compact skipped, ~0 tokens freed"))
+        (is (not-any? #(str/includes? (message-text %) "compact skipped")
+                      (sqlite/current-llm-context (:store system) sid))))
+      (finally
+        (sqlite/close-store! (:store system))
+        (io/delete-file path true)))))
+
 (deftest adopted-read-only-bundle-and-foreground-child-test
   (let [path (harness/temp-db-path)
         root (temp-dir)
@@ -795,7 +821,7 @@
                         (sqlite/list-sessions (:store system)))]
         (is (= "Parent result." (:content result)))
         (is (contains? (offered-tool-names (first planners)) "subagent"))
-        (is (= #{"find" "grep" "ls" "read"}
+        (is (= #{"find" "grep" "ls" "read" "context"}
                (disj (offered-tool-names (second planners)) "tool_result_read")))
         (is (= (:id session) (get-in child [:metadata :parent-session-id])))
         (is (= ["Inspect the source." "Child evidence."]

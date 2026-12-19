@@ -40,7 +40,7 @@
 (defn- tools-tokens [tools]
   (tokens/estimate (or tools [])))
 
-(defn- meter-note [{:keys [step step-limit usage elapsed-ms] :as data} total window reserve]
+(defn- meter-note [{:keys [step step-limit usage elapsed-ms compaction] :as data} total window reserve]
   (let [{:keys [prompt-tokens cached-tokens completion-tokens cost-usd]} usage]
     (llm-messages/message->internal
      {:role "user"
@@ -48,6 +48,8 @@
       :content (str "[iris] step " (inc step) (when step-limit (str "/" step-limit))
                     " | context ~" (- total reserve) "/" window " tokens"
                     " | remaining ~" (max 0 (- window total)) " after " reserve " output reserve"
+                    (when compaction
+                      (str " | compact " (name (:status compaction)) ", ~" (:saved-tokens compaction) " tokens freed"))
                     (when prompt-tokens (str " | total in " prompt-tokens))
                     (when cached-tokens (str " (cached " cached-tokens ")"))
                     (when completion-tokens (str " | out " completion-tokens))
@@ -78,23 +80,26 @@
                (= prefix (subvec messages 0 (count prefix))))
       (:correction previous-request))))
 
-(defn- measure-context [project fixed-tokens cfg ctx messages]
-  (let [projected (project messages)
-        costs (mapv message-tokens projected)
-        meter (when-let [data (:meter ctx)]
+(defn- with-meter [cfg ctx {:keys [base correction] :as state}]
+  (let [meter (when-let [data (:meter ctx)]
                 (if-let [usage (:current-usage ctx)]
                   (assoc data :usage (select-keys (usage) [:tokens :prompt-tokens :completion-tokens
                                                           :cached-tokens :cost-usd]))
                   data))
-        correction (prompt-correction ctx messages)
-        base (+ (reduce + fixed-tokens costs) (or correction 0))
         note #(meter-note meter % (:max-context-tokens cfg) (:reserve-output-tokens cfg))
         ;; Account for the wire-only note without re-projecting the conversation.
         suffix (when meter (note (+ base (message-tokens (note base)))))
         total (+ base (if suffix (message-tokens suffix) 0))]
-    {:messages messages :projected projected :costs costs :meter-message suffix
-     :total total :calibrated? (some? correction)
-     :raw-prompt-tokens (- total (or correction 0) (:reserve-output-tokens cfg))}))
+    (assoc state :meter-message suffix :total total :calibrated? (some? correction)
+           :raw-prompt-tokens (- total (or correction 0) (:reserve-output-tokens cfg)))))
+
+(defn- measure-context [project fixed-tokens cfg ctx messages]
+  (let [projected (project messages)
+        costs (mapv message-tokens projected)
+        correction (prompt-correction ctx messages)
+        raw (reduce + fixed-tokens costs)]
+    (with-meter cfg ctx {:messages messages :projected projected :costs costs
+                         :correction correction :raw-base raw :base (+ raw (or correction 0))})))
 
 (defn- apply-stage
   "Reuse the measurement until a stage changes the immutable message vector."
@@ -328,12 +333,25 @@
                    (conj {:level :destructive
                           :tokens tokens-before
                           :threshold destructive-at}))
+        ;; A cut changes the prefix. Size the replacement and compare savings
+        ;; on the same estimate, without carrying over the old calibration.
         summarized (if (> tokens-before destructive-at)
                      (apply-stage initial measure
                                   #(pack-by-prefix-summary (assoc ctx :messages % :tokens-before tokens-before
-                                                                  :total tokens-before :costs (:costs initial))
+                                                                  :total (- tokens-before (or (:correction initial) 0))
+                                                                  :costs (:costs initial))
                                                            cfg))
                      initial)
+        ;; Report the effect of the summary alone, before any emergency trimming.
+        decision (first (:decisions summarized))
+        feedback (when (and (:meter ctx) (or decision (= :requested (:compaction-reason ctx))))
+                   (if decision
+                     {:status :applied :source (:source decision)
+                      :saved-tokens (max 0 (- (:raw-base initial) (:raw-base summarized)))}
+                     {:status :skipped :saved-tokens 0}))
+        ctx (cond-> ctx feedback (assoc-in [:meter :compaction] feedback))
+        summarized (if feedback (with-meter cfg ctx summarized) summarized)
+        measure (partial measure-context project-for-budget fixed cfg ctx)
         ;; Never rewrite evidence on a warning or because a section grew.
         emergency? #(> (:total %) (if (:overflow-retry? ctx) destructive-at max-context))
         trimmed (if (emergency? summarized)

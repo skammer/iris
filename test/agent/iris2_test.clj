@@ -1,5 +1,6 @@
 (ns agent.iris2-test
-  (:require [agent.tools.common.workspace :as workspace]
+  (:require [agent.tools.common.context :as context-tool]
+            [agent.tools.common.workspace :as workspace]
             [agent.tools.core :as tools]
             [agent.cron.briefing :as briefing]
             [agent.runtime.loop :as runtime]
@@ -17,10 +18,26 @@
     (is (str/ends-with? (workspace/briefing cfg {:telegram-chat-id 42}) "evidence at the end"))
     (is (nil? (workspace/briefing cfg {:telegram-chat-id 8})))))
 
+(deftest context-control-is-bound-to-the-calling-turn
+  (let [registry (-> (tools/create-registry)
+                     (tools/register-tool (workspace/workspace-tool {:owner 42}))
+                     (tools/register-tool (context-tool/create-tool)))
+        child {:context-meter (atom {:step 2}) :permissions #{} :delegated? true}
+        parent {:context-meter (atom {:step 9}) :permissions #{}}
+        call #(tools/execute-tool registry :context %1 %2)]
+    (is (= {:requested true} (call {:action "compact" :summary "Child work"} child)))
+    (is (= {:step 9} (call {:action "meter"} parent)))
+    (is (= {:step 2 :compact true} (call {:action "meter"} child)))
+    (is (thrown? Exception (tools/execute-tool registry :workspace {:action "list"} child)))
+    (is (thrown? Exception (call {:action "meter"} {})))
+    (doseq [input [{:action "meter" :session-id "parent"} {:action "read" :path "NOW.md"}
+                   {:action "sql_query" :sql "select 1"} {:action "meter" :summary "private"}]]
+      (is (thrown? Exception (call input child))))))
+
 (deftest private-tools
   (let [cfg {:owner 42}
         context {:telegram-chat-id 42 :permissions #{:memory-read :memory-write}
-                 :workspace-meter (atom {:step 3})}
+                 :context-meter (atom {:step 3})}
         registry (tools/register-tool (tools/create-registry) (workspace/workspace-tool cfg))]
     (is (workspace/authorized? cfg context))
     (is (not (workspace/authorized? cfg (assoc context :telegram-thread-id 1))))
@@ -29,7 +46,7 @@
     (is (workspace/authorized? cfg {:cron-run-id "a" :permissions #{:workspace} :owner-session "s"}))
     (is (= {:step 3} (tools/execute-tool registry :workspace {:action "meter"} context)))
     (is (= {:requested true} (tools/execute-tool registry :workspace {:action "compact"} context)))
-    (is (:compact @(:workspace-meter context)))
+    (is (:compact @(:context-meter context)))
     (with-redefs [workspace/call! (fn [_ req] (:params req))]
       (is (= [1 "b" nil 0.1] (tools/execute-tool registry :workspace
                                                  {:action "sql_execute" :sql "insert" :params [1 "b" nil 0.1]}

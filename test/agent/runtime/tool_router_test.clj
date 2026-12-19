@@ -52,12 +52,12 @@
     (is (= #{:read :ls :write :bash :http :telegram_send_document :respond} (:allowed-tools routed)))))
 
 (deftest deferred-tools-activate-only-from-authorized-catalog
-  (let [catalog (conj tools {:name :tool_search} {:name :tool_result_read})
+  (let [catalog (conj tools {:name :tool_search} {:name :tool_result_read} {:name :context})
         opts {:tools catalog :profile {:tool-discovery? true :core-tools [:read]}}
         initial (tool-router/route-tools opts)
         resumed (tool-router/route-tools (assoc opts :active-tools [:http "foreign"]))]
-    (is (= #{:read :tool_search :tool_result_read} (:allowed-tools initial)))
-    (is (= #{:read :http :tool_search :tool_result_read} (:allowed-tools resumed)))
+    (is (= #{:read :tool_search :tool_result_read :context} (:allowed-tools initial)))
+    (is (= #{:read :http :tool_search :tool_result_read :context} (:allowed-tools resumed)))
     (is (contains? (set (map :name (:discoverable-tools initial))) :http))
     (is (not (contains? (set (map :name (:discoverable-tools resumed))) :http)))
     (is (not (contains? (:allowed-tools (tool-router/route-tools {:tools catalog})) :tool_search)))))

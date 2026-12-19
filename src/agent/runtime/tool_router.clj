@@ -25,7 +25,7 @@
 
 (def ^:private interactive-tools #{:ask_user :telegram_ask})
 
-(def ^:private discovery-companions (into #{:respond :return_result :tool_result_read :tool_search} interactive-tools))
+(def ^:private discovery-companions (into #{:respond :return_result :tool_result_read :tool_search :context} interactive-tools))
 
 (defn- tool-name [tool]
   (keyword (:name tool)))
@@ -101,7 +101,7 @@
 
                    (:tool-routing? profile)
                    (filterv (fn [tool]
-                              (or (contains? #{:respond :return_result} (tool-name tool))
+                              (or (contains? #{:respond :return_result :context} (tool-name tool))
                                   (contains? interactive-tools (tool-name tool))
                                   (seq (set/intersection categories (classify-tool tool)))))
                             tools*)
