@@ -17,9 +17,7 @@
   (str/trim (str/replace (str (or value "")) #"\s+" " ")))
 
 (defn- tokens [value]
-  (->> (str/split (str/lower-case (or value "")) #"\W+")
-       (remove str/blank?)
-       set))
+  (distinct (re-seq #"[\p{L}\p{N}_]+" (str/lower-case (or value "")))))
 
 (defn- first-match-index [query text]
   (let [query* (str/lower-case (str/trim (or query "")))

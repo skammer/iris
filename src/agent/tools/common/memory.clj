@@ -498,7 +498,9 @@
    {:description
     (tools/create-tool-description
      :message_search
-     "Search persisted user and assistant text. Telegram defaults to this conversation across rotations and delivered reports. Use a few keywords: all must match, words of 4+ characters match prefixes. Retry with fewer words or synonyms. Omit session-id. Use before-id or after-id to page through Telegram dialogue. Other chats default to the current session. Cron runs default to all sessions. Use session-kind=chat to exclude cron transcripts. since is inclusive; until is exclusive. Blank query lists messages in the time range. Results include message/session metadata and trimmed content. Excludes tool payloads."
+     (str "Search persisted user and assistant text. Expand a topic into likely original wording, synonyms, translations, abbreviations, spelling variants and word stems in one call. "
+          "Use | for alternatives, spaces for AND within each alternative. Terms of 4+ characters match prefixes. Example: дайджест|digest|подборк новост. "
+          "Telegram defaults to this conversation across rotations and delivered reports. Omit session-id. Use before-id or after-id to page through Telegram dialogue. Other chats default to the current session. Cron runs default to all sessions. Use session-kind=chat to exclude cron transcripts. since is inclusive; until is exclusive. Blank query lists messages in the time range. Results include message/session metadata and trimmed content. Excludes tool payloads.")
      :category :memory
      :input-schema [:map {:closed true}
                     [:query {:optional true} [:maybe :string]]
@@ -527,7 +529,7 @@
                      (when (or before-id after-id)
                        (throw (tools/validation-error "Message cursors require a Telegram conversation" {})))
                      (sqlite/search-messages store query
-                                             (assoc opts :include-tool-results? false
+                                             (assoc opts :include-tool-results? false :keyword-query? true
                                                     :session-id (message-scope! context session-id all-sessions)))))]
         (format/message-search-text query rows)))}))
 

@@ -143,8 +143,11 @@ Telegram message lookup requires `:memory-read`. It searches the current
 conversation across recorded rotations, respecting topic, project and branch
 boundaries. Delivered reports are included for the same route outside projects.
 Migration 32 indexes existing reports and keeps them synchronized with FTS5.
-In Telegram, `message_search` requires all keywords. Four or more characters
-match a word prefix. Use fewer keywords or synonyms for broader results.
+In `message_search`, use `|` between alternative queries and spaces between
+required terms. For example, `дайджест|digest|подборк новост` matches either
+spelling or both stems together. Four or more characters match a word prefix.
+The model can combine synonyms and translations in one call. The results share
+one limit, with each matching message listed once.
 Automatic retrieval from a full prompt can match any of its keywords. Add
 `:message-read-all` to the chat profile only for trusted cross-session access.
 Local document uploads require `:filesystem-read` and an allowed document root.

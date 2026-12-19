@@ -409,6 +409,26 @@
       (finally
         (io/delete-file path true)))))
 
+(deftest message-search-expands-alternatives-with-one-result-per-message
+  (let [path (temp-db-path)
+        store (sqlite/create-store {:path path})
+        sid (:id (sqlite/create-session! store "reports"))
+        registry* (registry (memory-service store))
+        search #(tools/execute-tool registry* :message_search {:query %}
+                                    {:permissions #{:memory-read} :session-id sid})]
+    (try
+      (doseq [text ["HN Daily Digest" "Дайджест и digest" "Подборка открыток"
+                    (str (apply str (repeat 1200 "x")) " Подборка главных новостей")]]
+        (sqlite/append-message! store sid "assistant" text))
+      (sqlite/append-message! store sid "tool" "digest tool payload")
+      (let [hits (search "дайджест|даиджест|digest|подборк новост")]
+        (is (= 3 (count (re-seq #"message #" hits))))
+        (is (str/includes? hits "Подборка главных новостей"))
+        (is (not (re-find #"открыток|tool payload" hits))))
+      (is (str/starts-with? (search "digest nonexistent|also absent") "No messages found"))
+      (is (= 1 (count (re-seq #"message #" (search "HN|\" OR *")))))
+      (finally (sqlite/close-store! store) (io/delete-file path true)))))
+
 (deftest message-search-time-range-and-message-get-test
   (let [path (temp-db-path)
         store (sqlite/create-store {:path path})

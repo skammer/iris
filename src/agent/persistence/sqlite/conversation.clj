@@ -81,7 +81,9 @@
   (if (= "cron" (some-> session-kind name))
     []
     (let [exclude (when previous-only? current)
-          fts (db/fts5-query query {:all? (not match-any?) :prefix-min 4})
+          fts (if match-any?
+                (db/fts5-query query {:prefix-min 4})
+                (db/message-fts-query query))
           filters (cond-> []
                     id (conj ["m.id = ?" id])
                     newer-than (conj ["m.id > ?" newer-than])

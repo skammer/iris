@@ -57,6 +57,15 @@
                  (for [token tokens]
                    (str "\"" token "\"" (when (and prefix-min (>= (count token) prefix-min)) "*"))))))))
 
+(defn message-fts-query
+  "Compile alternatives for message_search. Only | is syntax, never raw MATCH input."
+  [value]
+  (let [groups (->> (str/split (or value "") #"\|")
+                    (keep #(fts5-query % {:all? true :prefix-min 4}))
+                    distinct)]
+    (when (seq groups)
+      (str/join " OR " (map #(str "(" % ")") groups)))))
+
 (defn execute-ddl! [^Connection conn sql]
   (with-open [stmt (.createStatement conn)]
     (.execute stmt sql)))

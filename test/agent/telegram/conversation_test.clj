@@ -49,6 +49,13 @@
         (is (str/includes? (search {:query "Concert"}) "Concert"))
         (is (not (str/includes? (search {:query "Concert"}) "elsewhere")))
         (is (str/ends-with? (read-id {:id -1}) "Concert"))
+        (let [expanded (search {:query " | камерн театр || concert | concert | elsewhere | unrelated "})]
+          (is (str/includes? expanded "Камерный театр"))
+          (is (str/includes? expanded "Concert"))
+          (is (= 2 (count (re-seq #"message #" expanded))))
+          (is (not (re-find #"театр найден|Concert elsewhere|театр unrelated" expanded))))
+        (is (= 1 (count (re-seq #"message #" (search {:query "театр|concert" :limit 1})))))
+        (is (not (str/includes? (search {:query "театр|concert" :session-id first-id}) "Concert")))
         (db/with-connection store
           #(db/execute! % ["UPDATE conversation_reports SET content='Афиша театра' WHERE run_id='r1'"]))
         (is (= "No messages found for: concert" (search {:query "concert"})))
