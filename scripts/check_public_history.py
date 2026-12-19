@@ -28,6 +28,15 @@ EXCLUDED_PATHS = {
 
 
 def main() -> int:
+    private_commit = subprocess.check_output(
+        ["git", "rev-list", "--all", "--max-count=1", "--",
+         ".private/", ".claude/", ".codex/", "AGENTS.md", "TODO.md", ":(top,glob)*_TODO.md"],
+        text=True,
+    ).strip()
+    if private_commit:
+        print(f"local-only files in git history: {private_commit}")
+        return 1
+
     object_ids, object_paths = reachable_objects()
     markers = list(FORBIDDEN_MARKERS)
     local = Path(".private/forbidden-markers")

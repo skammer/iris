@@ -27,8 +27,7 @@ Use local IoskeleyMono for controls/metadata and system sans-serif for prose. Ke
 metadata in normal case, tool summaries compact, and full identifiers available
 via titles/details. At 760px and below, session browsing expands above the
 full-width transcript. Utility chat content appears immediately. Wide tables
-scroll inside their section; Memory stacks below 1180px. See
-[UI/UX audit](docs/ui-ux-audit.md) for runtime evidence and remaining work.
+scroll inside their section; Memory stacks below 1180px.
 
 ## Foundations
 
