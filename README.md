@@ -8,6 +8,8 @@ with both hosted frontier models and small local models.
 > Setup is a nightmare. "It works on _my_ machine" is the norm.
 > Just setting the expectations here.
 
+![Iris overview with demo sessions and tool approvals](./screenshots/1.png)
+
 ## Core features
 
 ### 0. Telegram integration
