@@ -45,8 +45,9 @@
   (doseq [name [:browser :bash :write :edit :wasm_execute :telegram_send_document :unknown
                 :http :vetka :system_reload]]
     (is (authority/protected? {} {:source :builtin :name name} {} :read {})))
-  (is (authority/protected? {} {:source :mcp :name :read} {} :read {}))
-  (doseq [name [:workspace :web_search :web_extract :subagent :message_get]]
+  (doseq [name [:read :context]]
+    (is (authority/protected? {} {:source :mcp :name name} {} :read {})))
+  (doseq [name [:context :workspace :web_search :web_extract :subagent :message_get]]
     (is (not (authority/protected? {} {:source :builtin :name name} {} :act {})))))
 
 (deftest scheduled-command-is-data

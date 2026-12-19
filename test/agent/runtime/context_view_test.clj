@@ -9,8 +9,11 @@
 
 (defn- fixture [ms]
   (let [state (atom {})
-        registry (tools/register-tool (tools/create-registry) (context/create-tool))
-        ctx {:permissions #{} :context-view state :context-meter (atom {})}
+        registry (-> (tools/create-registry)
+                     (tools/register-tool (context/create-tool))
+                     (assoc :authority {:owner 42}))
+        ctx {:permissions #{} :permission-profile :cron :cron-run-id "private-run"
+             :context-view state :context-meter (atom {})}
         normalized (messages/messages->internal ms)]
     (view/accept! state {:messages normalized} nil)
     {:state state :messages normalized :call #(tools/execute-tool registry :context % ctx)}))

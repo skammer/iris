@@ -808,8 +808,9 @@
                                               :blocks [{:note "Release held."} {:ref 3}]})
                          (tool-call-response "meter" "context" {:action "meter"})
                          "Done." "Fresh."]) requests)
-        system (test-system path provider
-                            #(-> % no-extractor (assoc-in [:chat :compaction :max-context-tokens] 64000)))
+        system (-> (test-system path provider
+                                #(-> % no-extractor (assoc-in [:chat :compaction :max-context-tokens] 64000)))
+                   (assoc-in [:tool-registry :authority] {:owner 42}))
         store (:store system)
         sid (:id (sessions/create-session! system "working view"))
         original (apply str (repeat 1000 "evidence "))
