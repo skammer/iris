@@ -6003,8 +6003,16 @@ iris-inspector.expanded ~ :is(.chat-transcript, iris-chat-composer, #session-tea
   max-width: 400px;
   line-height: 1.6;
 }
-.op-lock input {
+.op-lock input[type=password] {
   width: 70%;
+  margin-right: 8px;
+}
+.op-lock label {
+  display: block;
+  margin-top: 8px;
+}
+.op-lock input[type=checkbox] {
+  width: auto;
   margin-right: 8px;
 }
 .op .change-0 {

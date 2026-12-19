@@ -45,6 +45,31 @@
         (is (= "new" (:text saved)))
         (is (= "" (:draft prior)))))))
 
+(deftest remembered-settings-access
+  (let [dir (.getCanonicalFile (io/file "target" (str "settings-" (random-uuid))))
+        key (or (System/getenv "IRIS_ADMIN_KEY") "test-admin")
+        login #(invoke settings/handle {} % {:action "remember"})
+        use-token (fn [token action headers]
+                    (:status (settings/handle {} {:headers (merge {"x-iris-ui" "1" "x-iris-session" token} headers)
+                                                  :body-params {:action action}})))]
+    (.mkdirs dir)
+    (binding [config/*env* {"IRIS_CONFIG_DIR" (str dir)} config/*cwd* (constantly (str dir))]
+      (spit (io/file dir "admin.key") "test-admin")
+      (is (= 403 (:code (login "bad"))))
+      (let [a (:token (login key)) b (:token (login key))]
+        (is (and (seq a) (seq b) (not= a b) (not= a key)))
+        (is (= 403 (use-token "bad" "list" {})))
+        (is (= 403 (use-token a "list" {"sec-fetch-site" "cross-site"})))
+        (is (= 403 (use-token a "list" {"x-iris-ui" nil})))
+        (is (= 400 (use-token a "remember" {})))
+        (is (= 200 (use-token a "list" {})))
+        (is (= 200 (use-token a "lock" {})))
+        (is (= 403 (use-token a "list" {})))
+        (is (= 200 (use-token b "list" {})))
+        (when-not (System/getenv "IRIS_ADMIN_KEY")
+          (spit (io/file dir "admin.key") "rotated")
+          (is (= 403 (use-token b "list" {}))))))))
+
 (deftest board-ui
   (let [store (sqlite/create-store {:path (str "target/" (random-uuid) ".db")})
         root (:id (sqlite/create-session! store "Parent"))

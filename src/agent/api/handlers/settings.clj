@@ -44,6 +44,21 @@
         (when-not (.exists file) (write! file (str (random-uuid) (random-uuid))))
         (not-empty (str/trim (slurp file))))))
 
+(defn- session-file [key token]
+  ;; Only the digest is stored. Changing the admin key invalidates every token.
+  (guarded (io/file (config/global-config-dir) ".settings-sessions"
+                    (security/sha256-hex (str token ":" key)))))
+
+(defn- authenticate [{:keys [headers]}]
+  (when (and (= "1" (get headers "x-iris-ui"))
+             (not= "cross-site" (get headers "sec-fetch-site")))
+    (when-let [key (admin-key)]
+      (if (security/constant-time= key (headers "x-iris-admin"))
+        {:key key}
+        (when-let [token (not-empty (headers "x-iris-session"))]
+          (let [file (session-file key token)]
+            (when (.isFile file) {:session file})))))))
+
 (defn- catalog [system]
   (let [g (config/global-config-dir) l (config/local-config-dir)
         root (get-in system [:config :tools :workspace :root])
@@ -182,11 +197,15 @@
   (let [reply #(responses/json-response %1 %2 {"Cache-Control" "no-store"})]
     (try
       (locking mutex
-        (if (and (= "1" (get-in request [:headers "x-iris-ui"]))
-                 (not= "cross-site" (get-in request [:headers "sec-fetch-site"]))
-                 (security/constant-time= (admin-key) (get-in request [:headers "x-iris-admin"])))
+        (if-let [{:keys [key session]} (authenticate request)]
           (let [{:keys [action mode] :as body} (h/read-json-body request)]
             (reply 200 (case action
+                         "remember" (let [token (str (random-uuid) (random-uuid))]
+                                      (check key "Admin key required.")
+                                      (write! (session-file key token) "")
+                                      {:token token})
+                         "lock" (do (when session (Files/deleteIfExists (.toPath session)))
+                                    {:locked true})
                          "list" (overview system)
                          "form" (form system body)
                          "preview" {:html (markdown/markdown->html (:text body))}

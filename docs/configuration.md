@@ -336,7 +336,14 @@ Full cron usage: `~/.config/iris/docs/cron-jobs.md` after deployment, or
 Open `/settings` with the usual Iris login. The editor also requires
 `IRIS_ADMIN_KEY`. If unset, opening Settings creates a random owner-only
 `admin.key` in the global config directory. Unlock with its contents.
-Use Lock when finished. Switching tabs keeps the editor in memory.
+On a trusted browser, leave **Remember on this device until locked** checked.
+Iris stores a random Settings token in local storage for this origin, with no
+timeout. The token grants editor access, so uncheck this on shared devices.
+The admin key itself stays out of local storage. **Lock** clears the token in
+this browser and revokes it on the server. Clearing browser data alone only
+removes the local copy. To revoke all devices, remove the owner-only token
+markers under `.settings-sessions/` in the global config directory. Changing
+the admin key also makes tokens issued for the previous key invalid.
 
 The file list covers the loaded EDN chain, global and project Markdown,
 and configured workspace prompts and memory. The global config form shows

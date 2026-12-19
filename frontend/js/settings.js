@@ -1,5 +1,10 @@
 import {post,esc,button,tabs} from "./operator.js";
 
+const sessionKey="iris.settings.session";
+function remembered(){
+  try{return localStorage.getItem(sessionKey)}catch{return null}
+}
+
 function diff(a,b){
   const before=a.split("\n"),after=b.split("\n");
   let first=0;
@@ -22,15 +27,31 @@ class Settings extends HTMLElement {
         for(const label of this.querySelectorAll(".op-field"))label.hidden=!label.textContent.toLowerCase().includes(e.target.value.toLowerCase());
       }else if(e.target.matches("textarea")){this.text=e.target.value;this.stats()}
     };
+    window.addEventListener("storage",e=>{
+      if(this.auth?.["X-Iris-Session"]&&(e.key===sessionKey||e.key===null)&&!remembered())this.lock();
+    });
+    const token=remembered();
     this.lock();
+    if(token)this.run("restore",token);
+    else this.api("access").catch(()=>{});
   }
   lock(){
-    this.key=this.doc=this.index=this.text=null;
+    this.auth=this.doc=this.index=this.text=null;
     this.innerHTML=`<form class="op-lock"><h2>Settings</h2><p>Unlock files and runtime controls with IRIS_ADMIN_KEY or admin.key in the Iris config directory.</p>
-      <input type="password" name="key" aria-label="Admin key" required autocomplete="off"><button>Unlock</button><div role="status"></div></form>`;
-    this.api("access").catch(()=>{});
+      <input type="password" name="key" aria-label="Admin key" required autocomplete="off"><button>Unlock</button>
+      <label><input type="checkbox" name="remember" checked>Remember on this device until locked</label><div role="status"></div></form>`;
   }
-  api(action,body={}){return post("settings",{action,...body},this.key)}
+  forget(){
+    const token=this.auth?.["X-Iris-Session"];
+    this.lock();
+    if(token&&remembered()===token)localStorage.removeItem(sessionKey);
+  }
+  async api(action,body={}){
+    const auth=this.auth;
+    const result=await post("settings",{action,...body},auth);
+    if(auth!==this.auth)throw Error("Settings locked");
+    return result;
+  }
   get main(){return this.querySelector(".op-main")}
   get panel(){return this.querySelector(".op-editor")}
   status(v){this.querySelector("[role=status]").textContent=v}
@@ -53,6 +74,7 @@ class Settings extends HTMLElement {
   async run(op,v){
     if(this.busy)return;
     this.busy=true;
+    let storageFailed=false;
     try{
       this.status("");
       if(this.panel&&this.mode==="Form"&&!["discard","lock"].includes(op)){
@@ -61,8 +83,27 @@ class Settings extends HTMLElement {
       }
       if(["lock","read","effective","prompt","discard","version","default"].includes(op)&&this.doc&&this.text!==this.doc.text&&!confirm("Discard unsaved edits?"))return;
       switch(op){
-        case "lock":return this.lock();
-        case "unlock":this.key=v.trim();await this.list();v="Global/SOUL.md";break;
+        case "lock":{
+          const auth=this.auth;
+          this.forget();
+          if(auth?.["X-Iris-Session"])await post("settings",{action:"lock"},auth);
+          return;
+        }
+        case "restore":
+        case "unlock":{
+          this.auth=op==="restore"?{"X-Iris-Session":v}:{"X-Iris-Admin":v.trim()};
+          if(op==="unlock"&&this.querySelector("[name=remember]").checked){
+            const {token}=await this.api("remember");
+            this.auth={"X-Iris-Session":token};
+            try{localStorage.setItem(sessionKey,token)}
+            catch{
+              storageFailed=true;
+              await this.api("lock");
+              this.auth={"X-Iris-Admin":v.trim()};
+            }
+          }
+          await this.list();v="Global/SOUL.md";break;
+        }
         case "read":break;
         case "reload":{
           if(!confirm(`Apply all saved settings using ${v} reload? Active services may be interrupted.`))return;
@@ -96,7 +137,11 @@ class Settings extends HTMLElement {
       this.doc=doc;this.text=doc.text;
       for(const b of this.querySelectorAll(".op-files button"))b.classList.toggle("chosen",b.dataset.value===v);
       await this.show("Source");
-    }catch(e){this.status(e.message)}
+      if(storageFailed)this.status("Browser storage unavailable. Unlocked for this page only.");
+    }catch(e){
+      if(e.status===403)this.forget();
+      this.status(op==="lock"?"Locked locally. Could not confirm server revocation.":e.message);
+    }
     finally{this.busy=false}
   }
   get edn(){return this.doc.id.endsWith(".edn")}

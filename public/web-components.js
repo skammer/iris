@@ -4,10 +4,10 @@
 var esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 var button = (label, cmd, value = "", active = false) => `<button type="button" data-op="${cmd}" data-value="${esc(value)}" class="${active ? "chosen" : ""}">${esc(label)}</button>`;
 var tabs = (names, current2) => names.map((n) => button(n, "view", n, current2 === n)).join("");
-async function post(url, body, key) {
-  const res = await fetch("/ui/" + url, { method: "POST", headers: { "Content-Type": "application/json", "X-Iris-UI": "1", ...key ? { "X-Iris-Admin": key } : {} }, body: JSON.stringify(body) });
+async function post(url, body, auth = {}) {
+  const res = await fetch("/ui/" + url, { method: "POST", headers: { "Content-Type": "application/json", "X-Iris-UI": "1", ...auth }, body: JSON.stringify(body) });
   const data = await res.json();
-  if (!res.ok) throw Error(data.error || res.statusText);
+  if (!res.ok) throw Object.assign(Error(data.error || res.statusText), { status: res.status });
   return data;
 }
 var time = (t) => t ? esc(new Date(t).toLocaleString()) : "\u2014";
@@ -241,6 +241,14 @@ customElements.define("iris-inspector", class extends Board {
 });
 
 // frontend/js/settings.js
+var sessionKey = "iris.settings.session";
+function remembered() {
+  try {
+    return localStorage.getItem(sessionKey);
+  } catch {
+    return null;
+  }
+}
 function diff(a, b) {
   const before = a.split("\n"), after = b.split("\n");
   let first = 0;
@@ -272,17 +280,31 @@ var Settings = class extends HTMLElement {
         this.stats();
       }
     };
+    window.addEventListener("storage", (e) => {
+      if (this.auth?.["X-Iris-Session"] && (e.key === sessionKey || e.key === null) && !remembered()) this.lock();
+    });
+    const token = remembered();
     this.lock();
-  }
-  lock() {
-    this.key = this.doc = this.index = this.text = null;
-    this.innerHTML = `<form class="op-lock"><h2>Settings</h2><p>Unlock files and runtime controls with IRIS_ADMIN_KEY or admin.key in the Iris config directory.</p>
-      <input type="password" name="key" aria-label="Admin key" required autocomplete="off"><button>Unlock</button><div role="status"></div></form>`;
-    this.api("access").catch(() => {
+    if (token) this.run("restore", token);
+    else this.api("access").catch(() => {
     });
   }
-  api(action, body = {}) {
-    return post("settings", { action, ...body }, this.key);
+  lock() {
+    this.auth = this.doc = this.index = this.text = null;
+    this.innerHTML = `<form class="op-lock"><h2>Settings</h2><p>Unlock files and runtime controls with IRIS_ADMIN_KEY or admin.key in the Iris config directory.</p>
+      <input type="password" name="key" aria-label="Admin key" required autocomplete="off"><button>Unlock</button>
+      <label><input type="checkbox" name="remember" checked>Remember on this device until locked</label><div role="status"></div></form>`;
+  }
+  forget() {
+    const token = this.auth?.["X-Iris-Session"];
+    this.lock();
+    if (token && remembered() === token) localStorage.removeItem(sessionKey);
+  }
+  async api(action, body = {}) {
+    const auth = this.auth;
+    const result = await post("settings", { action, ...body }, auth);
+    if (auth !== this.auth) throw Error("Settings locked");
+    return result;
   }
   get main() {
     return this.querySelector(".op-main");
@@ -312,6 +334,7 @@ var Settings = class extends HTMLElement {
   async run(op, v) {
     if (this.busy) return;
     this.busy = true;
+    let storageFailed = false;
     try {
       this.status("");
       if (this.panel && this.mode === "Form" && !["discard", "lock"].includes(op)) {
@@ -320,13 +343,30 @@ var Settings = class extends HTMLElement {
       }
       if (["lock", "read", "effective", "prompt", "discard", "version", "default"].includes(op) && this.doc && this.text !== this.doc.text && !confirm("Discard unsaved edits?")) return;
       switch (op) {
-        case "lock":
-          return this.lock();
-        case "unlock":
-          this.key = v.trim();
+        case "lock": {
+          const auth = this.auth;
+          this.forget();
+          if (auth?.["X-Iris-Session"]) await post("settings", { action: "lock" }, auth);
+          return;
+        }
+        case "restore":
+        case "unlock": {
+          this.auth = op === "restore" ? { "X-Iris-Session": v } : { "X-Iris-Admin": v.trim() };
+          if (op === "unlock" && this.querySelector("[name=remember]").checked) {
+            const { token } = await this.api("remember");
+            this.auth = { "X-Iris-Session": token };
+            try {
+              localStorage.setItem(sessionKey, token);
+            } catch {
+              storageFailed = true;
+              await this.api("lock");
+              this.auth = { "X-Iris-Admin": v.trim() };
+            }
+          }
           await this.list();
           v = "Global/SOUL.md";
           break;
+        }
         case "read":
           break;
         case "reload": {
@@ -369,8 +409,10 @@ var Settings = class extends HTMLElement {
       this.text = doc.text;
       for (const b of this.querySelectorAll(".op-files button")) b.classList.toggle("chosen", b.dataset.value === v);
       await this.show("Source");
+      if (storageFailed) this.status("Browser storage unavailable. Unlocked for this page only.");
     } catch (e) {
-      this.status(e.message);
+      if (e.status === 403) this.forget();
+      this.status(op === "lock" ? "Locked locally. Could not confirm server revocation." : e.message);
     } finally {
       this.busy = false;
     }

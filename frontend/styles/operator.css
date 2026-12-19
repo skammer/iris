@@ -51,7 +51,9 @@ iris-inspector.expanded ~ :is(.chat-transcript,iris-chat-composer,#session-team,
 .op .op-field:not([hidden]) {display:grid; grid-template-columns:1fr 1fr; gap:6px; align-items:center}
 .op-field input {width:100%}
 .op-lock { margin:auto; max-width:400px; line-height:1.6 }
-.op-lock input {width:70%;margin-right:8px}
+.op-lock input[type=password] {width:70%;margin-right:8px}
+.op-lock label {display:block;margin-top:8px}
+.op-lock input[type=checkbox] {width:auto;margin-right:8px}
 .op .change-0 {background:#d54b4933}
 .op .change-1 {background:#3cbd8133}
 .op h3 { margin:12px 0 6px; font-size:13px; }

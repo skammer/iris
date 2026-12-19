@@ -2,10 +2,10 @@ export const esc = v => String(v ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":
 export const button = (label,cmd,value="",active=false) =>
   `<button type="button" data-op="${cmd}" data-value="${esc(value)}" class="${active?"chosen":""}">${esc(label)}</button>`;
 export const tabs = (names,current) => names.map(n=>button(n,"view",n,current===n)).join("");
-export async function post(url,body,key) {
-  const res=await fetch("/ui/"+url,{method:"POST",headers:{"Content-Type":"application/json","X-Iris-UI":"1",...(key?{"X-Iris-Admin":key}:{})},body:JSON.stringify(body)});
+export async function post(url,body,auth={}) {
+  const res=await fetch("/ui/"+url,{method:"POST",headers:{"Content-Type":"application/json","X-Iris-UI":"1",...auth},body:JSON.stringify(body)});
   const data=await res.json();
-  if(!res.ok) throw Error(data.error||res.statusText);
+  if(!res.ok) throw Object.assign(Error(data.error||res.statusText),{status:res.status});
   return data;
 }
 const time = t => t ? esc(new Date(t).toLocaleString()) : "—";
