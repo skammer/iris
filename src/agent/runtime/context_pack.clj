@@ -335,7 +335,8 @@
                           :threshold destructive-at}))
         ;; A cut changes the prefix. Size the replacement and compare savings
         ;; on the same estimate, without carrying over the old calibration.
-        summarized (if (> tokens-before destructive-at)
+        ;; A lower provider count can move us below the threshold after the model asked to compact.
+        summarized (if (or (= :requested (:compaction-reason ctx)) (> tokens-before destructive-at))
                      (apply-stage initial measure
                                   #(pack-by-prefix-summary (assoc ctx :messages % :tokens-before tokens-before
                                                                   :total (- tokens-before (or (:correction initial) 0))

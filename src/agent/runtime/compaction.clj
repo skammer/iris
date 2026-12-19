@@ -70,7 +70,11 @@
                 file-path (take-while #(not= first-kept (:id %)) raw)
                 result-references (plan/result-references (cond-> prefix prior (conj previous-message)))
                 summary (plan/summarize-prefix prefix (:summary prior) (assoc opts :config opts))]
-            (if-not summary
+            ;; An explicit offline compaction can intentionally use an extract.
+            ;; Never persist an emergency substitute for a failed model call.
+            (if (or (nil? summary)
+                    (and (:degraded? summary)
+                         (or (:summarizer-fn opts) (= :threshold (:reason opts)))))
               {:compacted? false :reason :summary-unavailable}
               (let [candidate (merge summary
                                      {:branch-state branch-state

@@ -142,7 +142,7 @@
 (deftest only-an-accepted-summary-advances-the-active-branch
   (with-store
     (fn [store]
-      (doseq [mode [:accepted :provider-error :local-overflow :cancel :extract]]
+      (doseq [mode [:accepted :provider-error :error-response :local-overflow :cancel :extract]]
         (let [sid (:id (sqlite/create-session! store (name mode)))
               _ (doseq [[role text] [["user" (apply str (repeat 12000 "x"))]
                                      ["assistant" "done"] ["user" "continue"]]]
@@ -174,7 +174,8 @@
                                   (when (= mode :provider-error) (throw (ex-info "provider rejected" {})))
                                   (when (= mode :cancel) (reset! token true))
                                   {:state {} :directives [{:type :complete :payload {:result "ok"}}]
-                                   :llm-response {:content "ok" :tool-calls []}})
+                                   :llm-response (cond-> {:content "ok" :tool-calls []}
+                                                   (= mode :error-response) (assoc :error "failed"))})
                     :execute-step-fn #(assoc % :receipts [{:directive :complete :status :completed :result "ok"}])}]
           (if (= mode :provider-error)
             (is (thrown-with-msg? Exception #"provider rejected" (runtime-loop/run! opts)))
@@ -184,6 +185,18 @@
                 (is (= "checkpoint" (plan/summary-text (first (history))))))
             (is (= original (history)) (name mode)))
           (when (= mode :local-overflow) (is (not-any? #{:plan} @events))))))))
+
+(deftest offline-compaction-does-not-commit-a-failed-summary
+  (with-store
+    (fn [store]
+      (let [sid (:id (sqlite/create-session! store "failed summary"))
+            _ (write-oversized-history! store sid)
+            path (sqlite/branch-path store sid)
+            opts {:max-context-tokens 150 :reserve-output-tokens 0 :keep-recent-tokens 25
+                  :summarizer-fn (fn [_] (throw (ex-info "provider rejected" {})))}]
+        (is (= {:compacted? false :reason :summary-unavailable}
+               (compaction/compact-session! store sid opts)))
+        (is (= path (sqlite/branch-path store sid)))))))
 
 (deftest summary-window-includes-both-messages-and-output
   (let [source [{:role "user" :content (str "begin " (apply str (repeat 40000 "🌿")) " finish")}]

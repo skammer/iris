@@ -83,9 +83,10 @@
 
 (defn- usage+ [a b]
   (merge-with (fn [x y]
-                (if (and (number? x) (number? y))
-                  (+ x y)
-                  y))
+                (cond
+                  (nil? y) x
+                  (and (number? x) (number? y)) (+ x y)
+                  :else y))
               (or a {})
               (or b {})))
 
@@ -293,6 +294,12 @@
              :revision revision :tokens (token-count/estimate content)}))
         messages))
 
+(defn- accepted-response? [response]
+  (and (seq response)
+       (not (:error response)) (not (:cancelled? response))
+       (not (contains? #{"cancelled" "aborted" "error" "content_filter" "refusal"}
+                       (some-> (:stop-reason response) name)))))
+
 (defn- plan-attempt!
   [{:keys [planner-messages fallback-messages context-pack-fn planner-fn
            system-prompt tools model provider-config request-id session-id step-no
@@ -423,22 +430,22 @@
                         (:max-output-tokens context-pack)
                         (assoc :max-tokens (:max-output-tokens context-pack)))
             step (try
-                   (let [result (planner-fn provider-config plan-opts)]
-                     (outcome! :completed (:llm-response result))
-                     result)
+                   (planner-fn provider-config plan-opts)
                    (catch Exception e
                      (outcome! :failed nil)
                      (if (= :context-overflow (:type (ex-data e)))
                        (throw (ex-info (.getMessage e) (assoc (ex-data e) :tokens (:tokens-after context-pack)) e))
-                       (throw e))))]
+                       (throw e))))
+            response (:llm-response step)
+            accepted? (accepted-response? response)]
+        (outcome! (if accepted? :completed :failed) response)
+        (vswap! run-usage usage+ (:usage response))
+        (vreset! previous-request
+                 (when accepted? (context-pack/usage-baseline context-pack response model system-prompt* wire-tools)))
+        (cancel/throw-if-cancelled! cancellation-token)
         ;; Publish only the candidate accepted by this attempt, before the
         ;; assistant message advances the persisted branch.
-        (let [response (:llm-response step)]
-          (vswap! run-usage usage+ (:usage response))
-          (vreset! previous-request
-                   (context-pack/usage-baseline context-pack response model system-prompt* wire-tools)))
-        (cancel/throw-if-cancelled! cancellation-token)
-        (when-let [compaction (:compaction context-pack)]
+        (when-let [compaction (and accepted? (:compaction context-pack))]
           (runtime-events/emit! event-sink :message-update base
                                 {:kind :context-compacted :step step-no :compaction compaction}))
         {:step step :planner-visible-messages planner-visible-messages :allowed-tools allowed-tools

@@ -798,6 +798,37 @@
         (sqlite/close-store! (:store system))
         (io/delete-file path true)))))
 
+(deftest delegated-agent-can-compact-even-after-a-smaller-provider-estimate
+  (let [path (harness/temp-db-path)
+        requests (atom [])
+        checkpoint "Keep the user's release criteria."
+        provider (chat-test/->PlannerProvider
+                  (atom [(assoc (tool-call-response "context" {:action "compact" :summary checkpoint})
+                                :usage {:prompt-tokens 1500 :completion-tokens 50 :tokens 1550})
+                         "Done."]) requests)
+        system (test-system path provider
+                            #(-> % no-extractor (assoc-in [:chat :compaction :max-context-tokens] 64000)))
+        store (:store system)
+        sid (:id (sessions/create-session! system "small estimate"))
+        original (apply str (repeat 18000 "x"))]
+    (try
+      (sqlite/append-message! store sid "user" original)
+      (sqlite/append-message! store sid "assistant" "noted")
+      (let [result (turn/run-turn! system {:session-id sid :messages [{:role "user" :content "continue"}]
+                                          :allowed-tools #{} :context {:permissions #{} :delegated? true}})
+            calls (mapv :request (invoke-requests @requests))
+            second-call (:messages (second calls))]
+        (is (= "Done." (:content result)))
+        (is (= 2 (count calls)))
+        (is (str/includes? (message-text (last second-call)) "compact applied"))
+        (is (not-any? #(= original (message-text %)) second-call))
+        (is (some #(str/includes? (message-text %) (str "conversation:\n" checkpoint))
+                  (sqlite/current-llm-context store sid)))
+        (is (some #(= original (:content %)) (sqlite/list-messages store sid))))
+      (finally
+        (sqlite/close-store! store)
+        (io/delete-file path true)))))
+
 (deftest adopted-read-only-bundle-and-foreground-child-test
   (let [path (harness/temp-db-path)
         root (temp-dir)
