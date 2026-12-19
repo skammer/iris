@@ -58,10 +58,18 @@
         (is (= text (messages/tool-output-content saved)))
         (is (= 66 (count (:locations (json/parse-string (messages/tool-output-content saved) true)))))
         (is (= (:output-ref saved) (:output-ref (first (schema/normalize-content (:content message))))))
-        (doseq [compact? [true false]]
-          (let [output (#'pack/compact-tool-result-message message 100 compact?)]
-            (is (str/includes? (get-in output [:content 0 :content]) (:output-ref saved)))
-            (is (str/includes? (get-in output [:content 0 :content]) "tool_result_read"))))))))
+        (let [pair (messages/tool-protocol-messages "request" ""
+                     [{:id "call" :name "inventory_list" :arguments {}}] [saved])
+              packed (pack/pack-context
+                      {:messages (into (vec pair) [{:role "assistant"
+                                                    :content [{:type :tool-call :id "next" :name "read" :arguments {}}]}
+                                                   {:role "tool" :content [{:type :tool-result :tool-call-id "next"
+                                                                            :content "done"}]}])
+                       :config {:max-context-tokens 2000 :reserve-output-tokens 100}
+                       :summarizer-fn (constantly "saved inventory")})
+              summary (get-in packed [:messages 0 :content 0 :text])]
+          (is (str/includes? summary (:output-ref saved)))
+          (is (str/includes? summary "tool_result_read")))))))
 
 (deftest oversized-results-round-trip-through-pages-with-session-isolation
   (with-dir

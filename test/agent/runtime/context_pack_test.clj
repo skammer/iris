@@ -31,7 +31,7 @@
     (is (= "latest request" (text (last messages))))
     (is (not-any? #(str/includes? (text %) (big "a" 50)) messages))))
 
-(deftest truncates-old-tool-result-before-dropping-test
+(deftest summarizes-whole-old-groups-before-emergency-trimming
   (let [pack (context-pack/pack-context
               {:messages [{:role "assistant"
                            :content [{:type :tool-call
@@ -54,14 +54,15 @@
                                       :content "listed"}]}
                           {:role "user" :content "latest"}]
                :tools []
+               :summarizer-fn (constantly "older results")
                :config {:max-context-tokens 250
                         :reserve-output-tokens 0
                         :destructive-threshold 1.0
                         :tool-result-truncate-chars 80}})]
-    (is (some #(= :truncate-tool-result (:action %)) (:decisions pack)))
-    (is (some #(str/includes? (text %) "[context-pack truncated") (:messages pack)))))
+    (is (= [:summarize-prefix] (mapv :action (:decisions pack))))
+    (is (str/includes? (text (first (:messages pack))) "older results"))))
 
-(deftest compacts-old-tool-results-when-tool-budget-is-exceeded-test
+(deftest warning-and-legacy-section-limits-leave-tool-results-intact
   (let [pack (context-pack/pack-context
               {:messages [{:role "assistant"
                            :content [{:type :tool-call :id "old" :name "http" :arguments {}}]}
@@ -77,12 +78,13 @@
                                       :tool-call-id "new"
                                       :content "fresh evidence"}]}]
                :tools []
-               :config {:max-context-tokens 10000
+               :config {:max-context-tokens 10000 :warning-threshold 0.01
                         :reserve-output-tokens 0
                         :tool-result-truncate-chars 2000
                         :budgets {:pending-tool-result 100}}})]
-    (is (some #(= :compact-tool-result-budget (:action %)) (:decisions pack)))
-    (is (str/includes? (text (second (:messages pack))) "compacted tool result omitted"))
+    (is (seq (:warnings pack)))
+    (is (empty? (:decisions pack)))
+    (is (= (big "x" 1200) (text (second (:messages pack)))))
     (is (= "fresh evidence" (text (last (:messages pack)))))))
 
 (deftest preserves-all-tool-results-in-active-user-turn-test
@@ -160,6 +162,21 @@
     (is (= "call_keep" (get-in tool-msg [:content 0 :tool-call-id])))
     (is (= "latest" (text (last (:messages pack)))))))
 
+(deftest requested-compaction-can-shorten-a-single-active-turn
+  (let [pair (fn [id body]
+               [{:role "assistant" :content [{:type :tool-call :id id :name "read" :arguments {}}]}
+                {:role "tool" :content [{:type :tool-result :tool-call-id id :content body}]}])
+        messages (into [{:role "user" :content "task"}]
+                       (concat (pair "old" (big "x" 8000)) (pair "fresh" "recent")))
+        packed (context-pack/pack-context
+                {:messages messages :config {:max-context-tokens 64000 :destructive-threshold 1500}
+                 :compaction-reason :requested :summarizer-fn (constantly "summary of evidence")})]
+    (is (:ephemeral-compaction? packed))
+    (is (= [:summarize-prefix] (mapv :action (:decisions packed))))
+    (is (= ["user" "user" "assistant" "tool"] (mapv :role (:messages packed))))
+    (is (= "task" (text (first (:messages packed)))))
+    (is (= "recent" (text (last (:messages packed)))))))
+
 (deftest drops-stale-synthetic-nudges-before-real-context-test
   (let [pack (context-pack/pack-context
               {:messages [{:role "user" :content "first"}
@@ -209,7 +226,7 @@
                                               (estimate value))]
                  (context-pack/pack-context
                   {:messages messages
-                   :config {:max-context-tokens (if tool-results? 1000000 500)
+                   :config {:max-context-tokens 500
                             :reserve-output-tokens 0
                             :max-summary-input-tokens 128
                             :budgets {:pending-tool-result 100}}}))]
@@ -223,7 +240,7 @@
         (is (< (:calls large) (* 4 (:calls small)))
             "Tripling history must not cause quadratic token serialization")
         (is (= "keep latest" (text (last (get-in large [:pack :messages])))))
-        (is (some #(= (if tools? :compact-tool-result-budget :summarize-prefix)
+        (is (some #(= :summarize-prefix
                       (:action %))
                   (get-in large [:pack :decisions])))))))
 
@@ -293,7 +310,7 @@
            (reduce + (map #(get-in packed [:budgets % :used])
                           [:system :recent-conversation :tool-schema :output-reserve]))))))
 
-(deftest dropped-memory-uses-projected-cost-and-remeasures-remainder
+(deftest memory-uses-projected-cost-without-obsolete-limit
   (let [calls (atom 0)
         packed (context-pack/pack-context
                 {:messages [{:role "user" :content "short"
@@ -304,11 +321,53 @@
                    (swap! calls inc)
                    (mapv #(if (:metadata %) (assoc-in % [:content 0 :text] (big "a" 2000)) %) ms))
                  :config {:budgets {:memory 100}}})]
-    (is (= 2 @calls))
-    (is (= ["keep"] (mapv text (:messages packed))))
-    (is (= 0 (get-in packed [:budgets :memory :used])))
-    (is (= (- (:tokens-before packed) (:tokens-after packed))
-           (get-in packed [:decisions 0 :tokens])))))
+    (is (= 1 @calls))
+    (is (= ["short" "keep"] (mapv text (:messages packed))))
+    (is (> (get-in packed [:budgets :memory :used]) 100))
+    (is (empty? (:decisions packed)))))
+
+(deftest meter-is-counted-but-kept-out-of-history
+  (let [ctx {:messages [{:role "user" :content "hello"}]
+             :hard-context-tokens 32000
+             :config {:max-context-tokens 64000 :reserve-output-tokens 1024}}
+        pack (context-pack/pack-context
+              (assoc ctx :meter {:step 2 :step-limit 24 :elapsed-ms 5500
+                                 :usage {:prompt-tokens 44000 :cached-tokens 30000 :completion-tokens 200}}))
+        line (text (:meter-message pack))]
+    (is (= ["hello"] (mapv text (:messages pack))))
+    (is (> (:tokens-after pack) (:tokens-after (context-pack/pack-context ctx))))
+    (is (= (- 32000 (:tokens-after pack)) (:remaining-tokens pack)))
+    (doseq [part ["step 3/24" "/32000" (str "remaining ~" (:remaining-tokens pack))
+                  "total in 44000 (cached 30000)" "out 200" "elapsed 5s"]]
+      (is (str/includes? line part)))))
+
+(deftest large-model-starts-with-full-briefing-and-stable-prefix
+  (let [ctx {:messages [{:role "user" :content (big "я" 26000)
+                         :metadata {:context/advisory? true :prompt-section {:source :memory}}}
+                        {:role "user" :content "start"}]
+             :system-prompt (big "s" 16000) :tools [{:description (big "t" 44000)}]
+             :hard-context-tokens 262144 :config {:budgets {:memory 4600}}}
+        pack (context-pack/pack-context ctx)
+        next-pack (context-pack/pack-context
+                   (assoc ctx :meter {:step 1 :elapsed-ms 1000 :usage {:prompt-tokens 28000}}))]
+    (is (= 262144 (:window pack)))
+    (is (< 28000 (:tokens-after pack) 32000))
+    (is (empty? (:decisions pack)))
+    (is (nil? (:meter-message pack)))
+    (is (= (:messages pack) (pop (context-pack/request-messages next-pack))))
+    (is (not (str/includes? (text (:meter-message next-pack)) "cached")))))
+
+(deftest memory-only-yields-when-the-window-cannot-fit-the-request
+  (let [ctx {:messages [{:role "user" :content (big "x" 30000)
+                         :metadata {:context/advisory? true :prompt-section {:source :memory}}}
+                        {:role "user" :content "latest"}]
+             :config {:max-context-tokens 9000 :reserve-output-tokens 1000}}
+        normal (context-pack/pack-context ctx)
+        small (context-pack/pack-context (assoc ctx :hard-context-tokens 6000))]
+    (is (seq (:warnings normal)))
+    (is (empty? (:decisions normal)))
+    (is (= [:drop-recalled-memory] (mapv :action (:decisions small))))
+    (is (= ["latest"] (mapv text (:messages small))))))
 
 (deftest packed-section-costs
   (let [packed (context-pack/pack-context

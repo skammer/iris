@@ -122,7 +122,7 @@
                         (assoc opts :submission-scope :telegram))
         (let [sent (str/join "\n" (map message-text (first-invoke-messages @requests)))]
           (is (str/includes? sent (str "session-id " previous)))
-          (is (not (str/includes? sent "Make the button wider.")))))
+          (is (str/includes? sent "Make the button wider."))))
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))
@@ -299,6 +299,10 @@
             tool-msg (some #(when (= "tool" (:role %)) %) messages)
             tool-end (some #(when (= "tool-execution-end" (:event-type %)) %)
                            (session-events system (:id session)))]
+        (let [wire (get-in (second (invoke-requests @requests)) [:request :messages])]
+          (is (str/includes? (message-text (last wire)) "[iris] step 2/"))
+          (is (= "tool" (:role (last (butlast wire)))))
+          (is (not-any? #(str/includes? (:content %) "[iris] step") messages)))
         (is (= "listed" (:content result)))
         (is (= :completed (:stop-reason result)))
         (is (= ["user" "assistant" "tool" "assistant"] (mapv :role messages)))

@@ -4,7 +4,18 @@
             [agent.cron.briefing :as briefing]
             [agent.runtime.loop :as runtime]
             [agent.persistence.sqlite.conversation :as conversation]
+            [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is]]))
+
+(deftest workspace-briefing-includes-note-tails
+  (let [root (io/file "target" (str "briefing-" (random-uuid)))
+        cfg {:root (str root) :owner 42}
+        file (io/file root "memory" "NOW.md")]
+    (io/make-parents file)
+    (spit file (str (apply str (repeat 12000 "я")) " evidence at the end"))
+    (is (str/ends-with? (workspace/briefing cfg {:telegram-chat-id 42}) "evidence at the end"))
+    (is (nil? (workspace/briefing cfg {:telegram-chat-id 8})))))
 
 (deftest private-tools
   (let [cfg {:owner 42}

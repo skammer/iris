@@ -65,4 +65,4 @@
                          :let [f (io/file (:root cfg) "memory" name)]
                          :when (and (.isFile f) (not (java.nio.file.Files/isSymbolicLink (.toPath f)))
                                     (<= (.length f) 131072))]
-                     (let [body (slurp f)] (str name "\n" (subs body 0 (min 1600 (count body))))))))))
+                     (str name "\n" (slurp f)))))))

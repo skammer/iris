@@ -103,8 +103,7 @@
 	                                 :sequence-window-size 24
 	                                 :max-sequence-length 8}}
         ;; Keep context/output budgets aligned with active model limits.
-        :compaction {:max-context-tokens 8192
-                     :reserve-output-tokens 1024
+        :compaction {:reserve-output-tokens 1024
                      :keep-recent-tokens 2048
                      :max-summary-input-tokens 8192}}
  :loop {:max-iterations 10

@@ -12,6 +12,7 @@
    [agent.planner :as planner]
    [agent.runtime.calls :as calls]
    [agent.runtime.cancel :as cancel]
+   [agent.runtime.context-pack :as context-pack]
    [agent.runtime.turn-policy :as turn-policy]
    [agent.runtime.doom-loop :as doom-loop]
    [agent.runtime.events :as runtime-events]
@@ -286,7 +287,8 @@
 (defn- composition [messages]
   (mapv (fn [{:keys [role content metadata]}]
           (let [{:keys [source revision]} (:prompt-section metadata)]
-            {:role role :source (if (map? source) (:name source) source)
+            {:role role :source (if (:runtime/meter metadata) :meter
+                                    (if (map? source) (:name source) source))
              :scope (when (map? source) (:scope source))
              :revision revision :tokens (token-count/estimate content)}))
         messages))
@@ -331,6 +333,8 @@
                                    :step step-no
                                    :tokens-before (:tokens-before context-pack)
                                    :tokens-after (:tokens-after context-pack)
+                                   :window (:window context-pack)
+                                   :remaining-tokens (:remaining-tokens context-pack)
                                    :budgets (:budgets context-pack)
                                    :decisions (:decisions context-pack)}))
         _ (doseq [warning (:warnings context-pack)]
@@ -355,6 +359,8 @@
                                 {:type :context-overflow
                                  :local-limit? true
                                  :tokens (:tokens-after context-pack)})))
+            ;; The meter belongs to this provider request only. Never append to history.
+            request-messages (context-pack/request-messages (assoc context-pack :messages planner-visible-messages))
             sections (prompt-sections planner-visible-messages)
             revision (prompt-revision system-prompt* sections wire-tools)
             _ (when (and system-prompt-fn (not= @last-prompt-revision revision))
@@ -363,10 +369,10 @@
                                       {:kind :prompt-plan :step step-no :revision revision
                                        :sections sections :tools (mapv :name routed-tools)}))
             invocation {:phase :model :step step-no :prompt-revision revision
-                        :composition (composition (cond->> planner-visible-messages
+                        :composition (composition (cond->> request-messages
                                                     (seq system-prompt*) (cons {:role "system" :content system-prompt*
                                                                                 :metadata {:prompt-section {:source :system}}})))
-                        :packing (select-keys context-pack [:tokens-before :tokens-after :max-output-tokens])
+                        :packing (select-keys context-pack [:tokens-before :tokens-after :max-output-tokens :window :remaining-tokens])
                         :decisions (mapv :action (:decisions context-pack))
                         :tools routed-tools :discoverable-tools (:discoverable-tools routed)}
             attempt (volatile! (when record-invocation! (record-invocation! invocation)))
@@ -382,7 +388,7 @@
                                                      (select-keys (:usage response) [:prompt-tokens :completion-tokens
                                                                                     :cached-tokens :tokens]))}))))
             _ (cancel/throw-if-cancelled! cancellation-token)
-            plan-opts (cond-> {:messages planner-visible-messages
+            plan-opts (cond-> {:messages request-messages
                                :state state
                                :tools routed-tools
                                :telemetry telemetry

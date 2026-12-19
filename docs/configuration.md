@@ -139,8 +139,13 @@ cron and delegated calls stay restricted. The shell can use all service
 account privileges, including network access, so this setting removes technical
 enforcement of outbound approval for effects performed through shell commands.
 
-Telegram message lookup requires `:memory-read` and is limited to the current
-session and its immediate predecessor after automatic rotation. Add
+Telegram message lookup requires `:memory-read`. It searches the current
+conversation across recorded rotations, respecting topic, project and branch
+boundaries. Delivered reports are included for the same route outside projects.
+Migration 32 indexes existing reports and keeps them synchronized with FTS5.
+In Telegram, `message_search` requires all keywords. Four or more characters
+match a word prefix. Use fewer keywords or synonyms for broader results.
+Automatic retrieval from a full prompt can match any of its keywords. Add
 `:message-read-all` to the chat profile only for trusted cross-session access.
 Local document uploads require `:filesystem-read` and an allowed document root.
 
@@ -199,6 +204,28 @@ in seconds. `:tools :shell` configures the command policy and working directory.
 The old `fs_*` and `shell` names were removed. Update API calls and custom
 cron allowlists to use the new names. Cron jobs that use command arguments
 should submit the command as a Bash string.
+
+### Chat context
+
+Iris uses the model window by default, falling back to 8192 tokens for an
+unknown window. An explicit `:chat :compaction :max-context-tokens` can set
+a lower target. Existing `:budgets` section limits have no effect. Private
+workspace briefings include the full eligible MEMORY.md, USER.md and NOW.md
+files (regular files up to 128 KiB each).
+
+Starting with the second model call in a turn, Iris appends one temporary
+`[iris]` line to each request. The context estimate includes the line itself.
+Remaining space accounts for the output reserve. Cumulative usage, cache reads
+and cost depend on provider reporting. The line stays out of stored history.
+Use `workspace` action `meter` for the detailed breakdown when authorized.
+
+The default 80% warning is diagnostic. At the window boundary, or on a
+`workspace compact` request, Iris summarizes an older prefix while preserving
+the current request and the most recent tool group. When possible, automatic
+compaction aims to leave a quarter of the window free. If the prompt still
+overflows, Iris shortens older tool results and finally omits recalled notes
+from the working context. Saved tool references and original history remain
+available. A provider overflow can trigger a single tighter retry.
 
 ### Workspace tool bundles
 

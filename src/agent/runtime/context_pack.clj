@@ -17,14 +17,7 @@
    :max-summary-input-tokens 8192
    :summarizer-input-cap 8192
    :summary-max-tokens 512
-   :tool-result-truncate-chars 2000
-   :budgets {:system 1200
-             :memory 1200
-             :recent-conversation 4096
-             :tool-schema 1600
-             :pending-tool-result 800
-             :referenced-file 2400
-             :output-reserve 1024}})
+   :tool-result-truncate-chars 2000})
 
 (defn- role [message]
   (cond
@@ -50,11 +43,32 @@
 (defn- tools-tokens [tools]
   (tokens/estimate (or tools [])))
 
-(defn- measure-context [project fixed-tokens messages]
+(defn- meter-note [{:keys [step step-limit usage elapsed-ms] :as data} total window reserve]
+  (let [{:keys [prompt-tokens cached-tokens completion-tokens cost-usd]} usage]
+    (llm-messages/message->internal
+     {:role "user"
+      :metadata {:context/advisory? true :runtime/meter data}
+      :content (str "[iris] step " (inc step) (when step-limit (str "/" step-limit))
+                    " | context ~" (- total reserve) "/" window " tokens"
+                    " | remaining ~" (max 0 (- window total)) " after " reserve " output reserve"
+                    (when prompt-tokens (str " | total in " prompt-tokens))
+                    (when cached-tokens (str " (cached " cached-tokens ")"))
+                    (when completion-tokens (str " | out " completion-tokens))
+                    (when cost-usd (str " | $" cost-usd))
+                    " | elapsed " (quot elapsed-ms 1000) "s")})))
+
+(defn request-messages [{:keys [messages meter-message]}]
+  (cond-> messages meter-message (conj meter-message)))
+
+(defn- measure-context [project fixed-tokens cfg meter messages]
   (let [projected (project messages)
-        costs (mapv message-tokens projected)]
-    {:messages messages :projected projected :costs costs
-     :total (reduce + fixed-tokens costs)}))
+        costs (mapv message-tokens projected)
+        base (reduce + fixed-tokens costs)
+        note #(meter-note meter % (:max-context-tokens cfg) (:reserve-output-tokens cfg))
+        ;; Account for the wire-only note without re-projecting the conversation.
+        suffix (when meter (note (+ base (message-tokens (note base)))))]
+    {:messages messages :projected projected :costs costs :meter-message suffix
+     :total (+ base (if suffix (message-tokens suffix) 0))}))
 
 (defn- apply-stage
   "Reuse the measurement until a stage changes the immutable message vector."
@@ -103,11 +117,6 @@
         (recur (inc idx) (conj acc idx))
         acc))))
 
-(defn- active-turn-indices [messages]
-  (if-let [start (latest-user-index messages)]
-    (set (range start (count messages)))
-    #{}))
-
 (defn- protected-indices [messages]
   (let [leading (set (range (leading-context-count messages)))
         latest-user (latest-user-index messages)
@@ -134,11 +143,8 @@
                            message))
                        messages))))
 
-(defn- tool-result-token-count [messages]
-  (messages-tokens (filter tool-result-message? messages)))
-
-(defn- budget-report [cfg {:keys [projected costs]} system-cost tool-cost]
-  (let [budgets (:budgets cfg)
+(defn- budget-report [cfg {:keys [projected costs meter-message]} system-cost tool-cost]
+  (let [meter-cost (if meter-message (message-tokens meter-message) 0)
         active-start (or (latest-user-index projected) (count projected))
         file-block? #(contains? #{:file :image :audio :video} (:type %))
         file-tokens (transduce (comp (mapcat :content) (filter file-block?) (map block-tokens))
@@ -153,136 +159,67 @@
                               (update :pending + n))))
                         {:system system-cost :recent-conversation 0 :memory 0 :pending 0}
                         projected)]
-    {:system {:used (:system used)
-              :limit (:system budgets)}
-     :memory {:used (:memory used)
-              :limit (:memory budgets)}
-     :recent-conversation {:used (:recent-conversation used)
-                           :limit (:recent-conversation budgets)}
-     :tool-schema {:used tool-cost
-                   :limit (:tool-schema budgets)}
-     :pending-tool-result {:used (:pending used)
-                           :limit (:pending-tool-result budgets)}
-     :referenced-file {:used file-tokens
-                       :limit (:referenced-file budgets)}
-     :output-reserve {:used (:reserve-output-tokens cfg)
-                      :limit (:output-reserve budgets)}}))
+    {:system {:used (:system used)}
+     :memory {:used (:memory used)}
+     :recent-conversation {:used (+ meter-cost (:recent-conversation used))}
+     :tool-schema {:used tool-cost}
+     :pending-tool-result {:used (:pending used)}
+     :referenced-file {:used file-tokens}
+     :output-reserve {:used (:reserve-output-tokens cfg)}}))
 
 (defn- truncate [text max-chars]
   (util/truncate text max-chars
                  #(str "\n\n[context-pack truncated " % " chars]")))
 
-(defn- compact-tool-result-message [message max-chars compact?]
-  (let [blocks (runtime-schema/normalize-content (:content message))
-        blocks* (mapv (fn [block]
-                        (if (= :tool-result (:type block))
-                          (assoc block :content
-                                 (if-let [reference (:output-ref block)]
-                                   (runtime-messages/output-reference-text reference)
-                                   (if compact?
-                                     (str "[compacted tool result omitted; tool-call-id="
-                                          (:tool-call-id block)
-                                          "]")
-                                     (truncate (:content block) max-chars))))
-                          block))
-                      blocks)]
-    (assoc message :content blocks*)))
-
-(defn- compacted-tool-result? [message]
-  (str/includes? (llm-messages/content-text message)
-                 "[compacted tool result omitted;"))
-
-(defn- truncate-tool-results [messages eligible? action cfg]
-  (reduce-kv (fn [acc idx message]
-               (if (and (tool-result-message? message)
-                        (eligible? idx)
-                        (some #(> (count (str (:content %))) (:tool-result-truncate-chars cfg))
-                              (compaction-plan/tool-results message)))
-                 (-> acc
-                     (update :messages assoc idx
-                             (compact-tool-result-message message
-                                                          (:tool-result-truncate-chars cfg)
-                                                          false))
-                     (update :decisions conj {:action action
-                                              :index idx}))
-                 acc))
-             {:messages (vec messages) :decisions []}
-             (vec messages)))
-
-(defn- truncate-old-tool-results [messages protected cfg]
-  (truncate-tool-results messages #(not (contains? protected %))
-                         :truncate-tool-result cfg))
-
-(defn- truncate-active-tool-results [messages active-turn protected cfg]
-  (truncate-tool-results messages #(and (contains? active-turn %)
-                                        (not (contains? protected %)))
-                         :truncate-active-tool-result cfg))
-
-(defn- compact-excess-tool-results [messages protected cfg]
-  (let [limit (get-in cfg [:budgets :pending-tool-result])
-        initial-tokens (when limit (tool-result-token-count messages))]
-    (if (or (nil? limit)
-            (<= initial-tokens limit))
-      {:messages (vec messages) :decisions []}
-      (loop [messages* (vec messages)
-             candidates (filterv (fn [idx]
-                                   (and (tool-result-message? (nth messages idx))
-                                        (not (contains? protected idx))
-                                        (not (compacted-tool-result? (nth messages idx)))))
-                                 (range (count messages)))
-             remaining-tokens initial-tokens
-             decisions []]
-        (if (or (empty? candidates)
-                (<= remaining-tokens limit))
-          {:messages messages* :decisions decisions}
-          (let [idx (first candidates)
-                before (nth messages* idx)
-                after (compact-tool-result-message before 0 true)]
-            (recur (assoc messages* idx after)
-                   (subvec candidates 1)
-                   (+ (- remaining-tokens (message-tokens before))
-                      (message-tokens after))
-                   (conj decisions {:action :compact-tool-result-budget
-                                    :index idx}))))))))
-
-(defn- compact-old-tool-results [messages protected]
-  (reduce-kv (fn [acc idx message]
-               (if (and (tool-result-message? message)
-                        (not (contains? protected idx)))
-                 (-> acc
-                     (update :messages assoc idx
-                             (compact-tool-result-message message 0 true))
-                     (update :decisions conj {:action :compact-tool-result
-                                              :index idx}))
-                 acc))
-             {:messages (vec messages) :decisions []}
-             (vec messages)))
+(defn- emergency-trim [messages cfg]
+  ;; A single active turn can fill the window without a legal summary boundary.
+  ;; Keep the last tool group intact and preserve every saved-result handle.
+  (let [protected (protected-indices messages)
+        limit (:tool-result-truncate-chars cfg)
+        trim (fn [block]
+               (if (and (= :tool-result (:type block)) (> (count (str (:content block))) limit))
+                 (assoc block :content (if-let [ref (:output-ref block)]
+                                         (runtime-messages/output-reference-text ref)
+                                         (truncate (:content block) limit)))
+                 block))]
+    (reduce-kv (fn [acc i message]
+                 (if (and (tool-result-message? message) (not (protected i)))
+                   (let [shorter (update message :content #(mapv trim %))]
+                     (if (= message shorter) acc
+                         (-> acc (assoc-in [:messages i] shorter)
+                             (update :decisions conj {:action :truncate-active-tool-result :index i}))))
+                   acc))
+               {:messages messages :decisions []} messages)))
 
 (defn- prefix-summary-cut
-  [{:keys [messages system-prompt tools]} cfg start]
+  [{:keys [messages costs total]} cfg context-count start]
   (let [protected (protected-indices messages)
         limit (threshold-tokens (:max-context-tokens cfg) (:destructive-threshold cfg))
         upper (reduce min (dec (count messages)) (filter #(>= % start) protected))
-        prefix-tokens (vec (reductions + 0 (map message-tokens messages)))
-        fixed-tokens (+ (tokens/estimate system-prompt)
-                        (tools-tokens tools)
-                        (long (or (:reserve-output-tokens cfg) 0))
-                        (nth prefix-tokens (leading-context-count messages)))]
+        prefix-tokens (vec (reductions + 0 costs))
+        ;; Leave room for the summary and subsequent work, avoiding repeated
+        ;; compactions at the very next tool call.
+        target (min limit (quot (* 3 (:max-context-tokens cfg)) 4))
+        fixed (+ (- total (peek prefix-tokens)) (nth prefix-tokens context-count))]
     (compaction-plan/choose-cut messages (inc start) upper
-                                #(<= (+ fixed-tokens
+                                #(<= (+ fixed
                                         (- (peek prefix-tokens) (nth prefix-tokens %))
-                                        (min 150 (quot (- (nth prefix-tokens %)
-                                                          (nth prefix-tokens start)) 2)))
-                                     limit))))
+                                        (:summary-max-tokens cfg))
+                                     target))))
 
 (defn- pack-by-prefix-summary
   [{:keys [messages branch-state] :as ctx} cfg decisions]
-  (let [context-count (leading-context-count messages)
+  (let [leading (leading-context-count messages)
+        ;; A worker can ask to compact within its first turn. Keep the task
+        ;; verbatim and summarize only complete tool groups in this request.
+        active? (and (= :requested (:compaction-reason ctx))
+                     (= leading (latest-user-index messages)))
+        context-count (if active? (inc leading) leading)
         maybe-prior (get messages context-count)
         prior-data (compaction-plan/summary-context maybe-prior)
         prior (when (= "compaction" (:kind prior-data)) maybe-prior)
         start (if prior (inc context-count) context-count)
-        cut (prefix-summary-cut ctx cfg start)
+        cut (prefix-summary-cut ctx cfg context-count start)
         dropped (when cut (subvec messages start cut))
         prior-summary (some-> prior compaction-plan/summary-text)
         minimum-summary-tokens (+ 24 (message-tokens
@@ -294,7 +231,7 @@
                                                    (assoc ctx :config cfg)))]
     (if summary
       (let [first-kept-id (:id (nth messages cut))
-            durable? (and branch-state first-kept-id (every? :id dropped))
+            durable? (and (not active?) branch-state first-kept-id (every? :id dropped))
             payload (merge summary
                            {:branch-state branch-state
                             :reason (or (:compaction-reason ctx) :threshold)
@@ -321,60 +258,25 @@
           {:messages messages :decisions decisions}))
       {:messages messages :decisions decisions})))
 
-(defn- shrink-tools [state measure cfg warning? destructive-at]
-  (let [custom-budget? (not= (get-in cfg [:budgets :pending-tool-result])
-                             (get-in default-config [:budgets :pending-tool-result]))
-        destructive? (>= (:total state) destructive-at)]
-    (if (or warning? custom-budget? destructive?)
-      (let [protected (protected-indices (:messages state))
-            active (active-turn-indices (:messages state))
-            keep-tools (into protected active)
-            budgeted (cond-> state
-                       warning? (apply-stage measure truncate-old-tool-results keep-tools cfg)
-                       (or warning? custom-budget?) (apply-stage measure compact-excess-tool-results keep-tools cfg))
-            over? #(and destructive? (> (:total %) destructive-at))
-            truncated (if (over? budgeted)
-                        (apply-stage budgeted measure truncate-active-tool-results active protected cfg)
-                        budgeted)]
-        (if (over? truncated)
-          (apply-stage truncated measure compact-old-tool-results keep-tools)
-          truncated))
-      state)))
-
 (defn pack-context
   "Return a ContextPack map. Input keys: :messages, :system-prompt, :tools,
    :config, :summarizer-fn."
   [{:keys [messages system-prompt tools config hard-context-tokens project-for-budget]
     :or {project-for-budget identity}
     :as ctx}]
-  (let [cfg (merge default-config config)
+  (let [cfg (merge default-config (when hard-context-tokens {:max-context-tokens hard-context-tokens}) config)
         hard-limit (or hard-context-tokens (:max-context-tokens cfg))
         cfg (update cfg :max-context-tokens min hard-limit)
-        cfg (assoc cfg :budgets (merge (:budgets default-config)
-                                       (:budgets config)))
         system-cost (tokens/estimate system-prompt)
         tool-cost (tools-tokens tools)
         fixed (+ system-cost tool-cost (long (or (:reserve-output-tokens cfg) 0)))
-        measure (partial measure-context project-for-budget fixed)
+        measure (partial measure-context project-for-budget fixed cfg (:meter ctx))
         normalized (drop-stale-nudges (normalize-messages messages))
         initial (assoc (measure normalized) :decisions [])
         tokens-before (:total initial)
         max-context (:max-context-tokens cfg)
         warning-at (threshold-tokens max-context (:warning-threshold cfg))
-        destructive-at (threshold-tokens max-context (:destructive-threshold cfg))
-        recalled-memory? #(= :memory (get-in % [:metadata :prompt-section :source]))
-        memory-tokens (reduce-kv (fn [total i message]
-                                   (if (recalled-memory? message)
-                                     (+ total (nth (:costs initial) i))
-                                     total))
-                                 0 (:projected initial))
-        omit-memory? (and (pos? memory-tokens)
-                          (or (>= tokens-before warning-at)
-                              (> memory-tokens (get-in cfg [:budgets :memory]))))
-        after-memory (if omit-memory?
-                       (assoc (measure (filterv (complement recalled-memory?) normalized))
-                              :decisions [{:action :drop-recalled-memory :tokens memory-tokens}])
-                       initial)
+        destructive-at (min max-context (threshold-tokens max-context (:destructive-threshold cfg)))
         warnings (cond-> []
                    (>= tokens-before warning-at)
                    (conj {:level :warning
@@ -384,16 +286,28 @@
                    (conj {:level :destructive
                           :tokens tokens-before
                           :threshold destructive-at}))
-        after-tools (shrink-tools after-memory measure cfg (>= (:total after-memory) warning-at)
-                                  destructive-at)
-        packed (if (and (>= (:total after-memory) destructive-at)
-                        (> (:total after-tools) destructive-at))
-                 (apply-stage after-tools measure
-                              #(pack-by-prefix-summary (assoc ctx :messages % :tokens-before tokens-before)
-                                                       cfg []))
-                 after-tools)
+        summarized (if (> tokens-before destructive-at)
+                     (apply-stage initial measure
+                                  #(pack-by-prefix-summary (assoc ctx :messages % :tokens-before tokens-before
+                                                                  :total tokens-before :costs (:costs initial))
+                                                           cfg []))
+                     initial)
+        ;; Never rewrite evidence on a warning or because a section grew.
+        emergency? #(> (:total %) (if (:overflow-retry? ctx) destructive-at max-context))
+        trimmed (if (emergency? summarized)
+                  (apply-stage summarized measure emergency-trim cfg)
+                  summarized)
+        packed (if (and (emergency? trimmed)
+                        (some memory-message? (:messages trimmed)))
+                 (apply-stage trimmed measure
+                              (fn [ms] {:messages (filterv (complement memory-message?) ms)
+                                        :decisions [{:action :drop-recalled-memory}]}))
+                 trimmed)
         tokens-after (:total packed)]
     {:messages (:messages packed)
+     :meter-message (:meter-message packed)
+     :window max-context
+     :remaining-tokens (max 0 (- max-context tokens-after))
      :section-tokens (reduce-kv
                       (fn [acc i message]
                         (if-let [source (get-in message [:metadata :prompt-section :source])]

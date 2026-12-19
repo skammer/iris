@@ -154,11 +154,15 @@
                                 (if (= "current" (:model body))
                                   {:status 503}
                                   {:status 200 :body {:choices [{:message {:content "ok"}}]}})))]
-      (let [result (llm/invoke chain {:messages [{:role "user" :content prompt}] :max-tokens 100})]
+      (let [result (llm/invoke chain {:messages [{:role "user" :content prompt}
+                                                 {:role "user" :content "[iris] context ~200/4000"
+                                                  :metadata {:runtime/meter {:step 1 :elapsed-ms 1000}}}]
+                                      :max-tokens 100})]
         (is (= "ok" (:content result)))
         (is (= :context-overflow (get-in result [:llm-attempts 1 :error-type])))
         (is (= ["current" "fitting"] (mapv :model @requests)))
         (is (= 16 (:max_tokens (last @requests))))
+        (is (re-find #"/512 tokens" (get-in (last @requests) [:messages 1 :content])))
         (is (= prompt (get-in (last @requests) [:messages 0 :content])))))))
 
 (deftest only-explicit-context-overflow-errors-are-classified

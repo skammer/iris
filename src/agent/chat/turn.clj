@@ -244,24 +244,25 @@
             effective (if (or compact? overflow-retry?)
                         (update config :destructive-threshold #(if compact? (max 2 (long (* 0.75 (:estimated-tokens @meter 0)))) (min (or % 1.0) 0.65)))
                         config)
+            progress {:step step :step-limit max-steps
+                      :usage (select-keys (:prior-usage ctx)
+                                          [:tokens :prompt-tokens :completion-tokens :cached-tokens :cost-usd])
+                      :elapsed-ms (quot (- (System/nanoTime) start) 1000000)}
             packed (context-pack/pack-context
                     (assoc ctx :config effective :hard-context-tokens hard-limit
+                           :meter (when (pos? (or step 0)) progress)
                            :project-for-budget (if (seq capabilities)
                                                  #(attachments/budget-messages % capabilities)
                                                  identity)
                            :branch-state (when (and session-id (:store system))
                                            (entries/branch-state (:store system) session-id))
-                           :compaction-reason (when overflow-retry? :provider-overflow)
+                           :compaction-reason (cond overflow-retry? :provider-overflow compact? :requested)
                            :summarizer-fn (partial summarize-context! provider-config model config session-id
                                                   record-invocation! (or step 0))))]
         (when meter
-          (reset! meter {:step step :step-limit max-steps
-                         :usage (select-keys (:prior-usage ctx)
-                                             [:tokens :prompt-tokens :completion-tokens :cached-tokens :cost-usd])
-                         :estimated-tokens (:tokens-after packed)
-                         :section-tokens (:section-tokens packed)
-                         :window (or (:max-context-tokens effective) hard-limit)
-                         :budgets (:budgets packed) :elapsed-ms (quot (- (System/nanoTime) start) 1000000)}))
+          (reset! meter (merge progress
+                               (select-keys packed [:section-tokens :window :remaining-tokens :budgets])
+                               {:estimated-tokens (:tokens-after packed)})))
         (if hard-limit
           ;; The packed total includes the reserve. Only the prompt consumes the model window here.
           (let [remaining (- hard-limit (- (:tokens-after packed) reserve))]

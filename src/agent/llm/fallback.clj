@@ -22,10 +22,14 @@
                                           [(or requested-output output-limit 1024)
                                            output-limit
                                            (when context-window (max 1 (quot context-window 2)))])))
-          request* (cond-> request output-cap (assoc :max-tokens output-cap))]
+          meter (get-in (last (:messages request)) [:metadata :runtime/meter])
+          request* (cond-> request
+                     meter (update :messages #(pop (vec %)))
+                     output-cap (assoc :max-tokens output-cap))]
       (if context-window
         (let [packed (context-pack/pack-context
                       {:messages (:messages request*)
+                       :meter meter
                        :project-for-budget #(attachments/budget-messages % capabilities)
                        :tools tools
                        :hard-context-tokens context-window
@@ -37,7 +41,7 @@
             (throw (llm/llm-error :context-overflow "Request exceeds the fallback model context window"
                                   {:source :fallback-budget :model model
                                    :context-window context-window :tokens (:tokens-after packed)})))
-          (assoc request* :messages (:messages packed)))
+          (assoc request* :messages (context-pack/request-messages packed)))
         request*))))
 
 (defn- invoke-chain [candidates request]
