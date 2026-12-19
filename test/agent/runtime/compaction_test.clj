@@ -1,11 +1,13 @@
 (ns agent.runtime.compaction-test
   (:require
+   [agent.chat.subscribers :as subscribers]
    [agent.llm.messages :as messages]
    [agent.persistence.sqlite :as sqlite]
    [agent.persistence.sqlite.sessions.entries :as entries]
    [agent.runtime.compaction :as compaction]
    [agent.runtime.compaction-plan :as plan]
    [agent.runtime.context-pack :as context-pack]
+   [agent.runtime.loop :as runtime-loop]
    [agent.runtime.tokens :as tokens]
    [clojure.java.io :as io]
    [clojure.string :as str]
@@ -136,6 +138,52 @@
                          :content [{:type :tool-result :tool-call-id "call-1"
                                     :output-ref "ref-1" :content "tool evidence"}]})
   (sqlite/append-entry! store sid :message {:role "user" :content "first retained request"}))
+
+(deftest only-an-accepted-summary-advances-the-active-branch
+  (with-store
+    (fn [store]
+      (doseq [mode [:accepted :provider-error :local-overflow :cancel :extract]]
+        (let [sid (:id (sqlite/create-session! store (name mode)))
+              _ (doseq [[role text] [["user" (apply str (repeat 12000 "x"))]
+                                     ["assistant" "done"] ["user" "continue"]]]
+                  (sqlite/append-entry! store sid :message {:role role :content text}))
+              history #(sqlite/current-llm-context store sid {:include-entry-id? true})
+              original (history)
+              events (atom [])
+              token (atom false)
+              persist (subscribers/persistence-subscriber {:store store} sid "continue" "request" (atom {}))
+              opts {:messages original :session-id sid :request-id "request" :cancellation-token token
+                    :event-sink (fn [event]
+                                  (let [kind (get-in event [:payload :kind])]
+                                    (when (= kind :context-compacted)
+                                      (swap! events conj :commit)
+                                      (persist event))
+                                    (when (= :message-end (:event-type event))
+                                      (swap! events conj :end))))
+                    :context-pack-fn
+                    (fn [ctx]
+                      (let [packed (context-pack/pack-context
+                                    (assoc ctx :branch-state (entries/branch-state store sid)
+                                           :config {:max-context-tokens 1800 :reserve-output-tokens 0}
+                                           :summarizer-fn (fn [_] (when-not (= mode :extract) "checkpoint"))))]
+                        (is (= :summarize-prefix (get-in packed [:decisions 0 :action])))
+                        (assoc packed :reject-oversize? (= mode :local-overflow))))
+                    :planner-fn (fn [_ _]
+                                  (is (= original (history)))
+                                  (swap! events conj :plan)
+                                  (when (= mode :provider-error) (throw (ex-info "provider rejected" {})))
+                                  (when (= mode :cancel) (reset! token true))
+                                  {:state {} :directives [{:type :complete :payload {:result "ok"}}]
+                                   :llm-response {:content "ok" :tool-calls []}})
+                    :execute-step-fn #(assoc % :receipts [{:directive :complete :status :completed :result "ok"}])}]
+          (if (= mode :provider-error)
+            (is (thrown-with-msg? Exception #"provider rejected" (runtime-loop/run! opts)))
+            (runtime-loop/run! opts))
+          (if (= mode :accepted)
+            (do (is (= [:plan :commit :end] @events))
+                (is (= "checkpoint" (plan/summary-text (first (history))))))
+            (is (= original (history)) (name mode)))
+          (when (= mode :local-overflow) (is (not-any? #{:plan} @events))))))))
 
 (deftest summary-window-includes-both-messages-and-output
   (let [source [{:role "user" :content (str "begin " (apply str (repeat 40000 "🌿")) " finish")}]

@@ -342,11 +342,6 @@
                                                                    :step step-no
                                                                    :warning warning}))
         _ (cancel/throw-if-cancelled! cancellation-token)
-        _ (when-let [compaction (:compaction context-pack)]
-            (runtime-events/emit! event-sink :message-update base {:kind :context-compacted
-                                                                   :step step-no
-                                                                   :compaction compaction}))
-        _ (cancel/throw-if-cancelled! cancellation-token)
         new-steering (when (and take-steering! (not steering-repacked?)) (seq (take-steering!)))]
     (if new-steering
       (recur (assoc ctx :planner-messages (into planner-visible-messages new-steering)
@@ -432,6 +427,12 @@
                      (if (= :context-overflow (:type (ex-data e)))
                        (throw (ex-info (.getMessage e) (assoc (ex-data e) :tokens (:tokens-after context-pack)) e))
                        (throw e))))]
+        ;; Publish only the candidate accepted by this attempt, before the
+        ;; assistant message advances the persisted branch.
+        (cancel/throw-if-cancelled! cancellation-token)
+        (when-let [compaction (:compaction context-pack)]
+          (runtime-events/emit! event-sink :message-update base
+                                {:kind :context-compacted :step step-no :compaction compaction}))
         {:step step :planner-visible-messages planner-visible-messages :allowed-tools allowed-tools
          :discoverable-tools (:discoverable-tools routed)}))))
 

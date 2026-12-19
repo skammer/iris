@@ -238,7 +238,8 @@
                                                    (assoc ctx :config cfg)))]
     (if summary
       (let [first-kept-id (:id (nth messages cut))
-            durable? (and (not active?) branch-state first-kept-id (every? :id dropped))
+            durable? (and (not active?) (not (:degraded? summary))
+                          branch-state first-kept-id (every? :id dropped))
             payload (merge summary
                            {:branch-state branch-state
                             :reason (or (:compaction-reason ctx) :threshold)
