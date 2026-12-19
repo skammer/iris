@@ -138,7 +138,7 @@
       (is (nil? (:pending @state)))
       (when (= :ok mode)
         (is (not-any? #(= :context-compacted (get-in % [:payload :kind])) @events))
-        (is (= [1] (get-in @contracts [0 :edit :removed]))))
+        (is (= [1] (mapv :ref (get-in @contracts [0 :edit :removed])))))
       (if (= mode :steering)
         (do (is (= [["prior evidence" "task" "new input"]] @calls))
             (is (= :stale (get-in @contracts [0 :edit :status]))))

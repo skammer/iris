@@ -36,7 +36,19 @@
       (map? tool) (assoc :operation (label (:operation tool))
                          :permissions (labels (:required-permissions tool))))))
 
-(defn- facts [{:keys [permission-profile permissions allowed-actions tools discoverable-tools provider provider-type
+(defn- edit-facts [edit]
+  ;; A null slot is a working note. Never record its text in a contract.
+  (cond-> (into {} (filter (comp integer? val))
+                (select-keys edit [:revision :tokens-before :tokens-after :saved-tokens]))
+    (= :stale (:status edit)) (assoc :status "stale")
+    (:order edit)
+    (assoc :order (mapv #(when (pos-int? %) %) (:order edit))
+           :removed (mapv (fn [{:keys [ref role tools tokens]}]
+                            {:ref (when (pos-int? ref) ref) :role (label role)
+                             :tools (labels tools) :tokens (when (nat-int? tokens) tokens)})
+                          (:removed edit)))))
+
+(defn- facts [{:keys [permission-profile permissions allowed-actions tools discoverable-tools provider provider-type edit
                       model workspace-root prompt-revision tool-bundle profile-revision composition packing decisions]}]
   (cond-> {:permission-profile (label permission-profile)
    :profile-revision (label profile-revision)
@@ -52,6 +64,7 @@
    :model (label model)
    :workspace-id (workspace-identity workspace-root)
    :prompt-revision prompt-revision}
+    edit (assoc :edit (edit-facts edit))
     composition
     (assoc :composition (mapv (fn [{:keys [role source scope revision tokens]}]
                                 {:role (label role) :source (label source) :scope (label scope)

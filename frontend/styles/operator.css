@@ -36,8 +36,10 @@ iris-inspector.expanded ~ :is(.chat-transcript,iris-chat-composer,#session-team,
 .op :is(.op-feed,.op-editor,.op-files,.op-main) { flex:1; overflow:auto; min-width:0; min-height:0; scrollbar-gutter:stable; }
 .op :is(summary,article,.op-field) { padding:10px 4px; border-bottom:1px solid var(--border); }
 .op summary { cursor:pointer; }
+.op summary .op-tag { display:inline-block; max-width:100%; }
 .op details[open] { background:var(--surface-raised); padding:0 10px 10px; }
 .op details .op-line { margin-top:8px }
+.op-edit { display:grid; gap:5px; padding:8px 12px; margin-top:10px; background:var(--surface); border-left:3px solid var(--text-secondary); line-height:1.45; }
 .op pre { white-space:pre-wrap; overflow-wrap:anywhere; color:inherit; font:inherit; line-height:1.55; }
 .op-tag { background:var(--surface-raised); padding:3px 6px; border:1px solid var(--border); border-radius:4px; }
 .op-cut { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; margin:6px 0 0 20px; }

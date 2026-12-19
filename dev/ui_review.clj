@@ -1,4 +1,7 @@
 (require '[agent.api.test-support :as fixture] '[agent.persistence.sqlite :as sqlite]
+         '[agent.persistence.sqlite.invocations :as invocations]
+         '[agent.persistence.sqlite.requests :as requests]
+         '[agent.security :as security]
          '[nrepl.server :as nrepl] '[clojure.java.io :as io])
 (.mkdirs (io/file "target/ui-review"))
 (def review (fixture/started-test-system (str (or (System/getenv "IRIS_UI_REVIEW_DIR") "target/ui-review") "/review.db") (Integer/parseInt (or (System/getenv "IRIS_UI_PORT") "17331")) identity))
@@ -6,6 +9,23 @@
 (when (empty? (sqlite/list-sessions review-store))
   (let [session (sqlite/create-session! review-store "Проверка UI — chat, tools & typography")
         sid (:id session)]
+    (let [owner (requests/new-owner)
+          rid "ui-context-revision"
+          _ (requests/admit! review-store owner sid rid "Review")
+          attempt (requests/activate! review-store owner sid rid)]
+      (doseq [[step status] [[1 :failed] [2 :completed]]]
+        (let [invocation (invocations/record!
+                          review-store {:session-id sid :attempt-id attempt :request-id rid :step step
+                                        :provider :fixture :model "review" :prompt-revision (security/sha256-hex rid)
+                                        :edit {:revision step :order [1 nil 4]
+                                               :removed [{:ref 2 :role "assistant" :tools ["read"] :tokens 5300}
+                                                         {:ref 3 :role "assistant" :tools ["bash"] :tokens 2900}]
+                                               :tokens-before 9500 :tokens-after 1400 :saved-tokens 8100}})]
+          (sqlite/log-event! review-store {:event-type :model-outcome :entity-type :invocation
+                                           :request-id rid :entity-id (str (:id invocation))
+                                           :payload {:status status :duration-ms 120
+                                                     :usage {:prompt-tokens 3400 :completion-tokens 85}}})))
+      (requests/settle! review-store owner rid {:result {:content "Review complete."}}))
     (doseq [n (range 12)]
       (sqlite/create-session! review-store (str "Daily-research-very-long-ephemeral-session-title-" n) {:kind :cron}))
     (sqlite/append-message! review-store sid "user" "Проверь интерфейс на маленьком экране. Что изменилось?"

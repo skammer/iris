@@ -88,9 +88,9 @@
                               (if ref (into acc (:group (nth blocks (dec ref))))
                                   (conj acc (note-message note))))
                             (vec (take start messages)) items)
-          removed (filterv (complement kept) ids)
+          removed (into [] (comp (map :info) (remove #(kept (:ref %)))) blocks)
           before (reduce + (map #(get-in % [:info :tokens]) blocks))
-          freed (reduce + (map #(get-in blocks [(dec %) :info :tokens]) removed))
+          freed (reduce + (map :tokens removed))
           added (reduce + (map (comp pack/message-tokens note-message) (keep :note items)))]
       {:messages projected
        :edit {:revision revision :status :applied :removed removed :order (mapv :ref items)

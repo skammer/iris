@@ -5927,12 +5927,25 @@ iris-inspector.expanded ~ :is(.chat-transcript, iris-chat-composer, #session-tea
 .op summary {
   cursor: pointer;
 }
+.op summary .op-tag {
+  display: inline-block;
+  max-width: 100%;
+}
 .op details[open] {
   background: var(--surface-raised);
   padding: 0 10px 10px;
 }
 .op details .op-line {
   margin-top: 8px;
+}
+.op-edit {
+  display: grid;
+  gap: 5px;
+  padding: 8px 12px;
+  margin-top: 10px;
+  background: var(--surface);
+  border-left: 3px solid var(--text-secondary);
+  line-height: 1.45;
 }
 .op pre {
   white-space: pre-wrap;

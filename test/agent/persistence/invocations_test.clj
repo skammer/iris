@@ -21,6 +21,10 @@
                         (let [attempt (requests/activate! store owner session "request")
                               opts {:session-id session :request-id "request" :attempt-id attempt
                                     :step 2 :prompt-revision revision :profile-revision "profile-v2"
+                                    :edit {:revision 1 :order [1 nil 3] :saved-tokens 895
+                                           :removed [{:ref 2 :role "assistant" :tools ["read"] :tokens 950
+                                                      :content "private-rendered-prompt"}]
+                                           :note "sensitive working note"}
                                     :permission-profile :admin :permissions #{:filesystem-read :http-request}
                                     :allowed-actions {:http #{:get :head}}
                                     :tools [{:name :fs_read :operation :read :required-permissions #{:filesystem-read}
@@ -67,11 +71,13 @@
                    ((juxt :permission-profile :profile-revision :provider :provider-type :model :prompt-revision) snapshot)))
             (is (= ["filesystem-read" "http-request"] (:permissions snapshot)))
             (is (= {:http ["get" "head"]} (:allowed-actions snapshot)))
+            (is (= {:revision 1 :order [1 nil 3] :saved-tokens 895
+                    :removed [{:ref 2 :role "assistant" :tools ["read"] :tokens 950}]} (:edit snapshot)))
             (is (= ["http" "log_query"] (:discoverable-tools snapshot)))
             (is (= [{:name "fs_read" :operation "read" :permissions ["filesystem-read"]}] (:tools snapshot)))
             (is (re-matches #"sha256:[0-9a-f]{64}" (:workspace-id snapshot)))
             (is (not-any? #(str/includes? persisted %)
-                          ["test-key-canary" "private-rendered-prompt" "workspace-secret-path" "private-tool-description"
+                          ["test-key-canary" "sensitive working note" "private-rendered-prompt" "workspace-secret-path" "private-tool-description"
                            "private-discovery" "approval-private-input" "approval-private-scope"]))
             (is (= "alternate" (get-in fallback [:contract :provider])))
             (is (= [{:step 2 :phase :unknown :decision :pending :error-type :process-interrupted}]

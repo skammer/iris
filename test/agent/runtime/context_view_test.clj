@@ -46,7 +46,7 @@
     (is (thrown? Exception (call request)))
     (is (thrown? Exception (call {:action "compact"})))
     (let [{ms :messages edit :edit} (view/consume! state (into messages extra))]
-      (is (= [5] (:removed edit)))
+      (is (= [(last (:blocks index))] (:removed edit)))
       (is (= [2 1 3 nil 4] (:order edit)))
       (is (= (:saved-tokens edit) (- (:tokens-before edit) (:tokens-after edit))))
       (is (= (mapv messages [0 1 3 2 4]) (subvec ms 0 5)))

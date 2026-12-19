@@ -28,8 +28,25 @@ function message(m) {
 function discussion(p) {
   return `<article>${tag(p.kind)} <b>@${esc(p.sender)} \u2192 @${esc(p.recipient)}</b> ${p.thread ? button("#" + p.thread, "thread", p.thread) : ""} ${meta(time(p.created))}<pre>${esc(p.body)}</pre></article>`;
 }
+function contextEdit(edit, status) {
+  if (!edit) return {};
+  if (edit.status === "stale") return { badge: tag("Edit skipped"), body: empty("Context changed after the agent read it.") };
+  const saved = edit["saved-tokens"];
+  const delta = saved === 0 ? "same size" : `~${Math.abs(saved)} tokens ${saved > 0 ? "saved" : "added"}`;
+  const accepted = status === "completed";
+  const badge = tag(accepted ? `Context edit \xB7 ${delta}` : status === "failed" ? "Edit rolled back" : status === "fallback" ? "Edit retried" : "Edit pending");
+  const order = edit.order.map((id) => id === null ? "note" : `#${id}`).join(" \u2192 ") || "empty";
+  const removed = edit.removed.map((b) => `#${b.ref} ${b.tools.join(" + ") || b.role} (~${b.tokens})`).join(", ") || "none";
+  const body = `<section class="op-edit">
+    <b>${accepted ? "Working context" : "Proposed context"} \xB7 revision ${esc(edit.revision)}</b>
+    ${meta(`Edited blocks ~${edit["tokens-before"]} \u2192 ~${edit["tokens-after"]} tokens`)}
+    <div>Removed \xB7 ${esc(removed)}</div><div>New order \xB7 ${esc(order)}</div>
+  </section>`;
+  return { badge, body };
+}
 function call(c) {
   const f = c.contract, pack = f.packing, o = c.outcome, u = o?.usage;
+  const edit = contextEdit(f.edit, o?.status);
   const stats = o ? [
     o.status,
     o.stop,
@@ -42,8 +59,8 @@ function call(c) {
   ].filter(Boolean).join(" \xB7 ") : "Attempt metrics unavailable";
   return row(
     "c" + c.id,
-    `${tag(c.phase)} @${esc(c.handle || "root")} \xB7 ${esc(f.provider)} / ${esc(f.model)} \xB7 step ${c.step} ${meta(time(c.recorded_at))}`,
-    `<p>${esc(stats)}</p><p>Request ${esc(c.request_id)} \xB7 ${esc(c.status)} ${esc(c.stop || c.error)}</p>
+    `${tag(c.phase)} @${esc(c.handle || "root")} \xB7 ${esc(f.provider)} / ${esc(f.model)} \xB7 step ${c.step} ${meta(time(c.recorded_at))} ${edit.badge ?? ""}`,
+    `${edit.body ?? ""}<p>${esc(stats)}</p><p>Request ${esc(c.request_id)} \xB7 ${esc(c.status)} ${esc(c.stop || c.error)}</p>
      <p>Prompt ${esc(f["prompt-revision"])}</p>
      ${pack ? meta(`Packed ${pack["tokens-before"] ?? "\u2014"} \u2192 ${pack["tokens-after"] ?? "\u2014"} tokens \xB7 output limit ${pack["max-output-tokens"] ?? "\u2014"}`) : ""}
      ${f.decisions?.length ? meta(f.decisions.join(" \xB7 ")) : ""}

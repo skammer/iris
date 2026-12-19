@@ -23,14 +23,31 @@ function message(m) {
 function discussion(p) {
   return `<article>${tag(p.kind)} <b>@${esc(p.sender)} → @${esc(p.recipient)}</b> ${p.thread?button("#"+p.thread,"thread",p.thread):""} ${meta(time(p.created))}<pre>${esc(p.body)}</pre></article>`;
 }
+function contextEdit(edit, status) {
+  if (!edit) return {};
+  if (edit.status==="stale") return {badge:tag("Edit skipped"),body:empty("Context changed after the agent read it.")};
+  const saved=edit["saved-tokens"];
+  const delta=saved===0?"same size":`~${Math.abs(saved)} tokens ${saved>0?"saved":"added"}`;
+  const accepted=status==="completed";
+  const badge=tag(accepted?`Context edit · ${delta}`:status==="failed"?"Edit rolled back":status==="fallback"?"Edit retried":"Edit pending");
+  const order=edit.order.map(id=>id===null?"note":`#${id}`).join(" → ")||"empty";
+  const removed=edit.removed.map(b=>`#${b.ref} ${b.tools.join(" + ")||b.role} (~${b.tokens})`).join(", ")||"none";
+  const body=`<section class="op-edit">
+    <b>${accepted?"Working context":"Proposed context"} · revision ${esc(edit.revision)}</b>
+    ${meta(`Edited blocks ~${edit["tokens-before"]} → ~${edit["tokens-after"]} tokens`)}
+    <div>Removed · ${esc(removed)}</div><div>New order · ${esc(order)}</div>
+  </section>`;
+  return {badge,body};
+}
 function call(c) {
   const f=c.contract, pack=f.packing, o=c.outcome, u=o?.usage;
+  const edit=contextEdit(f.edit,o?.status);
   const stats=o?[o.status,o.stop,(u?.["prompt-tokens"]??"—")+" in",(u?.["completion-tokens"]??"—")+" out",
     (u?.["cached-tokens"]??"—")+" cached",o["duration-ms"]+" ms","TTFT "+(o["ttft-ms"]??"—")+" ms",
     u?.["completion-tokens"]&&o["duration-ms"]?(1000*u["completion-tokens"]/o["duration-ms"]).toFixed(1)+" t/s":null
   ].filter(Boolean).join(" · "):"Attempt metrics unavailable";
-  return row("c"+c.id,`${tag(c.phase)} @${esc(c.handle||"root")} · ${esc(f.provider)} / ${esc(f.model)} · step ${c.step} ${meta(time(c.recorded_at))}`,
-    `<p>${esc(stats)}</p><p>Request ${esc(c.request_id)} · ${esc(c.status)} ${esc(c.stop||c.error)}</p>
+  return row("c"+c.id,`${tag(c.phase)} @${esc(c.handle||"root")} · ${esc(f.provider)} / ${esc(f.model)} · step ${c.step} ${meta(time(c.recorded_at))} ${edit.badge??""}`,
+    `${edit.body??""}<p>${esc(stats)}</p><p>Request ${esc(c.request_id)} · ${esc(c.status)} ${esc(c.stop||c.error)}</p>
      <p>Prompt ${esc(f["prompt-revision"])}</p>
      ${pack?meta(`Packed ${pack["tokens-before"]??"—"} → ${pack["tokens-after"]??"—"} tokens · output limit ${pack["max-output-tokens"]??"—"}`):""}
      ${f.decisions?.length?meta(f.decisions.join(" · ")):""}
