@@ -3,14 +3,12 @@
   (:require
    [agent.persistence.sqlite.sessions.entries :as entries]
    [agent.runtime.compaction-plan :as plan]
-   [agent.runtime.tokens :as tokens]
-   [clojure.string :as str]))
+   [agent.runtime.tokens :as tokens]))
 
 (def ^:private default-thresholds
   {:max-context-tokens 8192
    :reserve-output-tokens 1024
-   :keep-recent-tokens 2048
-   :max-summary-input-tokens 8192})
+   :keep-recent-tokens 2048})
 
 (defn- file-history [path]
   (reduce (fn [acc entry]
@@ -107,14 +105,14 @@
   (let [shared (common-ancestor-count old-path new-path)
         departed (subvec old-path shared)
         messages (into [] (keep #(entries/entry->llm-message % true)) departed)
-        {:keys [lines coverage]} (plan/sample-prefix messages 720)]
+        {:keys [text coverage]} (plan/sample-prefix messages 720)]
     (when (seq messages)
       {:from-id (when (pos? shared) (:id (nth old-path (dec shared))))
        :source-leaf-id (:id (peek old-path))
        :target-leaf-id (:id (peek new-path))
        :source-range (plan/source-range messages)
        :summary (str "Departed branch " (:id (peek old-path)) " contained:\n"
-                     (str/join "\n" lines))
+                     text)
        :result-references (plan/result-references messages)
        :inherited-result-references (plan/inherited-references messages)
        :details {:coverage coverage

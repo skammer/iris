@@ -105,7 +105,7 @@
         ;; Keep context/output budgets aligned with active model limits.
         :compaction {:reserve-output-tokens 1024
                      :keep-recent-tokens 2048
-                     :max-summary-input-tokens 8192}}
+                     :summary-max-tokens 4096}}
  :loop {:max-iterations 10
         :plan-file "LOOP_PLAN.md"
         :summary-max-chars 1200

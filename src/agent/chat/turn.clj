@@ -190,7 +190,8 @@
        :initial-type (some-> error ex-data :type)})))
 
 (defn- summarize-context!
-  [provider-config model compaction-config session-id record! step {:keys [prompt cancellation-token deadline-nanos]}]
+  [provider-config model session-id record! step
+   {:keys [prompt system-prompt max-tokens cancellation-token deadline-nanos]}]
   (cancel/throw-if-cancelled! cancellation-token)
   (let [contract {:phase :compaction :step step :prompt-revision (security/sha256-hex prompt)}
         deadline-token #(or (cancel/cancelled? cancellation-token)
@@ -201,10 +202,9 @@
                      (cond-> {:model model
                              :session-id session-id
                              :cancellation-token deadline-token
-                             :messages [{:role "system"
-                                         :content "Summarize compacted conversation context for the next LLM call."}
+                             :messages [{:role "system" :content system-prompt}
                                         {:role "user" :content prompt}]
-                             :max-tokens (get compaction-config :summary-max-tokens 512)
+                             :max-tokens max-tokens
                              :metadata {:context-pack-summary true}}
                       record! (assoc :on-fallback-attempt
                                      #(record! (merge contract (select-keys % [:provider :model :provider-type]))))))))
@@ -235,14 +235,17 @@
         reserve (when hard-limit
                   (min (max 1 requested-reserve)
                        (max 1 (quot hard-limit 2))))
-        config (cond-> compaction-config
+        summary-limit (min (or (:summary-max-tokens compaction-config) defaults/summary-max-tokens)
+                           (or max-output-tokens Long/MAX_VALUE))
+        config (cond-> (assoc compaction-config :summary-max-tokens summary-limit)
                  (and hard-limit (nil? (:max-context-tokens compaction-config)))
                  (assoc :max-context-tokens hard-limit)
                  reserve (assoc :reserve-output-tokens reserve))]
     (fn [{:keys [session-id overflow-retry? step] :as ctx}]
-      (let [compact? (and meter (:compact @meter))
+      (let [previous (some-> meter deref)
+            compact? (:compact previous)
             effective (if (or compact? overflow-retry?)
-                        (update config :destructive-threshold #(if compact? (max 2 (long (* 0.75 (:estimated-tokens @meter 0)))) (min (or % 1.0) 0.65)))
+                        (update config :destructive-threshold #(if compact? (max 2 (long (* 0.75 (:estimated-tokens previous 0)))) (min (or % 1.0) 0.65)))
                         config)
             progress {:step step :step-limit max-steps
                       :usage (select-keys (:prior-usage ctx)
@@ -257,12 +260,14 @@
                            :branch-state (when (and session-id (:store system))
                                            (entries/branch-state (:store system) session-id))
                            :compaction-reason (cond overflow-retry? :provider-overflow compact? :requested)
-                           :summarizer-fn (partial summarize-context! provider-config model config session-id
+                           :requested-summary (when compact? (:requested-summary previous))
+                           :summarizer-fn (partial summarize-context! provider-config model session-id
                                                   record-invocation! (or step 0))))]
         (when meter
           (reset! meter (merge progress
                                (select-keys packed [:section-tokens :window :remaining-tokens :budgets])
-                               {:estimated-tokens (:tokens-after packed)})))
+                               {:estimated-tokens (:tokens-after packed)
+                                :summary-max-tokens summary-limit})))
         (if hard-limit
           ;; The packed total includes the reserve. Only the prompt consumes the model window here.
           (let [remaining (- hard-limit (- (:tokens-after packed) reserve))]

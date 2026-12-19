@@ -1,6 +1,8 @@
 (ns agent.tools.common.workspace
   "Owner-scoped editable memory and a separate application database."
-  (:require [agent.tools.core :as tools]
+  (:require [agent.defaults :as defaults]
+            [agent.runtime.tokens :as tokens]
+            [agent.tools.core :as tools]
             [agent.workspace.local :as local]
             [clojure.java.io :as io]
             [clojure.string :as str]))
@@ -15,6 +17,15 @@
        (catch Exception e
          (throw (tools/validation-error (or (.getMessage e) "Workspace error") {})))))
 
+(defn- request-compaction! [meter summary]
+  (when-not meter
+    (throw (tools/validation-error "Context compaction requires a running chat." {})))
+  (let [limit (or (:summary-max-tokens @meter) defaults/summary-max-tokens)]
+    (when (and (some? summary) (or (str/blank? summary) (> (tokens/estimate summary) limit)))
+      (throw (tools/validation-error (str "Provide a nonblank summary up to ~" limit " tokens or omit it.") {})))
+    (swap! meter assoc :compact true :requested-summary summary)
+    {:requested true}))
+
 (defn workspace-tool [cfg]
   (tools/create-tool
    {:description
@@ -22,7 +33,8 @@
      :workspace
      (str "Private persistent workspace. list/search/read/write/archive/history/diff/restore Markdown memory (path relative to memory, write replaces full content, restore takes Git revision). "
           "Keep MEMORY.md as map, USER.md preferences, NOW.md open commitments, interests/ and projects/ for detail. inbox/ for hypotheses. "
-          "In a private goal run checkpoint saves content (next step, 1500 chars max) for recovery. meter reports context use. compact asks Iris to summarize on the next step. Reload originals via message_get. "
+          "In a private goal run checkpoint saves content (next step, 1500 chars max) for recovery. meter reports context use. "
+          "To free space, call compact with your own summary of goals, constraints, decisions, evidence IDs and remaining work, including any earlier summary. Omit summary for automatic summarization. Applies on the next step. Reload originals via message_get. "
           "sql_query and sql_execute use a separate SQLite database, one statement with ? params. Use CREATE TABLE IF NOT EXISTS and UPSERT. No ATTACH or DELETE.")
      :category :memory :operation :act :action-key :action
      :read-only-actions #{:meter :compact :diff :list :read :search :history :sql_query}
@@ -31,6 +43,7 @@
                     [:action [:enum "checkpoint" "meter" "compact" "diff" "list" "read" "search" "write" "history" "archive" "restore" "sql_query" "sql_execute"]]
                     [:path {:optional true} :string]
                     [:content {:optional true} :string]
+                    [:summary {:optional true} :string]
                     [:revision {:optional true} :string]
                     [:query {:optional true} :string]
                     [:include-drafts {:optional true} :boolean]
@@ -39,13 +52,14 @@
     :execute-fn (fn [input context]
                   (when-not (authorized? cfg context)
                     (throw (tools/permission-error #{:workspace} (:permissions context))))
+                  (when (and (contains? input :summary) (not= "compact" (:action input)))
+                    (throw (tools/validation-error "summary is only used by compact." {})))
                   (case (:action input)
                     "checkpoint" (if-let [save! (and (:cron-run-id context) (:checkpoint! context))]
                                    (save! (:content input))
                                    (throw (tools/validation-error "Checkpoint requires a private goal run" {})))
-                    "meter" (some-> (:workspace-meter context) deref)
-                    "compact" (do (swap! (:workspace-meter context) assoc :compact true)
-                                  {:requested true})
+                    "meter" (some-> (:workspace-meter context) deref (dissoc :requested-summary))
+                    "compact" (request-compaction! (:workspace-meter context) (:summary input))
                     (call! cfg input)))}))
 
 (defn instructions [cfg context]

@@ -222,13 +222,32 @@ Remaining space accounts for the output reserve. Cumulative usage, cache reads
 and cost depend on provider reporting. The line stays out of stored history.
 Use `workspace` action `meter` for the detailed breakdown when authorized.
 
-The default 80% warning is diagnostic. At the window boundary, or on a
-`workspace compact` request, Iris summarizes an older prefix while preserving
-the current request and the most recent tool group. When possible, automatic
-compaction aims to leave a quarter of the window free. If the prompt still
-overflows, Iris shortens older tool results and finally omits recalled notes
-from the working context. Saved tool references and original history remain
-available. A provider overflow can trigger a single tighter retry.
+The default 80% warning is diagnostic. Authorized agents may request earlier
+compaction with a checkpoint of their own, for example
+
+```json
+{"action":"compact","summary":"Keep the release on hold. Tests passed. Check the latest report in message 87 before deciding."}
+```
+
+Iris considers the checkpoint on the next step without calling another model.
+Include constraints and unresolved work from earlier summaries. A request
+can be a no-op if there is no safe boundary or the result would grow the
+context. Omit `summary` to let Iris summarize automatically.
+
+Automatic compaction at the window boundary aims to free a quarter of the
+window. The summary request includes original visible text and tool arguments.
+Its input budget follows the model window after framing and output, subject
+to any explicit `:summarizer-input-cap` or `:max-summary-input-tokens`.
+The default `:summary-max-tokens` is 4096, bounded by the model output limit
+and a quarter of the window. If necessary, an omission marker separates the
+opening and closing excerpts. A failed model call can fall back to a text extract.
+
+Iris keeps the current user request and latest tool group. Cuts covering
+completed steps inside the current turn are temporary. Earlier history can
+be summarized persistently on the same branch. Only if the prompt still
+overflows does Iris shorten older tool results and finally omit recalled notes.
+Saved tool references and original history remain available. A provider
+overflow can trigger a single tighter retry.
 
 ### Workspace tool bundles
 

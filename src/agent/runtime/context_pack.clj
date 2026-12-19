@@ -14,9 +14,6 @@
    :reserve-output-tokens 1024
    :warning-threshold 0.8
    :destructive-threshold 1.0
-   :max-summary-input-tokens 8192
-   :summarizer-input-cap 8192
-   :summary-max-tokens 512
    :tool-result-truncate-chars 2000})
 
 (defn- role [message]
@@ -192,40 +189,50 @@
                {:messages messages :decisions []} messages)))
 
 (defn- prefix-summary-cut
-  [{:keys [messages costs total]} cfg context-count start]
-  (let [protected (protected-indices messages)
+  [{:keys [messages costs total]} cfg context-count start task]
+  (let [protected (disj (protected-indices messages) task)
         limit (threshold-tokens (:max-context-tokens cfg) (:destructive-threshold cfg))
         upper (reduce min (dec (count messages)) (filter #(>= % start) protected))
         prefix-tokens (vec (reductions + 0 costs))
         ;; Leave room for the summary and subsequent work, avoiding repeated
         ;; compactions at the very next tool call.
         target (min limit (quot (* 3 (:max-context-tokens cfg)) 4))
-        fixed (+ (- total (peek prefix-tokens)) (nth prefix-tokens context-count))]
+        fixed (+ (- total (peek prefix-tokens)) (nth prefix-tokens context-count)
+                 (:summary-reserve cfg))]
     (compaction-plan/choose-cut messages (inc start) upper
                                 #(<= (+ fixed
                                         (- (peek prefix-tokens) (nth prefix-tokens %))
-                                        (:summary-max-tokens cfg))
+                                        (if (and task (<= start task) (< task %)) (nth costs task) 0))
                                      target))))
 
 (defn- pack-by-prefix-summary
-  [{:keys [messages branch-state] :as ctx} cfg decisions]
+  [{:keys [messages branch-state requested-summary summarizer-fn] :as ctx} cfg]
   (let [leading (leading-context-count messages)
-        ;; A worker can ask to compact within its first turn. Keep the task
-        ;; verbatim and summarize only complete tool groups in this request.
-        active? (and (= :requested (:compaction-reason ctx))
-                     (= leading (latest-user-index messages)))
-        context-count (if active? (inc leading) leading)
+        latest (latest-user-index messages)
+        ;; Let a single summary cover history and completed work when the
+        ;; current turn alone is too large. Pin the task outside that summary.
+        task (when (and (or requested-summary summarizer-fn) latest
+                        (> (or (last-tool-loop-start messages) -1) (inc latest)))
+               latest)
+        context-count (if (= leading task) (inc leading) leading)
         maybe-prior (get messages context-count)
         prior-data (compaction-plan/summary-context maybe-prior)
         prior (when (= "compaction" (:kind prior-data)) maybe-prior)
         start (if prior (inc context-count) context-count)
-        cut (prefix-summary-cut ctx cfg context-count start)
-        dropped (when cut (subvec messages start cut))
+        cut (prefix-summary-cut ctx cfg context-count start task)
+        active? (and task cut (< task cut))
+        pin? (and active? (<= start task))
+        dropped (when cut
+                  (if pin?
+                    (into (subvec messages start task) (subvec messages (inc task) cut))
+                    (subvec messages start cut)))
         prior-summary (some-> prior compaction-plan/summary-text)
         minimum-summary-tokens (+ 24 (message-tokens
                                        (llm-messages/message->internal
                                         (compaction-plan/summary-message {:summary prior-summary}))))
-        summary (when (and (seq dropped) (> (messages-tokens dropped) minimum-summary-tokens))
+        summary (when (and (seq dropped)
+                           (or (:requested-summary ctx)
+                               (> (messages-tokens dropped) minimum-summary-tokens)))
                   (compaction-plan/summarize-prefix dropped
                                                    prior-summary
                                                    (assoc ctx :config cfg)))]
@@ -245,18 +252,19 @@
                             :dropped-count (count dropped)
                             :tokens-before (:tokens-before ctx)})
             summary-message (llm-messages/message->internal (compaction-plan/summary-message payload))
-            kept (into (conj (subvec messages 0 context-count) summary-message)
-                       (subvec messages cut))]
+            kept (cond-> (subvec messages 0 context-count)
+                   pin? (conj (nth messages task))
+                   true (conj summary-message)
+                   true (into (subvec messages cut)))]
         (if (< (message-tokens summary-message)
                (messages-tokens (if prior (into [prior] dropped) dropped)))
-          {:messages kept
-           :decisions (conj decisions {:action :summarize-prefix
-                                       :dropped-count (count dropped)
-                                       :first-kept-entry-id first-kept-id})
-           :ephemeral-compaction? (not durable?)
-           :compaction (when durable? payload)}
-          {:messages messages :decisions decisions}))
-      {:messages messages :decisions decisions})))
+          (cond-> {:messages kept
+                   :decisions [{:action :summarize-prefix :source (:summary-source summary)
+                                :dropped-count (count dropped) :first-kept-entry-id first-kept-id}]}
+            durable? (assoc :compaction payload)
+            (not durable?) (assoc :ephemeral-compaction? true))
+          {:messages messages}))
+      {:messages messages})))
 
 (defn pack-context
   "Return a ContextPack map. Input keys: :messages, :system-prompt, :tools,
@@ -267,6 +275,10 @@
   (let [cfg (merge default-config (when hard-context-tokens {:max-context-tokens hard-context-tokens}) config)
         hard-limit (or hard-context-tokens (:max-context-tokens cfg))
         cfg (update cfg :max-context-tokens min hard-limit)
+        cfg (assoc cfg :summary-reserve
+                   (if-let [summary (:requested-summary ctx)]
+                     (tokens/estimate summary)
+                     (:output (compaction-plan/summary-limits cfg hard-context-tokens))))
         system-cost (tokens/estimate system-prompt)
         tool-cost (tools-tokens tools)
         fixed (+ system-cost tool-cost (long (or (:reserve-output-tokens cfg) 0)))
@@ -290,7 +302,7 @@
                      (apply-stage initial measure
                                   #(pack-by-prefix-summary (assoc ctx :messages % :tokens-before tokens-before
                                                                   :total tokens-before :costs (:costs initial))
-                                                           cfg []))
+                                                           cfg))
                      initial)
         ;; Never rewrite evidence on a warning or because a section grew.
         emergency? #(> (:total %) (if (:overflow-retry? ctx) destructive-at max-context))

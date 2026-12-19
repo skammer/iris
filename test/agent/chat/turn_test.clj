@@ -18,6 +18,7 @@
    [agent.telegram.sessions :as telegram-sessions]
    [agent.test.chat-harness :as harness]
    [agent.tools.common.memory :as memory-tools]
+   [agent.tools.common.workspace :as workspace]
    [agent.tools.core :as tools]
    [clojure.java.io :as io]
    [clojure.string :as str]
@@ -59,6 +60,65 @@
 
 (defn- first-invoke-messages [requests]
   (get-in (first (invoke-requests requests)) [:request :messages]))
+
+(defn- compaction-fixture [window limit]
+  (let [meter (atom {})
+        requests (atom [])
+        provider (assoc (chat-test/->PlannerProvider (atom ["Evidence preserved."]) requests)
+                        :config {:type :ollama :context-window window :max-output-tokens 8192})
+        pack (#'turn/context-pack-fn {:config {:llm {:active-provider :ollama}}}
+              {:model "test" :provider-config provider :tool-context {:workspace-meter meter}
+               :compaction-config {:max-context-tokens limit :reserve-output-tokens 256}})
+        registry (tools/register-tool (tools/create-registry) (workspace/workspace-tool {:owner 42}))]
+    {:requests requests
+     :pack #(pack {:model "test" :messages % :step 1})
+     :workspace #(tools/execute-tool registry :workspace %
+                                     {:permissions #{:memory-read} :telegram-chat-id 42
+                                      :workspace-meter meter})}))
+
+(defn- long-task [evidence]
+  [{:role "user" :content "Original task"}
+   {:role "assistant" :content [{:type :thinking :text "private reasoning"}
+                                {:type :tool-call :id "a" :name "read" :arguments {:path "evidence.md"}}]}
+   {:role "tool" :content [{:type :tool-result :tool-call-id "a" :output-ref "stored"
+                            :content evidence}]}
+   {:role "assistant" :content [{:type :tool-call :id "b" :name "read" :arguments {}}]}
+   {:role "tool" :content [{:type :tool-result :tool-call-id "b" :content "Latest result"}]}])
+
+(deftest automatic-compaction-sees-the-full-tool-result
+  (let [{:keys [requests pack]} (compaction-fixture 64000 9000)
+        evidence (str (apply str (repeat 24000 "я")) "\n  decisive evidence at the end")
+        packed (pack (long-task evidence))
+        request (:request (first @requests))
+        prompt (message-text (last (:messages request)))]
+    (is (= 1 (count @requests)))
+    (is (= 4096 (:max-tokens request)))
+    (is (str/includes? prompt evidence))
+    (is (str/includes? prompt "evidence.md"))
+    (is (not (str/includes? prompt "private reasoning")))
+    (is (= [:summarize-prefix] (mapv :action (:decisions packed))))
+    (is (= :model (get-in packed [:decisions 0 :source])))
+    (is (:ephemeral-compaction? packed))
+    (is (= "Original task" (message-text (first (:messages packed)))))
+    (is (str/includes? (message-text (second (:messages packed))) "stored"))
+    (is (= "Latest result" (message-text (last (:messages packed)))))))
+
+(deftest workspace-summary-is-consumed-once-without-an-extra-model-call
+  (let [{:keys [requests pack workspace]} (compaction-fixture 64000 64000)
+        task (long-task (apply str (repeat 16000 "x")))
+        checkpoint "Read evidence.md. Keep the existing deployment and verify the date."]
+    (is (empty? (:decisions (pack task))))
+    (doseq [bad ["  " (apply str (repeat 17000 "x"))]]
+      (is (thrown? clojure.lang.ExceptionInfo (workspace {:action "compact" :summary bad}))))
+    (is (= {:requested true} (workspace {:action "compact" :summary checkpoint})))
+    (let [packed (pack task)]
+      (is (= :agent (get-in packed [:decisions 0 :source])))
+      (is (str/includes? (message-text (second (:messages packed))) checkpoint))
+      (is (empty? (:decisions (pack task))))
+      (is (empty? @requests)))
+    (workspace {:action "compact"})
+    (is (= :model (get-in (pack task) [:decisions 0 :source])))
+    (is (= 1 (count @requests)))))
 
 (deftest telegram-turn-receives-recent-dialogue-and-can-retrieve-older-messages
   (let [path (harness/temp-db-path)

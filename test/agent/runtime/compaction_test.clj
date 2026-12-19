@@ -4,7 +4,9 @@
    [agent.persistence.sqlite :as sqlite]
    [agent.persistence.sqlite.sessions.entries :as entries]
    [agent.runtime.compaction :as compaction]
+   [agent.runtime.compaction-plan :as plan]
    [agent.runtime.context-pack :as context-pack]
+   [agent.runtime.tokens :as tokens]
    [clojure.java.io :as io]
    [clojure.string :as str]
    [clojure.test :refer [deftest is]]))
@@ -134,6 +136,55 @@
                          :content [{:type :tool-result :tool-call-id "call-1"
                                     :output-ref "ref-1" :content "tool evidence"}]})
   (sqlite/append-entry! store sid :message {:role "user" :content "first retained request"}))
+
+(deftest summary-window-includes-both-messages-and-output
+  (let [source [{:role "user" :content (str "begin " (apply str (repeat 40000 "🌿")) " finish")}]
+        request (atom nil)
+        ctx {:hard-context-tokens 16000 :config {}
+             :summarizer-fn (fn [value] (reset! request value) (apply str (repeat 4000 "s")))}
+        result (plan/summarize-prefix source "prior" ctx)
+        {:keys [prompt system-prompt max-tokens]} @request]
+    (is (<= (+ (tokens/estimate prompt) (tokens/estimate system-prompt) max-tokens 16) 16000))
+    (is (true? (get-in result [:summary-input-coverage :partial?])))
+    (is (str/includes? prompt "prior"))
+    (is (str/includes? prompt "begin"))
+    (is (str/includes? prompt "omitted"))
+    (is (str/ends-with? prompt "finish"))
+    (is (= 4000 (count (:summary result))))
+    (is (not (:degraded? result)))
+    (plan/summarize-prefix source nil (assoc ctx :config {:max-summary-input-tokens 200
+                                                          :summary-max-tokens 500}))
+    (is (<= (tokens/estimate (:prompt @request)) 200))
+    (is (= 500 (:max-tokens @request)))))
+
+(deftest agent-checkpoint-is-durable-only-on-a-valid-branch-cut
+  (with-store
+    (fn [store]
+      (let [sid (:id (sqlite/create-session! store "checkpoint"))
+            _ (write-oversized-history! store sid)
+            _ (sqlite/append-entry! store sid :message
+                                    {:role "assistant"
+                                     :content [{:type :tool-call :id "call-2" :name "read" :arguments {}}]})
+            _ (sqlite/append-entry! store sid :message
+                                    {:role "tool"
+                                     :content [{:type :tool-result :tool-call-id "call-2" :content "fresh"}]})
+            calls (atom 0)
+            packed (context-pack/pack-context
+                    {:branch-state (entries/branch-state store sid)
+                     :messages (sqlite/current-llm-context store sid {:include-entry-id? true})
+                     :config {:max-context-tokens 64000 :destructive-threshold 200 :reserve-output-tokens 0}
+                     :model "test" :compaction-reason :requested
+                     :requested-summary "Keep tests isolated."
+                     :summarizer-fn (fn [_] (swap! calls inc) "unexpected")})
+            saved (compaction/commit-compaction! store sid (:compaction packed))
+            context (sqlite/current-llm-context store sid)]
+        (is (zero? @calls))
+        (is (:compacted? saved))
+        (is (= "agent" (get-in saved [:payload :summary-source])))
+        (is (= "Keep tests isolated." (plan/summary-text (first context))))
+        (is (str/includes? (messages/content-text (first context)) "ref-1"))
+        (is (= "first retained request" (messages/content-text (second context))))
+        (is (= "fresh" (messages/content-text (last context))))))))
 
 (deftest successive-compactions-preserve-context-on-reopen
   (with-store

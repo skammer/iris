@@ -5,6 +5,7 @@
 (def llm-max-tokens 1024)
 
 (def chat-max-steps 64)
+(def summary-max-tokens 4096)
 (def tool-output-max-chars 32000)
 
 (def broker-channel-buffer-size 64)

@@ -177,6 +177,34 @@
     (is (= "task" (text (first (:messages packed)))))
     (is (= "recent" (text (last (:messages packed)))))))
 
+(deftest mixed-overflow-keeps-task-and-uses-one-summary
+  (let [pair (fn [id]
+               [{:role "assistant" :content [{:type :tool-call :id id :name "read" :arguments {}}]}
+                {:role "tool" :content [{:type :tool-result :tool-call-id id :content (big "x" 4000)}]}])
+        messages (into [{:role "user" :content "Earlier question"}
+                        {:role "assistant" :content "Earlier answer"}
+                        {:role "user" :content "Keep my current task"}]
+                       (mapcat #(pair (str %)) (range 15)))]
+    (doseq [provided [nil "A checkpoint from the agent"]]
+      (let [calls (atom [])
+            packed (context-pack/pack-context
+                    {:messages messages :hard-context-tokens 12000
+                     :requested-summary provided
+                     :summarizer-fn (fn [{:keys [prompt]}] (swap! calls conj prompt) "Automatic summary")})
+            result (:messages packed)]
+        (is (= (if provided 0 1) (count @calls)))
+        (is (= [:summarize-prefix] (mapv :action (:decisions packed))))
+        (is (not (:over-budget? packed)))
+        (is (:ephemeral-compaction? packed))
+        (is (nil? (:compaction packed)))
+        (is (= "Keep my current task" (text (first result))))
+        (is (str/includes? (text (second result)) (or provided "Automatic summary")))
+        (is (= "14" (get-in (last result) [:content 0 :tool-call-id])))
+        (is (= (big "x" 4000) (text (last result))))
+        (when-not provided
+          (is (str/includes? (first @calls) "Earlier question"))
+          (is (str/includes? (first @calls) (big "x" 4000))))))))
+
 (deftest drops-stale-synthetic-nudges-before-real-context-test
   (let [pack (context-pack/pack-context
               {:messages [{:role "user" :content "first"}
