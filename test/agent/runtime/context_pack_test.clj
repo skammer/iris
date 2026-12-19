@@ -369,6 +369,32 @@
                   "total in 44000 (cached 30000)" "out 200" "elapsed 5s"]]
       (is (str/includes? line part)))))
 
+(deftest actual-prompt-usage-only-corrects-an-unchanged-prefix
+  (let [ctx {:messages [{:role "user" :content "first"}] :system-prompt "same"
+             :model "model" :tools [{:name "read"}] :hard-context-tokens 32000
+             :config {:reserve-output-tokens 500}
+             :meter {:step 1 :elapsed-ms 0 :usage {:prompt-tokens 90000}}}
+        pack (context-pack/pack-context ctx)
+        response {:usage {:prompt-tokens 5000 :cached-tokens 4000}}
+        baseline #(context-pack/usage-baseline pack % "model" "same" (:tools ctx))
+        next-ctx (-> ctx
+                     (assoc :previous-request (baseline response) :meter {:step 2 :elapsed-ms 1000})
+                     (update :messages conj {:role "assistant" :content "new"}))
+        next-pack (context-pack/pack-context next-ctx)
+        incremental (- (:raw-prompt-tokens next-pack) (:raw-prompt-tokens pack))]
+    (is (:calibrated? next-pack))
+    (is (= (+ 5000 incremental 500) (:tokens-after next-pack)))
+    (is (= (- 32000 5000 incremental 500) (:remaining-tokens next-pack)))
+    (is (nil? (baseline (assoc response :llm-attempts [{:status :failed} {:status :succeeded}]))))
+    (is (nil? (baseline {})))
+    (doseq [changed [(assoc next-ctx :system-prompt "different")
+                     (assoc next-ctx :model "other")
+                     (assoc next-ctx :tools [])
+                     (assoc-in next-ctx [:messages 0 :content] "rewritten")]]
+      (is (false? (:calibrated? (context-pack/pack-context changed))))
+      (is (= (context-pack/pack-context (dissoc changed :previous-request))
+             (context-pack/pack-context changed))))))
+
 (deftest large-model-starts-with-full-briefing-and-stable-prefix
   (let [ctx {:messages [{:role "user" :content (big "я" 26000)
                          :metadata {:context/advisory? true :prompt-section {:source :memory}}}

@@ -184,7 +184,7 @@
       nil)))
 
 (defn- automatic-summary
-  [messages prior-summary {:keys [summarizer-fn cancellation-token model]} deadline {:keys [input output]}]
+  [messages prior-summary {:keys [summarizer-fn cancellation-token model on-summary-usage]} deadline {:keys [input output]}]
   (let [header (str (when (seq prior-summary) (str "Earlier summary:\n" prior-summary "\n"))
                     "Conversation (oldest first):\n")
         budget (- input (tokens/estimate header))
@@ -195,6 +195,9 @@
                                      :system-prompt summary-system :max-tokens output
                                      :cancellation-token cancellation-token :deadline-nanos deadline}))
         summary (valid-summary response output)]
+    ;; A truncated or otherwise unusable answer still consumed a model call.
+    (when (and on-summary-usage (seq (:usage response)))
+      (on-summary-usage (:usage response)))
     (when-not (or (:cancelled? response) (expired? cancellation-token deadline))
       (let [result (or summary
                        (when (seq original)

@@ -299,7 +299,7 @@
            chat-profile* state telemetry observer trace agent-id* on-content-delta
            stream?* emit-thinking! event-sink base cancellation-token system-prompt-fn active-tools
            overflow-retry? prior-token-count last-prompt-revision take-steering! steering-repacked?
-           record-invocation!]
+           record-invocation! run-usage previous-request]
     :as ctx}]
   (let [{planner-messages* :messages repairs :repairs} (runtime-messages/normalize-chat-history planner-messages)
         _ (when (seq repairs)
@@ -319,7 +319,10 @@
                                            :session-id session-id
                                            :cancellation-token cancellation-token
                                            :overflow-retry? overflow-retry?
-                                           :prior-usage (:usage ctx)
+                                           :prior-usage @run-usage
+                                           :current-usage #(deref run-usage)
+                                           :on-summary-usage #(vswap! run-usage usage+ %)
+                                           :previous-request @previous-request
                                            :step step-no})
         context-pack (cond
                        (vector? context-pack-raw) {:messages context-pack-raw}
@@ -334,6 +337,7 @@
                                    :tokens-before (:tokens-before context-pack)
                                    :tokens-after (:tokens-after context-pack)
                                    :window (:window context-pack)
+                                   :calibrated? (:calibrated? context-pack)
                                    :remaining-tokens (:remaining-tokens context-pack)
                                    :budgets (:budgets context-pack)
                                    :decisions (:decisions context-pack)}))
@@ -429,6 +433,10 @@
                        (throw e))))]
         ;; Publish only the candidate accepted by this attempt, before the
         ;; assistant message advances the persisted branch.
+        (let [response (:llm-response step)]
+          (vswap! run-usage usage+ (:usage response))
+          (vreset! previous-request
+                   (context-pack/usage-baseline context-pack response model system-prompt* wire-tools)))
         (cancel/throw-if-cancelled! cancellation-token)
         (when-let [compaction (:compaction context-pack)]
           (runtime-events/emit! event-sink :message-update base
@@ -761,6 +769,7 @@
         tools (cond-> (vec tools) result-tool? (conj result-tool/tool))
         mcp-tool-names (into #{} (comp (filter #(= :mcp (keyword (:source %)))) (map (comp keyword :name))) tools)
         fallback-messages (atom messages*)
+        run-usage (volatile! {})
         planning-step (volatile! 0)
         delta-emitted? (atom false)
         attempt-visible? (atom false)
@@ -794,6 +803,7 @@
         ctx (merge opts {:env env :base base :agent-id* agent-id* :tools tools
                          :mcp-tool-names mcp-tool-names
                          :planner-fn planner-fn :context-pack-fn context-pack-fn
+                         :run-usage run-usage :previous-request (volatile! nil)
                          :chat-profile* chat-profile* :doom-loop-config* doom-loop-config*
                          :tool-output-max-chars tool-output-max-chars
                          :fallback-messages fallback-messages :planning-step planning-step :last-prompt-revision (atom nil)
@@ -827,7 +837,7 @@
                             (turn-policy/attach-allowed-tools allowed-tools discoverable-tools step-no))
                   executable-step (select-keys step* [:schema-version :state :directives :receipts])
                   llm-response (:llm-response step*)
-                  usage* (usage+ usage (:usage llm-response))
+                  usage* @run-usage
                   max-token? (runtime-events/max-token-stop-reason? (:stop-reason llm-response))
                   ;; Execute a length-limited batch only if every argument document is complete.
                   max-token-terminal? (and max-token?
@@ -869,4 +879,4 @@
                 outcome)))))
       (catch Exception e
         (when (= :chat-persistence-failed (:type (ex-data e))) (throw e))
-        (recover! ctx e)))))
+        (update (recover! ctx e) :usage #(usage+ @run-usage %))))))

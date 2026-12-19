@@ -6,6 +6,7 @@
    [agent.llm.messages :as llm-messages]
    [agent.mcp.result :as mcp-result]
    [agent.logging :as logging]
+   [agent.runtime.context-pack :as pack]
    [agent.runtime.doom-loop :as doom-loop]
    [agent.runtime.loop :as runtime-loop]
    [agent.runtime.messages :as runtime-messages]
@@ -337,6 +338,50 @@
     (is (some #(= :context-budget (get-in % [:payload :kind])) @events))
     (is (some #(= :context-warning (get-in % [:payload :kind])) @events))
     (is (some #(= :context-compacted (get-in % [:payload :kind])) @events))))
+
+(deftest summary-usage-counts-once-even-with-extraction-or-fallback
+  (doseq [truncated? [true false] fallback? [true false]]
+    (let [meter (atom nil)
+          answer {:tokens 83 :prompt-tokens 80 :completion-tokens 3 :cost-usd 0.1}
+          {:keys [result]}
+          (run-loop
+           {:messages [{:role "user" :content (apply str (repeat 12000 "x"))}
+                       {:role "assistant" :content "done"} {:role "user" :content "continue"}]
+            :context-pack-fn
+            (fn [ctx]
+              (pack/pack-context
+               (assoc ctx :meter {:step 1 :elapsed-ms 0}
+                      :config {:max-context-tokens 1800 :reserve-output-tokens 0}
+                      :summarizer-fn (fn [_] {:content "summary" :stop-reason (if truncated? :length :stop)
+                                              :usage {:prompt-tokens 3000 :cached-tokens 100
+                                                      :completion-tokens 4 :tokens 3004 :cost-usd 0.2}}))))
+            :planner-fn (fn [_ request]
+                          (reset! meter (get-in (last (:messages request)) [:metadata :runtime/meter :usage]))
+                          (when fallback? (throw (ex-info "provider error" {})))
+                          (assoc-in (complete-step "done") [:llm-response :usage] answer))
+            :fallback-fn (fn [_] {:content "recovered" :usage answer})})]
+      (is (= 3004 (:tokens @meter)))
+      (is (= {:tokens 3087 :prompt-tokens 3080 :completion-tokens 7 :cached-tokens 100
+              :cost-usd (+ 0.1 0.2)}
+             (:usage result))))))
+
+(deftest previous-accepted-main-prompt-calibrates-the-next-loop-step
+  (let [packs (atom [])
+        {:keys [result]}
+        (run-loop
+         {:model "demo"
+          :context-pack-fn (fn [ctx]
+                             (let [p (pack/pack-context (assoc ctx :hard-context-tokens 64000))]
+                               (swap! packs conj p)
+                               p))
+          :planner-fn (fn [_ _]
+                        (if (= 1 (count @packs))
+                          (assoc-in (tool-step) [:llm-response :usage]
+                                    {:tokens 10025 :prompt-tokens 10000 :completion-tokens 25})
+                          (complete-step "done")))})]
+    (is (= 10026 (get-in result [:usage :tokens])))
+    (is (= [false true] (mapv :calibrated? @packs)))
+    (is (< 11024 (:tokens-after (second @packs)) 11500))))
 
 (deftest steering-arriving-during-projection-is-included-before-generation
   (let [pending (atom [])

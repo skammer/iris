@@ -57,15 +57,44 @@
 (defn request-messages [{:keys [messages meter-message]}]
   (cond-> messages meter-message (conj meter-message)))
 
-(defn- measure-context [project fixed-tokens cfg meter messages]
+(defn usage-baseline
+  "Calibrate the next request only from the main model's accepted prompt.
+   The previous meter is already included in the raw prompt estimate."
+  [{:keys [messages raw-prompt-tokens]} response model system-prompt tools]
+  (let [actual (get-in response [:usage :prompt-tokens])]
+    (when (and (pos-int? actual) raw-prompt-tokens
+               (not (next (:llm-attempts response)))
+               (= model (or (:model response) model)))
+      {:model model :system-prompt system-prompt :tools tools :messages messages
+       :correction (- actual raw-prompt-tokens)})))
+
+(defn- prompt-correction [{:keys [previous-request model system-prompt tools]} messages]
+  (let [prefix (:messages previous-request)]
+    (when (and previous-request
+               (= model (:model previous-request))
+               (= tools (:tools previous-request))
+               (= system-prompt (:system-prompt previous-request))
+               (<= (count prefix) (count messages))
+               (= prefix (subvec messages 0 (count prefix))))
+      (:correction previous-request))))
+
+(defn- measure-context [project fixed-tokens cfg ctx messages]
   (let [projected (project messages)
         costs (mapv message-tokens projected)
-        base (reduce + fixed-tokens costs)
+        meter (when-let [data (:meter ctx)]
+                (if-let [usage (:current-usage ctx)]
+                  (assoc data :usage (select-keys (usage) [:tokens :prompt-tokens :completion-tokens
+                                                          :cached-tokens :cost-usd]))
+                  data))
+        correction (prompt-correction ctx messages)
+        base (+ (reduce + fixed-tokens costs) (or correction 0))
         note #(meter-note meter % (:max-context-tokens cfg) (:reserve-output-tokens cfg))
         ;; Account for the wire-only note without re-projecting the conversation.
-        suffix (when meter (note (+ base (message-tokens (note base)))))]
+        suffix (when meter (note (+ base (message-tokens (note base)))))
+        total (+ base (if suffix (message-tokens suffix) 0))]
     {:messages messages :projected projected :costs costs :meter-message suffix
-     :total (+ base (if suffix (message-tokens suffix) 0))}))
+     :total total :calibrated? (some? correction)
+     :raw-prompt-tokens (- total (or correction 0) (:reserve-output-tokens cfg))}))
 
 (defn- apply-stage
   "Reuse the measurement until a stage changes the immutable message vector."
@@ -283,7 +312,7 @@
         system-cost (tokens/estimate system-prompt)
         tool-cost (tools-tokens tools)
         fixed (+ system-cost tool-cost (long (or (:reserve-output-tokens cfg) 0)))
-        measure (partial measure-context project-for-budget fixed cfg (:meter ctx))
+        measure (partial measure-context project-for-budget fixed cfg ctx)
         normalized (drop-stale-nudges (normalize-messages messages))
         initial (assoc (measure normalized) :decisions [])
         tokens-before (:total initial)
@@ -319,6 +348,8 @@
         tokens-after (:total packed)]
     {:messages (:messages packed)
      :meter-message (:meter-message packed)
+     :raw-prompt-tokens (:raw-prompt-tokens packed)
+     :calibrated? (:calibrated? packed)
      :window max-context
      :remaining-tokens (max 0 (- max-context tokens-after))
      :section-tokens (reduce-kv

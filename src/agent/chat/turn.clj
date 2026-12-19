@@ -190,27 +190,42 @@
        :initial-type (some-> error ex-data :type)})))
 
 (defn- summarize-context!
-  [provider-config model session-id record! step
+  [provider-config model session-id record! record-outcome! step
    {:keys [prompt system-prompt max-tokens cancellation-token deadline-nanos]}]
   (cancel/throw-if-cancelled! cancellation-token)
   (let [contract {:phase :compaction :step step :prompt-revision (security/sha256-hex prompt)}
+        attempt (volatile! (when record! (record! contract)))
+        started (volatile! (System/nanoTime))
+        outcome! (fn [status response]
+                   (when (and record-outcome! (:id @attempt))
+                     (record-outcome! (:id @attempt)
+                                      {:status status :duration-ms (quot (- (System/nanoTime) @started) 1000000)
+                                       :stop (some-> (:stop-reason response) str)
+                                       :usage (select-keys (:usage response) [:prompt-tokens :completion-tokens
+                                                                             :cached-tokens :tokens :cost-usd])})))
         deadline-token #(or (cancel/cancelled? cancellation-token)
                             (and deadline-nanos (>= (System/nanoTime) deadline-nanos)))]
-    (when record! (record! contract))
-    (cancel/throw-if-cancelled! deadline-token)
-    (llm-core/invoke provider-config
-                     (cond-> {:model model
-                             :session-id session-id
-                             :cancellation-token deadline-token
-                             :messages [{:role "system" :content system-prompt}
-                                        {:role "user" :content prompt}]
-                             :max-tokens max-tokens
-                             :metadata {:context-pack-summary true}}
-                      record! (assoc :on-fallback-attempt
-                                     #(record! (merge contract (select-keys % [:provider :model :provider-type]))))))))
+    (try
+      (cancel/throw-if-cancelled! deadline-token)
+      (let [response (llm-core/invoke
+                      provider-config
+                      (cond-> {:model model :session-id session-id :cancellation-token deadline-token
+                               :messages [{:role "system" :content system-prompt}
+                                          {:role "user" :content prompt}]
+                               :max-tokens max-tokens :metadata {:context-pack-summary true}}
+                        record! (assoc :on-fallback-attempt
+                                       (fn [candidate]
+                                         (outcome! :fallback nil)
+                                         (vreset! attempt (record! (merge contract (select-keys candidate [:provider :model :provider-type]))))
+                                         (vreset! started (System/nanoTime))))))]
+        (outcome! :completed response)
+        response)
+      (catch Exception e
+        (outcome! :failed nil)
+        (throw e)))))
 
 (defn- context-pack-fn
-  [system {:keys [model compaction-config provider-config record-invocation! tool-context max-steps]}]
+  [system {:keys [model compaction-config provider-config record-invocation! record-outcome! tool-context max-steps]}]
   (let [meter (:workspace-meter tool-context)
         start (System/nanoTime)
         primary (or (-> provider-config :candidates first :client) provider-config)
@@ -262,10 +277,11 @@
                            :compaction-reason (cond overflow-retry? :provider-overflow compact? :requested)
                            :requested-summary (when compact? (:requested-summary previous))
                            :summarizer-fn (partial summarize-context! provider-config model session-id
-                                                  record-invocation! (or step 0))))]
+                                                  record-invocation! record-outcome! (or step 0))))]
         (when meter
           (reset! meter (merge progress
-                               (select-keys packed [:section-tokens :window :remaining-tokens :budgets])
+                               (get-in packed [:meter-message :metadata :runtime/meter])
+                               (select-keys packed [:section-tokens :window :remaining-tokens :budgets :calibrated?])
                                {:estimated-tokens (:tokens-after packed)
                                 :summary-max-tokens summary-limit})))
         (if hard-limit
@@ -492,7 +508,12 @@
                           :profile-revision (security/sha256-hex (security/canonical-json chat-profile))}
         record! (when (:attempt-id invocation-scope)
                   #(invocations/record! (:store system) (merge invocation-scope %)))
-        pack! (context-pack-fn system (assoc env :record-invocation! record!))
+        record-outcome! (fn [id payload]
+                          (try
+                            (sqlite/log-event! (:store system) {:event-type :model-outcome :entity-type :invocation
+                                                                :entity-id (str id) :request-id request-id :payload payload})
+                            (catch Exception _ nil)))
+        pack! (context-pack-fn system (assoc env :record-invocation! record! :record-outcome! record-outcome!))
         permissions (set (:permissions authority))
         restrict-description
         (fn [description]
@@ -548,11 +569,7 @@
    :cancellation-token cancelled?
    :event-sink event-sink
    :record-invocation! record!
-   :record-outcome! (fn [id payload]
-                      (try
-                        (sqlite/log-event! (:store system) {:event-type :model-outcome :entity-type :invocation
-                                                            :entity-id (str id) :request-id request-id :payload payload})
-                        (catch Exception _ nil)))
+   :record-outcome! record-outcome!
    :on-thinking-delta on-thinking-delta
    :take-steering! take-steering!
    :execute-step-fn (fn [executable-step]
