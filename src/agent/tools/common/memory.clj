@@ -498,7 +498,7 @@
    {:description
     (tools/create-tool-description
      :message_search
-     "Search persisted user and assistant text. Telegram defaults to the entire current conversation across rotations. Omit session-id. Use before-id or after-id to page through Telegram dialogue. Other chats default to the current session. Cron runs default to all sessions. Use session-kind=chat to exclude cron transcripts. since is inclusive; until is exclusive. Blank query lists messages in the time range. Results include message/session metadata and trimmed content. Excludes tool payloads."
+     "Search persisted user and assistant text. Telegram defaults to this conversation across rotations and delivered reports. Use a few keywords: all must match, words of 4+ characters match prefixes. Retry with fewer words or synonyms. Omit session-id. Use before-id or after-id to page through Telegram dialogue. Other chats default to the current session. Cron runs default to all sessions. Use session-kind=chat to exclude cron transcripts. since is inclusive; until is exclusive. Blank query lists messages in the time range. Results include message/session metadata and trimmed content. Excludes tool payloads."
      :category :memory
      :input-schema [:map {:closed true}
                     [:query {:optional true} [:maybe :string]]

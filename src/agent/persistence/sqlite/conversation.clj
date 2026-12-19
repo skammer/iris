@@ -77,11 +77,11 @@
        :session-title title :created-at created_at})))
 
 (defn dialogue
-  [store current {:keys [session-id previous-only? id limit query since until before-id after-id newer-than session-kind]}]
+  [store current {:keys [session-id previous-only? match-any? id limit query since until before-id after-id newer-than session-kind]}]
   (if (= "cron" (some-> session-kind name))
     []
     (let [exclude (when previous-only? current)
-          fts (db/fts5-query query)
+          fts (db/fts5-query query {:all? (not match-any?) :prefix-min 4})
           filters (cond-> []
                     id (conj ["m.id = ?" id])
                     newer-than (conj ["m.id > ?" newer-than])
@@ -89,7 +89,9 @@
                     after-id (conj ["(m.created_at, m.id) > (SELECT created_at, id FROM visible WHERE id = ?)" after-id])
                     since (conj ["m.created_at >= ?" (util/message-time (java.time.Instant/parse since))])
                     until (conj ["m.created_at < ?" (util/message-time (java.time.Instant/parse until))])
-                    fts (conj ["(m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) OR (m.id<0 AND instr(lower(m.content),lower(?))>0))" fts query])
+                    fts (conj ["m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?
+                                        UNION ALL
+                                        SELECT -rowid FROM conversation_reports_fts WHERE conversation_reports_fts MATCH ?)" fts fts])
                     (and (not fts) (not (str/blank? query))) (conj ["instr(m.content, ?) > 0" query]))
           sql (str lineage active
                    (apply str (map #(str " AND " (first %)) filters))

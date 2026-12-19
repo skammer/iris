@@ -1,6 +1,7 @@
 (ns agent.telegram.conversation-test
   (:require [agent.persistence.sqlite :as sqlite]
             [agent.persistence.sqlite.common :as db]
+            [agent.persistence.sqlite.migrations :as migrations]
             [agent.telegram.sessions :as sessions]
             [agent.telegram.test-support :refer [temp-db-path]]
             [agent.tools.common.memory :as memory]
@@ -48,10 +49,43 @@
         (is (str/includes? (search {:query "Concert"}) "Concert"))
         (is (not (str/includes? (search {:query "Concert"}) "elsewhere")))
         (is (str/ends-with? (read-id {:id -1}) "Concert"))
+        (db/with-connection store
+          #(db/execute! % ["UPDATE conversation_reports SET content='Афиша театра' WHERE run_id='r1'"]))
+        (is (= "No messages found for: concert" (search {:query "concert"})))
+        (let [both (search {:query "ТЕАТР"})]
+          (is (str/includes? both "Афиша театра"))
+          (is (str/includes? both "Камерный театр")))
+        (let [only-report (search {:query "теат афиша"})]
+          (is (str/includes? only-report "Афиша театра"))
+          (is (not (str/includes? only-report "Камерный театр"))))
+        (is (str/includes? (search {:query "АФИША"}) "Афиша театра"))
+        (db/with-connection store
+          #(db/execute! % ["DELETE FROM conversation_reports WHERE run_id='r1'"]))
+        (is (= "No messages found for: афиша" (search {:query "афиша"})))
         (is (= "No messages found" (search {:before-id (:id foreign)})))
         (dotimes [n 13] (sqlite/append-message! store middle "user" (str "Recent " n)))
-        (is (str/includes? (:excerpt (sessions/previous-dialogue-context store (sqlite/get-session store current) "театр"))
+        (is (str/includes? (:excerpt (sessions/previous-dialogue-context store (sqlite/get-session store current) "напомни театр"))
                            "Камерный театр")))
       (finally
         (sqlite/close-store! store)
         (io/delete-file path true)))))
+
+(deftest migration-indexes-existing-reports
+  (let [path (temp-db-path)
+        opts {:path path :evict-on-close? true}]
+    (try
+      (with-redefs [migrations/migration-descriptors (filterv #(<= (:version %) 31) migrations/migration-descriptors)
+                    migrations/latest-schema-version 31]
+        (let [old (sqlite/create-store opts)]
+          (try
+            (db/with-connection old
+              #(db/execute! % ["INSERT INTO conversation_reports(run_id,route,content,delivered_at)
+                                VALUES ('prior','test','Афиша','2026-01-01T10:00:00Z')"]))
+            (finally (sqlite/close-store! old)))))
+      (let [store (sqlite/create-store opts)]
+        (try
+          (is (= 1 (db/with-connection store
+                     #(db/select-value % ["SELECT rowid FROM conversation_reports_fts
+                                            WHERE conversation_reports_fts MATCH ?" "афиша"]))))
+          (finally (sqlite/close-store! store))))
+      (finally (io/delete-file path true)))))

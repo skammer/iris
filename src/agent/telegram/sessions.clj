@@ -81,7 +81,7 @@
   (let [terms (->> (re-seq #"[\p{L}\p{N}_]{4,}" (or prompt "")) distinct (take 16))
         seen (set (map :id recent))]
     (when (seq terms)
-      (->> (conversation/dialogue store current {:previous-only? true :limit 16
+      (->> (conversation/dialogue store current {:previous-only? true :limit 16 :match-any? true
                                                  :query (str/join " " terms)})
            (remove #(seen (:id %)))
            (take 3)

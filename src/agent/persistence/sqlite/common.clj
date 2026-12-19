@@ -48,12 +48,14 @@
   (when value
     (json/parse-string value true)))
 
-(defn fts5-query [value]
-  (let [tokens (->> (re-seq #"[\p{L}\p{N}_]+" (str/lower-case (or value "")))
-                    (remove str/blank?)
-                    distinct)]
-    (when (seq tokens)
-      (str/join " OR " (map #(str "\"" % "\"") tokens)))))
+(defn fts5-query
+  ([value] (fts5-query value {}))
+  ([value {:keys [all? prefix-min]}]
+   (let [tokens (distinct (re-seq #"[\p{L}\p{N}_]+" (str/lower-case (or value ""))))]
+     (when (seq tokens)
+       (str/join (if all? " AND " " OR ")
+                 (for [token tokens]
+                   (str "\"" token "\"" (when (and prefix-min (>= (count token) prefix-min)) "*"))))))))
 
 (defn execute-ddl! [^Connection conn sql]
   (with-open [stmt (.createStatement conn)]
